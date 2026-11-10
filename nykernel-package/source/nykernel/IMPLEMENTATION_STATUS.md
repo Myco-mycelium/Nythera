@@ -7021,3 +7021,91 @@ Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
 has no extracted-kernel attribution because the kernel lives inside the
 stub binary; its attribution is the one build run that produced both discs
 from one `target/kernel.elf`.
+## A kernel path lookup, a bigger cache, and readahead measured (2026-11-10)
+
+Three follow-ons on the block plane, all observed from CPL 3.
+
+**The kernel now resolves an ISO9660 path.** `0x5e CAP_BLOCK_LOOKUP` takes
+the path as BYTES (a pointer and a length, not a live string), checks the
+handle's kind and READ right, then reads the primary volume descriptor and
+walks the root directory itself. Every sector the walk touches is
+window-checked against that handle before the device is asked, so a
+narrowed capability cannot be used to read the volume outside its range. It
+answers `{extent, length, 0}` on a hit, `ENOENT` by name for a name no
+record carries, and `EIO` for a disc that is not ISO9660. The file READ is
+still the caller's `0x59` span -- the surface gained a lookup, not a
+filesystem: there is no directory traversal and no kernel mount.
+
+**The sector cache grew to 64 entries (128 KiB).** Eight direct-mapped
+sectors were enough for one repeat read but not for a directory walk plus a
+five-sector file; the larger cache holds both without evicting the other.
+It is still direct-mapped with no write-back, and a write still invalidates
+the sector it touches.
+
+**The readahead hint is now MEASURED.** The proof times a cold four-sector
+span read against the same span after `0x5d` brought it into the cache,
+using `rdtsc` in ring 3. Both reads move 8192 bytes and both acks are
+checked, and the kernel requires the warmed read to be strictly cheaper.
+On the reference QEMU boot the cold span cost about 9.5 million cycles and
+the warmed one about 0.96 million -- roughly 10% -- because the device work
+happened during the hint and the timed read is memory copies. Those
+absolute numbers are QEMU's, not a performance claim; the assertion is the
+ordering, which is what the hint is for.
+
+**A file bigger than one sector, read whole.** The discs now carry a
+deterministic 9120-byte `BIG.TXT` (120 fixed lines, five sectors). Ring 3
+opens it with `0x5e`, then reads it in THREE `0x59` spans (4096 + 4096 +
+928) into one buffer; the kernel looks the same name up in its own root
+read, reads the same extent itself and compares all 9120 bytes. A lookup of
+`NOPE.TXT;1` is refused `ENOENT`, so the name match is proven to fail as
+well as succeed.
+
+```text
+service-0x84 proof: BLOCK-FILE (path "HELLO.TXT;1" , lookup 0x0 ,
+  bytes 51 , read 0x200 , extent 0x2dc2 , text "Nyrqis ring 3 opened this
+  file and read its bytes.") , BLOCK-FILE matches
+service-0x84 proof: BLOCK-BIG (path "BIG.TXT;1" , lookup 0x0 ,
+  bytes 9120 , spans 0x1000/0x1000/0x3a0 , extent 0x2cc9 ,
+  missing 0xfffffffffffffffe) , BLOCK-BIG matches
+service-0x84 proof: BLOCK-TIMING (cold 9498588 cycles ,
+  readahead 955492 cycles , warm 10% of cold , bytes 0x2000/0x2000) ,
+  BLOCK-TIMING matches
+```
+
+The proof's result window grew from five pages to twelve: the timing span
+(8 KiB at `BUF+21504`) and the multi-sector file (9 KiB at `BUF+32768`)
+need the room, and the lookup record moved to `BUF+20480` so it no longer
+overwrites the scratch-disk pattern at `BUF+8192`.
+
+Checks after this slice: `./build.sh` PASS, 31 served calls (`0x40..0x5e`);
+`svc84_proof_test.sh` PASS with the BLOCK-BIG and BLOCK-TIMING legs (and
+the cache-size, scratch and root-walk legs unchanged); the ledger gate
+confirms every served call is exercised in ring 3.
+
+Named limits: the lookup searches the ROOT directory only, with exact name
+matching (no case folding, no `;1` shorthand, no components); the walk is
+bounded to 32 directory sectors; the cache is still direct-mapped and
+write-through-free (a write invalidates, never updates); and the timing is
+a TSC comparison on an emulated device, so it shows the hint's ordering,
+not a throughput figure to quote.
+
+## The release discs carrying the lookup, the big read and the timing (2026-11-10)
+
+Both live discs were rebuilt from this tree with `make_live_iso.sh` after
+this slice and verified outside it with `check_live_iso.sh --boot
+--uefi-boot`:
+
+```text
+dist/nyrqis-live.iso        sha256 6d38a5db137dead598f8e671a5caae3c069ea179c7c60637c5fbadbdef1fba6c
+dist/nyrqis-live-uefi.iso   sha256 81262aa017946b5d27dbc3db116ddd007b61426d320d412abb4d0e03fb9fd2e1
+kernel carried by both:     sha256 c3f772d3e84b0a34be563a093c07a79d96ecd917b1dc035fd0df3c53625a9973
+```
+
+Integrity and attribution match, the BIOS disc boots the default entry to a
+verified desktop session, and the UEFI disc boots through our signed stub
+(carrier walked, GOP handed over, shell rendered and verified).
+
+Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
+has no extracted-kernel attribution because the kernel lives inside the
+stub binary; its attribution is the one build run that produced both discs
+from one `target/kernel.elf`.

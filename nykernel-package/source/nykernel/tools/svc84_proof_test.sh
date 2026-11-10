@@ -56,6 +56,9 @@ mkdir -p "$WORK/boot/grub"
 # bytes: fixed content, so the kernel can compare the bytes it reads
 # itself and print the text.
 printf 'Nyrqis ring 3 opened this file and read its bytes.\n' > "$WORK/HELLO.TXT"
+# The multi-span read opens this 9120-byte file (five sectors) and reads
+# it in three spans; fixed content, compared byte for byte.
+awk 'BEGIN { for (i = 1; i <= 120; i++) printf "BIG.TXT record %04d: the ring-3 reader must match the kernel byte for byte.\n", i }' > "$WORK/BIG.TXT"
 
 FAILS=0
 ok()  { echo "  OK: $*"; }
@@ -124,7 +127,7 @@ fi
 # Two verdict lines since 2026-11-09: the original ring-3 transcript and
 # the BADGE/NOTIFY leg's own (separate so the 20-row transcript's format
 # string stays readable). Join them; every pattern below is a substring.
-VERDICT="$(grep -E "service-0x84 proof: (a ring-3 program|BADGE/NOTIFY|DEVICE|DATA-PLANE|BLOCK)" "$SERIAL" | tail -12 | tr '\n' ' ')"
+VERDICT="$(grep -E "service-0x84 proof: (a ring-3 program|BADGE/NOTIFY|DEVICE|DATA-PLANE|BLOCK)" "$SERIAL" | tail -16 | tr '\n' ' ')"
 if [[ -z "$VERDICT" ]]; then
     bad "the ring-3 proof never reached its verdict line"
 else
@@ -306,15 +309,44 @@ else
     else
         bad "the ring-3 ISO9660 root listing failed the kernel's own re-walk"
     fi
-    # The BLOCK-FILE leg: ring 3 looked the path HELLO.TXT;1 up in the root
-    # it walked, took the extent and data length from the record, and read
-    # a 512-byte prefix through the block capability. The kernel looked the
-    # same name up in its own read, read the same extent itself and
-    # compared all 512 bytes; the fixed text is the disc's own line.
-    if [[ "$VERDICT" == *"BLOCK-FILE matches"* ]] && [[ "$VERDICT" == *"BLOCK-FILE (path \"HELLO.TXT;1\" , bytes 51 , read 0x200 , ring3 size 51 , text \"Nyrqis ring 3 opened this file and read its bytes.\")"* ]]; then
-        ok "ring 3 resolved a path in the ISO9660 root, read the file's own bytes through the block capability, and the kernel's independent read of that extent matched all 512 bytes"
+    # The BLOCK-FILE leg: ring 3 asked the KERNEL's 0x5e lookup for
+    # HELLO.TXT;1 (the kernel walks the ISO9660 root itself), then read a
+    # 512-byte prefix of the extent it named through 0x59. The kernel's own
+    # root read found the same record independently and compared the extent,
+    # the length and all 512 bytes; the fixed text is the disc's own line.
+    if [[ "$VERDICT" == *"BLOCK-FILE matches"* ]] \
+        && [[ "$VERDICT" == *"BLOCK-FILE (path \"HELLO.TXT;1\" , lookup 0x0 , bytes 51 , read 0x200 , extent 0x"* ]] \
+        && [[ "$VERDICT" == *"text \"Nyrqis ring 3 opened this file and read its bytes.\")"* ]]; then
+        ok "the kernel's 0x5e lookup named HELLO.TXT;1's extent, ring 3 read a 512-byte prefix of it through the block capability, and the kernel's independent lookup and read matched the extent, the length and every byte"
     else
-        bad "the ring-3 path lookup or file read failed the kernel's own extent read-back"
+        bad "the kernel path lookup or the ring-3 file read failed the kernel's own extent read-back"
+    fi
+    # The BLOCK-BIG leg: the same lookup for a 9120-byte file (five
+    # sectors), read in THREE spans through 0x59 -- 4096, 4096 and the
+    # remaining 928 -- into one buffer the kernel compares byte for byte
+    # against its own reads of the extent. A name the disc does not carry
+    # must be ENOENT by name.
+    if [[ "$VERDICT" == *"BLOCK-BIG matches"* ]] \
+        && [[ "$VERDICT" == *"BLOCK-BIG (path \"BIG.TXT;1\" , lookup 0x0 , bytes 9120 , spans 0x1000/0x1000/0x3a0 , extent 0x"* ]] \
+        && [[ "$VERDICT" == *"missing 0xfffffffffffffffe)"* ]]; then
+        ok "a 9120-byte file was opened by the kernel's path lookup and read across three block spans (4096 + 4096 + 928), every byte matching the kernel's own read, while a name the disc does not carry was refused ENOENT by name"
+    else
+        bad "the multi-span file read, its extent, or the missing-name refusal failed"
+    fi
+    # The BLOCK-TIMING leg: ring 3 timed a COLD four-sector span (8192
+    # bytes) against the same span after 0x5d prefetched it. The warmed read
+    # must be strictly cheaper; the transcript's percentage is the ratio.
+    if [[ "$VERDICT" =~ BLOCK-TIMING\ \(cold\ ([0-9]+)\ cycles\ ,\ readahead\ ([0-9]+)\ cycles\ ,\ warm\ ([0-9]+)%\ of\ cold\ ,\ bytes\ 0x2000/0x2000\)\ ,\ BLOCK-TIMING\ matches ]]; then
+        COLD="${BASH_REMATCH[1]}"
+        WARM="${BASH_REMATCH[2]}"
+        PCT="${BASH_REMATCH[3]}"
+        if [[ "$WARM" -lt "$COLD" && "$PCT" -lt 100 ]]; then
+            ok "a cold four-sector span cost $COLD cycles while the same span after the 0x5d hint cost $WARM ($PCT% of cold): the readahead hint is measured, not assumed"
+        else
+            bad "the readahead timing did not show a cheaper warmed span (cold $COLD, warm $WARM, $PCT%)"
+        fi
+    else
+        bad "the BLOCK-TIMING line was missing or did not claim a matching warmed span"
     fi
     # The TWO-PROCESS leg: two ring-3 processes, each its own scheduler
     # task with its own session and its own trap stack. The first process

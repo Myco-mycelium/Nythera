@@ -1542,57 +1542,25 @@ _start:
     int $0x84
     mov %rax, 8040(%rbx)
 
-    /* 25c. PATH LOOKUP + FILE READ, both in ring 3: walk the root records
-       again for the 11-character name "HELLO.TXT;1" (a name the disc
-       carries), take its extent (LE u32 at +2) and data length (+10),
-       then read one 512-byte prefix of the file through the block
-       capability into BUF+11264. Ack at BUF+8048 stays -1 unless the
-       match happened; the size goes to BUF+8056. */
-    movq $-1, 8048(%rbx)
-    movq $0, 8056(%rbx)
-    xor %esi, %esi
-.Lfile_next:
-    lea 9216(%rbx,%rsi), %rdi
-    movzbl (%rdi), %eax
-    test %eax, %eax
-    jz .Lfile_done
-    movzbl 32(%rdi), %ecx
-    cmp $11, %ecx
-    jne .Lfile_skip
-    lea 33(%rdi), %r8
-    lea .Lhello_name(%rip), %r9
-    xor %edx, %edx
-.Lfile_cmp:
-    movzbl (%r8,%rdx), %eax
-    movzbl (%r9,%rdx), %r10d
-    cmp %r10b, %al
-    jne .Lfile_skip
-    inc %edx
-    cmp $11, %edx
-    jb .Lfile_cmp
-    /* The extent is ISO9660's both-endian u32: take the LE half. */
-    movzbl 2(%rdi), %eax
-    movzbl 3(%rdi), %r10d
-    shl $8, %r10d
-    or %r10d, %eax
-    movzbl 4(%rdi), %r10d
-    shl $16, %r10d
-    or %r10d, %eax
-    movzbl 5(%rdi), %r10d
-    shl $24, %r10d
-    or %r10d, %eax
-    mov %eax, %r12d
-    movzbl 10(%rdi), %eax
-    movzbl 11(%rdi), %r10d
-    shl $8, %r10d
-    or %r10d, %eax
-    movzbl 12(%rdi), %r10d
-    shl $16, %r10d
-    or %r10d, %eax
-    movzbl 13(%rdi), %r10d
-    shl $24, %r10d
-    or %r10d, %eax
-    mov %rax, 8056(%rbx)
+    /* 25c. PATH LOOKUP through the KERNEL (0x5e): the name goes in as
+       BYTES (no pointer into this program's memory), the kernel walks its
+       own ISO9660 root and answers {extent, length} in a 24-byte record at
+       BUF+8192. Ack at BUF+8048. */
+    mov $6, %rdi
+    lea .Lhello_name(%rip), %rsi
+    lea 20480(%rbx), %rdx
+    mov $11, %r10
+    xor %r8, %r8
+    mov $0x5e, %rax
+    int $0x84
+    mov %rax, 8048(%rbx)
+    /* 25d. Read the 512-byte prefix of the extent the kernel named through
+       the block capability. The record's length and extent are stored for
+       the kernel's own lookup to confirm; the read's ack goes to BUF+8056. */
+    mov 20488(%rbx), %rax
+    mov %rax, 8064(%rbx)
+    mov 20480(%rbx), %r12
+    mov %r12, 8072(%rbx)
     mov $6, %rdi
     mov %r12, %rsi
     lea 11264(%rbx), %rdx
@@ -1600,13 +1568,109 @@ _start:
     xor %r8, %r8
     mov $0x59, %rax
     int $0x84
-    mov %rax, 8048(%rbx)
-    jmp .Lfile_done
-.Lfile_skip:
-    movzbl (%rdi), %eax
-    add %eax, %esi
-    jmp .Lfile_next
-.Lfile_done:
+    mov %rax, 8056(%rbx)
+
+    /* 25e. A file LARGER than one sector, opened the same way: 0x5e names
+       BIG.TXT;1, then three 0x59 spans read the whole extent (4096 +
+       4096 + the remainder) into BUF+32768. Acks at BUF+8088/8096/8104,
+       the record's extent at BUF+8120 and length at BUF+8112. */
+    mov $6, %rdi
+    lea .Lbig_name(%rip), %rsi
+    lea 20480(%rbx), %rdx
+    mov $9, %r10
+    xor %r8, %r8
+    mov $0x5e, %rax
+    int $0x84
+    mov %rax, 8080(%rbx)
+    mov 20480(%rbx), %r12
+    mov %r12, 8120(%rbx)
+    mov 20488(%rbx), %r13
+    mov %r13, 8112(%rbx)
+    mov $6, %rdi
+    mov %r12, %rsi
+    lea 32768(%rbx), %rdx
+    mov $4096, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8088(%rbx)
+    mov $6, %rdi
+    lea 2(%r12), %rsi
+    lea 36864(%rbx), %rdx
+    mov $4096, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8096(%rbx)
+    mov %r13, %r10
+    sub $8192, %r10
+    mov $6, %rdi
+    lea 4(%r12), %rsi
+    lea 40960(%rbx), %rdx
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8104(%rbx)
+    /* 25f. A name the disc does NOT carry: the same 0x5e must answer
+       ENOENT by name, not zeroes and not the previous record. */
+    mov $6, %rdi
+    lea .Lmissing_name(%rip), %rsi
+    lea 20480(%rbx), %rdx
+    mov $10, %r10
+    xor %r8, %r8
+    mov $0x5e, %rax
+    int $0x84
+    mov %rax, 8128(%rbx)
+
+    /* 25g. TIMING: a COLD four-sector span read (LBA 500, 8192 bytes) into
+       BUF+21504, timed with rdtsc on THIS side. Ack at BUF+8136, the cycle
+       count at BUF+8152. */
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, 8168(%rbx)
+    mov $6, %rdi
+    mov $500, %rsi
+    lea 21504(%rbx), %rdx
+    mov $8192, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8136(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov 8168(%rbx), %rcx
+    sub %rcx, %rax
+    mov %rax, 8152(%rbx)
+    /* 25h. The READAHEAD hint (0x5d) for LBA 600's four sectors, then the
+       SAME span read through 0x59: the device work happened in the hint,
+       so this read is memory copies. Ack at BUF+8144, cycles at BUF+8160. */
+    mov $6, %rdi
+    mov $600, %rsi
+    xor %rdx, %rdx
+    mov $4, %r10
+    xor %r8, %r8
+    mov $0x5d, %rax
+    int $0x84
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, 8168(%rbx)
+    mov $6, %rdi
+    mov $600, %rsi
+    lea 21504(%rbx), %rdx
+    mov $8192, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8144(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov 8168(%rbx), %rcx
+    sub %rcx, %rax
+    mov %rax, 8160(%rbx)
 
     /* 14. EXIT (0x4e): releases what this table still holds and
        terminates THIS task. The proof's verdict is read by task 0, which
@@ -1621,6 +1685,10 @@ _start:
 
 .Lhello_name:
     .ascii "HELLO.TXT;1"
+.Lbig_name:
+    .ascii "BIG.TXT;1"
+.Lmissing_name:
+    .ascii "NOPE.TXT;1"
 
 .hang:
     pause

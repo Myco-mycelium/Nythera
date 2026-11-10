@@ -547,13 +547,14 @@ pub unsafe fn probe_ata_disk(channel: usize) -> Option<u64> {
 // ---- the sector cache ------------------------------------------------
 //
 // A direct-mapped cache of whole sectors, so a repeat read of the same
-// LBA is answered from memory instead of the device. It is deliberately
-// tiny (CACHE_SLOTS sectors): this is the data plane's first cache, not a
-// filesystem buffer pool, and an eviction is a miss, never a wrong
+// LBA is answered from memory instead of the device. Sixty-four entries
+// (128 KiB) hold a directory walk, a several-sector file read and its
+// readahead without evicting each other; it is still a data-plane cache,
+// not a filesystem buffer pool, and an eviction is a miss, never a wrong
 // answer. Writes INVALIDATE the sector they touch, because a cached copy
 // that survives a write is a stale read.
 
-const CACHE_SLOTS: usize = 8;
+const CACHE_SLOTS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct CacheEntry {

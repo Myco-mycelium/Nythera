@@ -79,6 +79,10 @@ cp target/kernel.elf "$WORK/boot/kernel.elf"
 # PATH (not just walk names) and read its bytes back for the kernel to
 # compare. Fixed content: the proof's expected text is this line.
 printf 'Nyrqis ring 3 opened this file and read its bytes.\n' > "$WORK/HELLO.TXT"
+# A 9120-byte file (five sectors), so the proof's path lookup can open a
+# name and read it in SEVERAL block spans rather than a single prefix.
+# Deterministic content: the kernel compares every byte independently.
+awk 'BEGIN { for (i = 1; i <= 120; i++) printf "BIG.TXT record %04d: the ring-3 reader must match the kernel byte for byte.\n", i }' > "$WORK/BIG.TXT"
 
 # One entry per device mode. The mode is selected by the kernel's own
 # `nyrqis.mode=` parsing (crate::device_mode), so the disc and the kernel
