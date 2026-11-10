@@ -369,6 +369,22 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
                 ata_ok && ata_interrupts >= 1,
                 "ATA IRQ self-test failed: IDENTIFY did not complete cleanly"
             );
+            // Name the BOOT device's media and whether the capability over
+            // it is writable. The live disc boots from ATAPI (read-only);
+            // a machine started from an ATA volume says so here, and the
+            // disk-boot gate greps this line.
+            let (media, writable) = if ata::is_atapi(channel) {
+                ("ATAPI", "read-only")
+            } else {
+                ("ATA", "writable")
+            };
+            serial_println!(
+                "  boot block device: {} master, {} media ({}), boot probe {}",
+                if channel == 0 { "primary" } else { "secondary" },
+                media,
+                writable,
+                if ata_ok { "OK" } else { "FAILED" }
+            );
         }
         None => {
             serial_println!("  ata: no IDE device on either channel -- IRQ14/IRQ15 handlers installed but left masked (nothing to prove)");

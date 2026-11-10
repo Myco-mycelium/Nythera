@@ -6952,3 +6952,72 @@ Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
 has no extracted-kernel attribution because the kernel lives inside the
 stub binary; its attribution is the one build run that produced both discs
 from one `target/kernel.elf`.
+## Readahead, and opening a file by path in ring 3 (2026-11-09)
+
+Two more block-plane follow-ons, both observed from CPL 3.
+
+**The readahead hint.** `0x5d CAP_BLOCK_PREFETCH` takes a BlockDevice
+handle, a first LBA and a sector count (1..8) and asks the kernel to bring
+that run into its cache BEFORE anyone reads it. Kind, READ and window
+containment are checked for EVERY sector before the device is touched, so a
+request that leaves the window is refused `EACCES` as a whole and fetches
+nothing. Sectors already cached are skipped rather than re-read, so the
+return value is honest: how many sectors the hint actually fetched. A
+device failure ends the run early and returns the short count -- a hint is
+an optimisation, so a partial fill is a result, not an error. The proof has
+ring 3 issue the hint for LBAs 200..202, then read the same three-sector
+span through `0x59`: the span moves `0x1800` bytes and the cache's miss
+counter rose by exactly the three prefetch fills, which is what makes
+"served from memory" a measurement instead of a claim.
+
+**Opening a file by path.** The disc builders now put a fixed 51-byte
+`HELLO.TXT` at the ISO root. The ring-3 program re-walks the root records it
+already read, matches the 11-byte name `HELLO.TXT;1`, takes the extent and
+data length out of the record's own fields, and reads a 512-byte prefix
+through the block capability. The kernel looks the same name up in its own
+read of the root, reads the same extent itself and compares all 512 bytes --
+so this is a path lookup in ring 3 whose result the kernel independently
+confirms, not a buffer ring 3 filled from a pointer it was handed.
+
+```text
+service-0x84 proof: BLOCK-CACHE (hits 1 -> 2 -> 5 , misses 2 -> 3 -> 8 ,
+  prefetch 0x3 , span 0x1800 , past-window 0xfffffffffffffff3) ,
+  BLOCK-CACHE matches
+service-0x84 proof: BLOCK-FILE (path "HELLO.TXT;1" , bytes 51 ,
+  read 0x200 , ring3 size 51 , text "Nyrqis ring 3 opened this file and
+  read its bytes.") , BLOCK-FILE matches
+```
+
+The proof's result window grew from three pages to five: the three-sector
+prefetch span needs 6 KiB at `BUF+11264`, and the file prefix shares it.
+
+Checks after this slice: `./build.sh` PASS, 30 served calls (`0x40..0x5d`);
+`svc84_proof_test.sh` PASS with the BLOCK-CACHE prefetch and BLOCK-FILE
+legs; `check_live_iso.sh --boot --uefi-boot` PASS.
+
+Named limits: the hint is a cache fill, not a device-level readahead --
+the kernel still reads sector by sector in PIO; the cache remains eight
+direct-mapped sectors with no write-back; and the path lookup is ring-3
+ISO9660 code over a fixed name, not a kernel filesystem layer (there is
+still none).
+
+## The release discs carrying the readahead hint and the file read (2026-11-09)
+
+Both live discs were rebuilt from this tree with `make_live_iso.sh` after
+this slice and verified outside it with `check_live_iso.sh --boot
+--uefi-boot`:
+
+```text
+dist/nyrqis-live.iso        sha256 baa6c9a353e2ae8a6c469a0ba82ab6545ed00dacb55f27e46cddaec8742f7753
+dist/nyrqis-live-uefi.iso   sha256 685f90732e2538f74cfafde75f3967c1c650bfb19c20bb7f4345340902e62ad2
+kernel carried by both:     sha256 140902265aa217edc326d2b10ea2c2e405e120b27eda2757719bb6a5578386df
+```
+
+Integrity and attribution match, the BIOS disc boots the default entry to a
+verified desktop session, and the UEFI disc boots through our signed stub
+(carrier walked, GOP handed over, shell rendered and verified).
+
+Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
+has no extracted-kernel attribution because the kernel lives inside the
+stub binary; its attribution is the one build run that produced both discs
+from one `target/kernel.elf`.

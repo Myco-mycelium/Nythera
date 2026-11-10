@@ -52,6 +52,10 @@ cd "$(dirname "$0")/.."
 WORK=target/svc84-proof
 rm -rf "$WORK"
 mkdir -p "$WORK/boot/grub"
+# The proof opens this path from the ISO root in ring 3 and reads its
+# bytes: fixed content, so the kernel can compare the bytes it reads
+# itself and print the text.
+printf 'Nyrqis ring 3 opened this file and read its bytes.\n' > "$WORK/HELLO.TXT"
 
 FAILS=0
 ok()  { echo "  OK: $*"; }
@@ -274,10 +278,17 @@ else
     fi
     # The BLOCK-CACHE leg: two queries around the same LBA read, with the
     # hit counter rising and the device miss counter not going backwards.
-    if [[ "$VERDICT" == *"BLOCK-CACHE matches"* ]] && [[ "$VERDICT" == *"BLOCK-CACHE (hits 0x"* || "$VERDICT" == *"BLOCK-CACHE (hits "* ]]; then
-        ok "the kernel sector cache answered a repeated LBA from memory: the hit counter rose between the two stat queries"
+    # Then the READAHEAD hint: three uncached LBAs fetched by 0x5d, the
+    # same span read through 0x59 answered from memory (0x1800 bytes of
+    # hits, not device misses), and a hint past the window refused EACCES.
+    if [[ "$VERDICT" == *"BLOCK-CACHE matches"* ]] \
+        && { [[ "$VERDICT" == *"BLOCK-CACHE (hits 0x"* ]] || [[ "$VERDICT" == *"BLOCK-CACHE (hits "* ]]; } \
+        && [[ "$VERDICT" == *"prefetch 0x3"* ]] \
+        && [[ "$VERDICT" == *"span 0x1800"* ]] \
+        && [[ "$VERDICT" == *"past-window 0xfffffffffffffff3"* ]]; then
+        ok "the kernel sector cache answered a repeated LBA from memory (the hit counter rose between the two stat queries), the 0x5d hint fetched exactly 3 uncached sectors, the following 3-sector span read was answered from cache (0x1800 bytes of hits), and a hint past the window was refused EACCES"
     else
-        bad "the block cache's hit/miss counters did not show a repeat read being cached"
+        bad "the block cache's counters, prefetch count, cached span or past-window refusal failed their read-back"
     fi
     # The BLOCK-SCRATCH leg: a real LBA28 write to the attached ATA disk,
     # read back through the same capability and compared with the kernel's
@@ -294,6 +305,16 @@ else
         ok "ring 3 walked the ISO9660 root directory from the block capability and the kernel's own re-walk matched it name-for-name"
     else
         bad "the ring-3 ISO9660 root listing failed the kernel's own re-walk"
+    fi
+    # The BLOCK-FILE leg: ring 3 looked the path HELLO.TXT;1 up in the root
+    # it walked, took the extent and data length from the record, and read
+    # a 512-byte prefix through the block capability. The kernel looked the
+    # same name up in its own read, read the same extent itself and
+    # compared all 512 bytes; the fixed text is the disc's own line.
+    if [[ "$VERDICT" == *"BLOCK-FILE matches"* ]] && [[ "$VERDICT" == *"BLOCK-FILE (path \"HELLO.TXT;1\" , bytes 51 , read 0x200 , ring3 size 51 , text \"Nyrqis ring 3 opened this file and read its bytes.\")"* ]]; then
+        ok "ring 3 resolved a path in the ISO9660 root, read the file's own bytes through the block capability, and the kernel's independent read of that extent matched all 512 bytes"
+    else
+        bad "the ring-3 path lookup or file read failed the kernel's own extent read-back"
     fi
     # The TWO-PROCESS leg: two ring-3 processes, each its own scheduler
     # task with its own session and its own trap stack. The first process

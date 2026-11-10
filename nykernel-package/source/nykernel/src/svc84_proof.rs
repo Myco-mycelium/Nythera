@@ -676,14 +676,15 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER_ACCESSIBLE
         | PageTableFlags::NO_EXECUTE;
-    // THREE pages: the multi-sector proof buffer (4 KiB at BUF+2944), the
-    // cache/scratch bookkeeping, and the ISO root directory ring 3 walks
-    // all run past a single page.
-    let buf_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_BUF), 3, flags);
+    // FIVE pages: the multi-sector proof buffer (4 KiB at BUF+2944), the
+    // cache/scratch bookkeeping, the ISO root directory ring 3 walks, the
+    // prefetch span the cache test reads (6 KiB at BUF+11264), and the
+    // file sector it opens by path all run past four.
+    let buf_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_BUF), 5, flags);
     let stack_mapped =
         paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_STACK), 1, flags);
     let shm_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_SHM), 1, flags);
-    assert_eq!(buf_mapped, 3, "svc84 proof: results pages not mapped");
+    assert_eq!(buf_mapped, 5, "svc84 proof: results pages not mapped");
     assert_eq!(stack_mapped, 1, "svc84 proof: stack page not mapped");
     assert_eq!(shm_mapped, 1, "svc84 proof: shared region not mapped");
     // The kernel's half of the shared region, written through the SAME

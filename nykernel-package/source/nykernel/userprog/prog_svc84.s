@@ -1499,6 +1499,115 @@ _start:
 .Ldir_done:
     mov %r9, 7200(%rbx)
 
+    /* 24f. The REAHEAD hint (0x5d): bring LBAs 200..202 in ahead of the
+       span read below. Ack at BUF+8000 must be 3 (all three freshly
+       fetched). */
+    mov $6, %rdi
+    mov $200, %rsi
+    xor %rdx, %rdx
+    mov $3, %r10
+    xor %r8, %r8
+    mov $0x5d, %rax
+    int $0x84
+    mov %rax, 8000(%rbx)
+    /* 24g. The SAME three-sector span read through 0x59: every sector was
+       just prefetched, so this read reports hits, not misses. Ack at
+       BUF+8008. */
+    mov $6, %rdi
+    mov $200, %rsi
+    lea 11264(%rbx), %rdx
+    mov $6144, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8008(%rbx)
+    /* 24h. CACHE STATS after the hint and the span: record at BUF+8024,
+       ack at BUF+8016. */
+    mov $6, %rdi
+    lea 8024(%rbx), %rsi
+    xor %rdx, %rdx
+    movabs $-1, %r10
+    xor %r8, %r8
+    mov $0x5c, %rax
+    int $0x84
+    mov %rax, 8016(%rbx)
+    /* 24i. A prefetch OUTSIDE the window is EACCES at BUF+8040, refused
+       for the whole run before any sector is fetched. */
+    mov $6, %rdi
+    mov $0xffffffff, %rsi
+    xor %rdx, %rdx
+    mov $2, %r10
+    xor %r8, %r8
+    mov $0x5d, %rax
+    int $0x84
+    mov %rax, 8040(%rbx)
+
+    /* 25c. PATH LOOKUP + FILE READ, both in ring 3: walk the root records
+       again for the 11-character name "HELLO.TXT;1" (a name the disc
+       carries), take its extent (LE u32 at +2) and data length (+10),
+       then read one 512-byte prefix of the file through the block
+       capability into BUF+11264. Ack at BUF+8048 stays -1 unless the
+       match happened; the size goes to BUF+8056. */
+    movq $-1, 8048(%rbx)
+    movq $0, 8056(%rbx)
+    xor %esi, %esi
+.Lfile_next:
+    lea 9216(%rbx,%rsi), %rdi
+    movzbl (%rdi), %eax
+    test %eax, %eax
+    jz .Lfile_done
+    movzbl 32(%rdi), %ecx
+    cmp $11, %ecx
+    jne .Lfile_skip
+    lea 33(%rdi), %r8
+    lea .Lhello_name(%rip), %r9
+    xor %edx, %edx
+.Lfile_cmp:
+    movzbl (%r8,%rdx), %eax
+    movzbl (%r9,%rdx), %r10d
+    cmp %r10b, %al
+    jne .Lfile_skip
+    inc %edx
+    cmp $11, %edx
+    jb .Lfile_cmp
+    /* The extent is ISO9660's both-endian u32: take the LE half. */
+    movzbl 2(%rdi), %eax
+    movzbl 3(%rdi), %r10d
+    shl $8, %r10d
+    or %r10d, %eax
+    movzbl 4(%rdi), %r10d
+    shl $16, %r10d
+    or %r10d, %eax
+    movzbl 5(%rdi), %r10d
+    shl $24, %r10d
+    or %r10d, %eax
+    mov %eax, %r12d
+    movzbl 10(%rdi), %eax
+    movzbl 11(%rdi), %r10d
+    shl $8, %r10d
+    or %r10d, %eax
+    movzbl 12(%rdi), %r10d
+    shl $16, %r10d
+    or %r10d, %eax
+    movzbl 13(%rdi), %r10d
+    shl $24, %r10d
+    or %r10d, %eax
+    mov %rax, 8056(%rbx)
+    mov $6, %rdi
+    mov %r12, %rsi
+    lea 11264(%rbx), %rdx
+    mov $512, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8048(%rbx)
+    jmp .Lfile_done
+.Lfile_skip:
+    movzbl (%rdi), %eax
+    add %eax, %esi
+    jmp .Lfile_next
+.Lfile_done:
+
     /* 14. EXIT (0x4e): releases what this table still holds and
        terminates THIS task. The proof's verdict is read by task 0, which
        is why this program does not ask for it. */
@@ -1509,6 +1618,9 @@ _start:
     xor %r8, %r8
     mov $0x4e, %rax
     int $0x84
+
+.Lhello_name:
+    .ascii "HELLO.TXT;1"
 
 .hang:
     pause

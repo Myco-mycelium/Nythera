@@ -37,6 +37,7 @@
 //! | 0x5a | `CAP_BLOCK_INFO` | a0=BlockDevice handle, a1=24-byte record | kind + READ, then the drive's own geometry (`{sector size, sector count, 0}`) -> `0`; `-EIO` when it will not answer |
 //! | 0x5b | `CAP_BLOCK_WRITE` | a0=BlockDevice handle, a1=LBA, a2=buffer, a_xfer=bytes (1..2048) | kind + WRITE + window containment, then one sector written (LBA28) -> the byte count; `-EROFS` for read-only ATAPI media, `-EACCES` outside the window or for another kind, `-ENODEV`/`-EIO` |
 //! | 0x5c | `CAP_BLOCK_CACHE_STATS` | a0=BlockDevice handle, a1=16-byte record | kind + READ, then `{hits, misses}` of the kernel's sector cache -> `0`; a repeat read through 0x59 is answered from memory and shows as a hit |
+//! | 0x5d | `CAP_BLOCK_PREFETCH` | a0=BlockDevice handle, a1=LBA, a_xfer=sectors (1..8) | kind + READ + window containment for the whole run, then the uncached sectors are read into the cache -> how many were fetched; a span read that follows reports hits instead of misses |
 //!
 //! The capability rows (0x47/0x48) are the release's ENDPOINT-capability
 //! shape (NPS-003 §4/§5) served through THIS tree's own handle-table
@@ -423,6 +424,16 @@ pub const CALL_CAP_BLOCK_WRITE: u64 = 0x5b;
 /// kernel answers the sector cache's own counters -> `0`. A repeated read
 /// through 0x59 is answered from memory and shows up here as a hit.
 pub const CALL_CAP_BLOCK_CACHE_STATS: u64 = 0x5c;
+
+/// The cache's READAHEAD hint: a0 = a BlockDevice handle, a1 = the first
+/// logical block address, a_xfer = how many sectors to bring in (1..8),
+/// a2 = 0. Kind, READ and window containment for EVERY sector are checked
+/// before the device is touched, then the sectors not already cached are
+/// read into the cache -> how many were fetched. A following span read
+/// through 0x59 is then answered from memory (hits, not misses). A
+/// device failure is a SHORT prefetch, not an error: the hint is an
+/// optimisation, so the honest report is how much of it happened.
+pub const CALL_CAP_BLOCK_PREFETCH: u64 = 0x5d;
 
 /// The block data plane's largest single call: eight 2048-byte sectors.
 /// A span keeps one call from becoming an unbounded device loop while
@@ -1049,15 +1060,27 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
     // two cache queries around a repeated read, the scratch write and its
     // read-back, and the ISO root directory ring 3 walked.
     if !crate::memory::paging::user_range_ok(a0 + 7136, 4096, false)
+        || !crate::memory::paging::user_range_ok(a0 + 8000, 64, false)
         || !crate::memory::paging::user_range_ok(a0 + 9216, 2048, false)
+        || !crate::memory::paging::user_range_ok(a0 + 11264, 6144, false)
     {
         return EFAULT;
     }
     let read_q = |off: u64| unsafe { core::ptr::read_unaligned((a0 + off) as *const i64) };
+    // The PREFETCH block (BUF+8000..+8048): the hint's fetched count, the
+    // three-sector span that follows it, the post-hint cache query, and a
+    // run past the window refused EACCES as a whole. The span must be
+    // answered by HITS (the hint's own fills are the only new misses).
     let cache_ok = read_q(7136) == 0
         && read_q(7160) == 0
         && read_q(7168) >= read_q(7144) + 1
-        && read_q(7176) >= read_q(7152);
+        && read_q(7176) >= read_q(7152)
+        && read_q(8000) == 3
+        && read_q(8008) == 6144
+        && read_q(8016) == 0
+        && read_q(8040) == EACCES
+        && read_q(8024) >= read_q(7168) + 3
+        && read_q(8032) >= read_q(7176) + 3;
     // The scratch disk: ring 3 wrote a pattern to LBA 1000 and read it
     // back. The kernel reads the SAME LBA itself and compares all three
     // copies. Without an attached disk the write is -EBADF by name.
@@ -1089,6 +1112,8 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
     let mut own_names_len = 0usize;
     let mut own_count = 0usize;
     let mut root_read = false;
+    let mut own_file_lba = 0u32;
+    let mut own_file_len = 0u32;
     if volume_read && own_root_lba != 0 {
         if let Some(channel) = crate::ata::boot_channel() {
             let mut sector = [0u8; 2048];
@@ -1111,6 +1136,33 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
                     }
                     off += len;
                 }
+                // The same directory, searched for the one path the
+                // proof opens: HELLO.TXT;1. The extent and data length
+                // are ISO9660's little-endian halves.
+                let mut off = 0usize;
+                while off + 33 <= 2048 {
+                    let len = sector[off] as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let nl = sector[off + 32] as usize;
+                    if nl == 11 && sector[off + 33..off + 44] == *b"HELLO.TXT;1" {
+                        own_file_lba = u32::from_le_bytes([
+                            sector[off + 2],
+                            sector[off + 3],
+                            sector[off + 4],
+                            sector[off + 5],
+                        ]);
+                        own_file_len = u32::from_le_bytes([
+                            sector[off + 10],
+                            sector[off + 11],
+                            sector[off + 12],
+                            sector[off + 13],
+                        ]);
+                        break;
+                    }
+                    off += len;
+                }
             }
         }
     }
@@ -1122,6 +1174,32 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
             if b != own_names[i] {
                 names_ok = false;
                 break;
+            }
+        }
+    }
+    // The FILE block: ring 3 opened the path, read a 512-byte prefix
+    // through the block capability and stored its ack and the record's
+    // data length. The kernel looks the same name up in its own root read,
+    // reads the same extent itself and compares the bytes.
+    let mut file_text = [0u8; 512];
+    let mut file_text_len = 0usize;
+    let mut file_ok = false;
+    if own_file_lba != 0 && own_file_len != 0 {
+        if let Some(channel) = crate::ata::boot_channel() {
+            let mut sector = [0u8; 2048];
+            if unsafe { crate::ata::read_sector(channel, own_file_lba, &mut sector) } {
+                file_text.copy_from_slice(&sector[..512]);
+                file_text_len = (own_file_len as usize).min(512);
+                file_ok = read_q(8048) == 512 && read_q(8056) == own_file_len as i64;
+                for i in 0..512 {
+                    let ring3 = unsafe {
+                        core::ptr::read_unaligned((a0 + 11264 + i as u64) as *const u8)
+                    };
+                    if ring3 != sector[i] {
+                        file_ok = false;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1626,7 +1704,8 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
         && volume_ok
         && cache_ok
         && scratch_ok
-        && names_ok;
+        && names_ok
+        && file_ok;
     crate::serial_println!(
         "  service-0x84 proof: BADGE/NOTIFY (notify {:#x} , take {:#x} , again {:#x} , wrong-kind {:#x} , forged {:#x} , non-owner {:#x} , badge {:#x} , zero {:#x} , kind {:#x} , forged-badge {:#x} , twice {:#x} , send {:#x} , recv {:#x} , tag {:#x} , null-tag {:#x}) , BADGE/NOTIFY {}",
         bn[0] as u64,
@@ -1712,13 +1791,16 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
         if volume_ok { "matches" } else { "MISMATCH" }
     );
     crate::serial_println!(
-        "  service-0x84 proof: BLOCK-CACHE (hits {} -> {} , misses {} -> {} , queries 0x{:x}/0x{:x}) , BLOCK-CACHE {}",
+        "  service-0x84 proof: BLOCK-CACHE (hits {} -> {} -> {} , misses {} -> {} -> {} , prefetch 0x{:x} , span 0x{:x} , past-window 0x{:x}) , BLOCK-CACHE {}",
         read_q(7144),
         read_q(7168),
+        read_q(8024),
         read_q(7152),
         read_q(7176),
-        read_q(7136),
-        read_q(7160),
+        read_q(8032),
+        read_q(8000) as u64,
+        read_q(8008) as u64,
+        read_q(8040) as u64,
         if cache_ok { "matches" } else { "MISMATCH" }
     );
     crate::serial_println!(
@@ -1751,6 +1833,20 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
         ring3_count,
         core::str::from_utf8(&list[..list_len]).unwrap_or("?"),
         if names_ok { "matches" } else { "MISMATCH" }
+    );
+    let mut text_end = file_text_len;
+    while text_end > 0
+        && (file_text[text_end - 1] == b'\n' || file_text[text_end - 1] == b' ')
+    {
+        text_end -= 1;
+    }
+    crate::serial_println!(
+        "  service-0x84 proof: BLOCK-FILE (path \"HELLO.TXT;1\" , bytes {} , read 0x{:x} , ring3 size {} , text \"{}\") , BLOCK-FILE {}",
+        own_file_len,
+        read_q(8048) as u64,
+        read_q(8056) as u64,
+        core::str::from_utf8(&file_text[..text_end]).unwrap_or("?"),
+        if file_ok { "matches" } else { "MISMATCH" }
     );
     PROOF_STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
     crate::serial_println!(                "  service-0x84 proof: a ring-3 program called int 0x84 from CPL {} -- GFX_MODE {:#x} , INPUT_STATE {:#x} , unported call {:#x} (refused, not answered) , validated write ({},{}) , process SELF {} , wide-args {:#x} {:#x} {:#x} {:#x} , ipc round trip (send-ack {:#x} , recv {:#x} , want {:#x}  , shape {} , empty {} , blocked {:#x} , want-blocked {:#x} , again {} , baddest {} , payload (ack {} , len {} , bytes {:#x} , wide {} , null {} , short {})) , caps (ack {:#x} , recv {:#x} , forged {:#x} , oversized {:#x} , payload {:#x}) , read back through the validator: GFX {} , INPUT {} , ENOSYS {} , geometry {} , SELF {} , ARGS {} , IPC {} , CAP {} , INPUT_POLL (1 {:#x} , 2 {:#x} , 3 {:#x} , forged {:#x} , bytes {:#x}/{:#x}) , INPUT {} , REPLY (call {:#x} , recv {:#x} , handle {:#x} , reply {:#x} , twice {:#x} , kind {:#x} , answer {:#x} , bytes {:#x}) , REPLY {} , SHM (ack {:#x} , base {:#x} , len {:#x} , rights {:#x} , sentinel {:#x} , wrote {:#x} , forged {:#x} , kind {:#x}) , SHM {} , TWO-PROCESS (close {:#x} , geometry {:#x} , call {:#x} , request {:#x} , answer {:#x} , offset8 {:#x} , offset16 {:#x} , last {:#x} , twice {:#x} , region live {} holders {:?} , exits {} session {} released {}) , PEER (ack {:#x} , base {:#x} , read {:#x} , recv {:#x} , handle {:#x} , request {:#x} , reply {:#x} , wrote {:#x}) , TWO-PROCESS {} , PEER {} , PEER-XFER (recv {:#x} , handle {:#x} , base {:#x} , read {:#x} , wrote {:#x} , parked {:#x} , tries {}) , SPACES (same va 0x60000010000 , first {:#x} , peer {:#x}) , REVOKE (base {:#x} , addr {:#x} , err {:#x} , task {} , expected {} , hits {} , woke {} , reason {} , session {}) , WINDOW (req {:#x} , base {:#x} , len {:#x} , handle {:#x} , marker {:#x} , unmap {:#x} , again {:#x} , geom {:#x} , geom base {:#x} , peer read {:#x} , no-window release {}) , MAP (ack {:#x} , base {:#x} , len {:#x} , rights {:#x} , handle {:#x} , wrote {:#x} , again {:#x} , base2 {:#x} , len2 {:#x} , handle2 {:#x} , close {:#x} , close2 {:#x} , stale {:#x} , geometry {:#x} , geom base {:#x} , released {} word {:#x}/{:#x} , bases {:#x}/{:#x} , frames {} == {} , unmapped {} / {} / {} / {} , xfer (ack {:#x} , base {:#x} , send {:#x} , close {:#x} , survived {:#x} , first8 {:#x} , last8 {:#x} , wider {:#x})) , MAP {} -- {}
@@ -2862,6 +2958,27 @@ pub fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a_xfer: u64, a_rights: u64, 
                 core::ptr::copy_nonoverlapping(rec.as_ptr(), a1 as *mut u8, 16);
             }
             0
+        }
+        CALL_CAP_BLOCK_PREFETCH => {
+            if a0 > u32::MAX as u64 || a1 > u32::MAX as u64 {
+                return EBADF;
+            }
+            if a_xfer == 0 || a_xfer > 8 || a2 != 0 || a_rights != 0 {
+                return EINVAL;
+            }
+            let identity = crate::experimental::scheduler::session_identity();
+            let channel = match crate::experimental::caps::block_check_span_for(
+                identity,
+                a0 as u32,
+                a1 as u32,
+                a_xfer as u32,
+            ) {
+                Ok(unit) => unit as usize,
+                Err(e) => return map_cap_error(e),
+            };
+            unsafe {
+                crate::ata::prefetch_sectors(channel, a1 as u32, a_xfer as u32) as i64
+            }
         }
         CALL_CAP_IOPORT_IN => {
             if a0 > u32::MAX as u64 || a1 > u16::MAX as u64 {

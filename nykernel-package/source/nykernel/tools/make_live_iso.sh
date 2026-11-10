@@ -75,6 +75,10 @@ WORK=target/live-iso
 rm -rf "$WORK"
 mkdir -p "$WORK/boot/grub"
 cp target/kernel.elf "$WORK/boot/kernel.elf"
+# A tiny readable file at the disc root, so the ring-3 proof can open a
+# PATH (not just walk names) and read its bytes back for the kernel to
+# compare. Fixed content: the proof's expected text is this line.
+printf 'Nyrqis ring 3 opened this file and read its bytes.\n' > "$WORK/HELLO.TXT"
 
 # One entry per device mode. The mode is selected by the kernel's own
 # `nyrqis.mode=` parsing (crate::device_mode), so the disc and the kernel

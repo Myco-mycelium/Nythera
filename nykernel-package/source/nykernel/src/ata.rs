@@ -594,6 +594,19 @@ pub fn cache_invalidate(channel: usize, lba: u32) {
     }
 }
 
+/// Install a sector that was just read from the device. The caller owns
+/// the miss accounting, because a prefetch and a demand read both fill a
+/// slot but only the demand path also copies it out.
+unsafe fn cache_install(channel: usize, lba: u32, sector: &[u8]) {
+    let size = sector_size(channel) as usize;
+    let slot = (lba as usize) % CACHE_SLOTS;
+    let entry = &mut (*core::ptr::addr_of_mut!(CACHE))[slot];
+    entry.valid = true;
+    entry.channel = channel as u8;
+    entry.lba = lba;
+    entry.data[..size].copy_from_slice(&sector[..size]);
+}
+
 /// Read one sector THROUGH the cache. A hit is a memory copy; a miss
 /// reads the device and installs the sector. Returns false when the
 /// device read failed (a miss is not a failure).
@@ -615,12 +628,42 @@ pub unsafe fn read_sector_cached(channel: usize, lba: u32, out: &mut [u8]) -> bo
     if !read_sector(channel, lba, out) {
         return false;
     }
-    entry.valid = true;
-    entry.channel = channel as u8;
-    entry.lba = lba;
-    entry.data[..size].copy_from_slice(&out[..size]);
+    cache_install(channel, lba, out);
     CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Bring `count` sectors starting at `lba` into the cache AHEAD of a span
+/// read, and return how many were actually fetched (already-cached
+/// sectors are skipped, not re-read). This is the readahead hint behind
+/// `0x5d`: it changes no caller-visible data, so a device failure here is
+/// a short prefetch, never an error the caller has to handle -- the span
+/// read that follows still reports its own failure honestly.
+///
+/// # Safety
+/// Same as [`read_sector`].
+pub unsafe fn prefetch_sectors(channel: usize, lba: u32, count: u32) -> u32 {
+    let size = sector_size(channel) as usize;
+    let mut fetched = 0u32;
+    let mut sector = [0u8; 2048];
+    for i in 0..count {
+        let l = match lba.checked_add(i) {
+            Some(l) => l,
+            None => break,
+        };
+        let slot = (l as usize) % CACHE_SLOTS;
+        let entry = &(*core::ptr::addr_of_mut!(CACHE))[slot];
+        if entry.valid && entry.lba == l && entry.channel as usize == channel {
+            continue;
+        }
+        if !read_sector(channel, l, &mut sector[..size]) {
+            break;
+        }
+        cache_install(channel, l, &sector[..size]);
+        CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        fetched += 1;
+    }
+    fetched
 }
 
 /// Called from the channel's IRQ handler: read the status register
