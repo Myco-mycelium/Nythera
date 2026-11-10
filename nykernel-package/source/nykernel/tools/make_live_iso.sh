@@ -83,6 +83,11 @@ printf 'Nyrqis ring 3 opened this file and read its bytes.\n' > "$WORK/HELLO.TXT
 # name and read it in SEVERAL block spans rather than a single prefix.
 # Deterministic content: the kernel compares every byte independently.
 awk 'BEGIN { for (i = 1; i <= 120; i++) printf "BIG.TXT record %04d: the ring-3 reader must match the kernel byte for byte.\n", i }' > "$WORK/BIG.TXT"
+# A file one directory DOWN, so the proof's path lookup must descend a
+# component rather than match a root name. Fixed content: the kernel reads
+# the same extent itself and compares every byte.
+mkdir -p "$WORK/NESTED"
+printf 'Nyrqis resolved this nested ISO9660 path one component at a time.\n' > "$WORK/NESTED/NOTE.TXT"
 
 # One entry per device mode. The mode is selected by the kernel's own
 # `nyrqis.mode=` parsing (crate::device_mode), so the disc and the kernel

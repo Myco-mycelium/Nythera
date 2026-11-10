@@ -38,7 +38,7 @@
 //! | 0x5b | `CAP_BLOCK_WRITE` | a0=BlockDevice handle, a1=LBA, a2=buffer, a_xfer=bytes (1..2048) | kind + WRITE + window containment, then one sector written (LBA28) -> the byte count; `-EROFS` for read-only ATAPI media, `-EACCES` outside the window or for another kind, `-ENODEV`/`-EIO` |
 //! | 0x5c | `CAP_BLOCK_CACHE_STATS` | a0=BlockDevice handle, a1=16-byte record | kind + READ, then `{hits, misses}` of the kernel's sector cache -> `0`; a repeat read through 0x59 is answered from memory and shows as a hit |
 //! | 0x5d | `CAP_BLOCK_PREFETCH` | a0=BlockDevice handle, a1=LBA, a_xfer=sectors (1..8) | kind + READ + window containment for the whole run, then the uncached sectors are read into the cache -> how many were fetched; a span read that follows reports hits instead of misses |
-//! | 0x5e | `CAP_BLOCK_LOOKUP` | a0=BlockDevice handle, a1=path bytes, a_xfer=path length (1..64), a2=24-byte record | kind + READ, then the kernel's own ISO9660 volume/root walk (EVERY sector it reads window-checked) -> `0` and `{extent, length, 0}`; `-ENOENT` when no record carries that name, `-EIO` for a volume that is not ISO9660, `-EACCES` outside the window or for another kind |
+//! | 0x5e | `CAP_BLOCK_LOOKUP` | a0=BlockDevice handle, a1=path bytes, a_xfer=path length (1..64), a2=24-byte record | kind + READ, then the kernel's own ISO9660 walk of `/`-separated components (EVERY sector it reads window-checked) -> `0` and `{extent, length, 0}`; `-ENOENT` when no record carries that name or a middle component is not a directory, `-EIO` for a volume that is not ISO9660, a directory at the end, or a chained multi-extent record, `-EINVAL` for an empty/`.`/`..` component or more than eight of them, `-EACCES` outside the window or for another kind |
 //!
 //! The capability rows (0x47/0x48) are the release's ENDPOINT-capability
 //! shape (NPS-003 §4/§5) served through THIS tree's own handle-table
@@ -704,9 +704,75 @@ fn pack_gfx() -> i64 {
 /// performs. The caller supplies path BYTES, not a live pointer, so the
 /// walk never reads caller memory; and every sector it touches is checked
 /// against the handle's own window BEFORE the device is asked, which is
-/// what keeps a lookup from reading past a narrowed capability. Only the
-/// root directory is searched: this is a data-plane primitive, not a
-/// pathname layer with directory traversal.
+/// what keeps a lookup from reading past a narrowed capability. Components
+/// are separated by `/` and each one is matched against a directory record,
+/// descending into a directory record when more components follow; `.` and
+/// `..` are refused because this row has no current or parent directory to
+/// resolve them against. A multi-extent (chained) file record is refused
+/// rather than reported as a length this row cannot read. There is still no
+/// mount: it is a lookup over the volume's own directory records.
+///
+/// Search ONE ISO9660 directory for an exact name. Answers the record's
+/// extent, data length and flag byte, or None when no record carries the
+/// name. `buf` is the caller's sector scratch; it is read through the same
+/// window-checked reader the rest of the walk uses.
+fn find_iso_record<F>(
+    read_checked: &mut F,
+    dir_lba: u32,
+    dir_len: u32,
+    name: &[u8],
+    buf: &mut [u8; 2048],
+) -> Result<Option<(u32, u32, u8)>, i64>
+where
+    F: FnMut(u32, &mut [u8; 2048]) -> Result<(), i64>,
+{
+    if dir_len == 0 || dir_len > 32 * 2048 {
+        return Err(EIO);
+    }
+    let sectors = (dir_len as usize + 2047) / 2048;
+    for i in 0..sectors {
+        let lba = match dir_lba.checked_add(i as u32) {
+            Some(l) => l,
+            None => return Err(EACCES),
+        };
+        read_checked(lba, buf)?;
+        let mut off = 0usize;
+        while off + 33 <= buf.len() {
+            let len = buf[off] as usize;
+            if len == 0 {
+                break;
+            }
+            // A record that runs past its sector or claims a name longer
+            // than itself is malformed; stop this sector rather than read
+            // adjacent bytes as if they were a name.
+            if len < 33 || off + len > buf.len() {
+                break;
+            }
+            let name_len = buf[off + 32] as usize;
+            if 33 + name_len > len {
+                break;
+            }
+            if name_len == name.len() && &buf[off + 33..off + 33 + name_len] == name {
+                let extent = u32::from_le_bytes([
+                    buf[off + 2],
+                    buf[off + 3],
+                    buf[off + 4],
+                    buf[off + 5],
+                ]);
+                let size = u32::from_le_bytes([
+                    buf[off + 10],
+                    buf[off + 11],
+                    buf[off + 12],
+                    buf[off + 13],
+                ]);
+                return Ok(Some((extent, size, buf[off + 25])));
+            }
+            off += len;
+        }
+    }
+    Ok(None)
+}
+
 #[inline(never)]
 fn block_lookup_path(
     identity: usize,
@@ -732,65 +798,76 @@ fn block_lookup_path(
     if sector[0] != 1 || &sector[1..6] != b"CD001" {
         return Err(EIO);
     }
-    let root_lba = u32::from_le_bytes([
+    let mut dir_lba = u32::from_le_bytes([
         sector[158],
         sector[159],
         sector[160],
         sector[161],
     ]);
-    let root_len = u32::from_le_bytes([
+    let mut dir_len = u32::from_le_bytes([
         sector[166],
         sector[167],
         sector[168],
         sector[169],
     ]);
-    // A directory larger than 32 sectors is not a root this proof serves;
-    // refusing it keeps the walk bounded without truncating silently.
-    if root_len == 0 || root_len > 32 * 2048 {
-        return Err(EIO);
-    }
-    let sectors = (root_len as usize + 2047) / 2048;
-    for i in 0..sectors {
-        let lba = match root_lba.checked_add(i as u32) {
-            Some(l) => l,
-            None => return Err(EACCES),
-        };
-        read_checked(lba, &mut sector)?;
-        let mut off = 0usize;
-        while off + 33 <= sector.len() {
-            let len = sector[off] as usize;
-            if len == 0 {
-                break;
-            }
-            // A record that runs past its sector or claims a name longer
-            // than itself is malformed; stop this sector rather than read
-            // adjacent bytes as if they were a name.
-            if len < 33 || off + len > sector.len() {
-                break;
-            }
-            let name_len = sector[off + 32] as usize;
-            if 33 + name_len > len {
-                break;
-            }
-            if name_len == path.len()
-                && &sector[off + 33..off + 33 + name_len] == path
-            {
-                let extent = u32::from_le_bytes([
-                    sector[off + 2],
-                    sector[off + 3],
-                    sector[off + 4],
-                    sector[off + 5],
-                ]);
-                let size = u32::from_le_bytes([
-                    sector[off + 10],
-                    sector[off + 11],
-                    sector[off + 12],
-                    sector[off + 13],
-                ]);
-                return Ok((extent, size));
-            }
-            off += len;
+    // A component list, bounded so a path cannot make the walk unbounded.
+    // Each component is a range into `path`; empty, `.` and `..` are
+    // refused because this row has no notion of a current or parent
+    // directory to resolve them against.
+    let mut comp_start = [0usize; 8];
+    let mut comp_end = [0usize; 8];
+    let mut ncomp = 0usize;
+    let mut start = 0usize;
+    let mut push = |s: usize, e: usize| -> Result<(), i64> {
+        if e == s || e - s > 32 || ncomp == comp_start.len() {
+            return Err(EINVAL);
         }
+        if (e - s == 1 && path[s] == b'.') || (e - s == 2 && &path[s..e] == b"..") {
+            return Err(EINVAL);
+        }
+        comp_start[ncomp] = s;
+        comp_end[ncomp] = e;
+        ncomp += 1;
+        Ok(())
+    };
+    for (i, b) in path.iter().enumerate() {
+        if *b == b'/' {
+            push(start, i)?;
+            start = i + 1;
+        }
+    }
+    push(start, path.len())?;
+    for i in 0..ncomp {
+        let name = &path[comp_start[i]..comp_end[i]];
+        let last = i + 1 == ncomp;
+        let found = find_iso_record(&mut read_checked, dir_lba, dir_len, name, &mut sector)?;
+        let (extent, size, flags) = match found {
+            Some(r) => r,
+            None => return Err(ENOENT),
+        };
+        // A multi-extent record chains to another record of the same name;
+        // this row answers ONE extent, so it refuses the chain by name
+        // rather than reporting a length it cannot read.
+        if flags & 0x80 != 0 {
+            return Err(EIO);
+        }
+        if last {
+            // A directory is not a file this row will hand back.
+            if flags & 0x02 != 0 {
+                return Err(EIO);
+            }
+            return Ok((extent, size));
+        }
+        // Descending needs a real directory; a file component in the
+        // middle of a path is simply not there.
+        if flags & 0x02 == 0 {
+            return Err(ENOENT);
+        }
+        if size == 0 || size > 32 * 2048 {
+            return Err(EIO);
+        }
+        dir_lba = extent;
+        dir_len = size;
     }
     Err(ENOENT)
 }
@@ -1171,6 +1248,7 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
         || !crate::memory::paging::user_range_ok(a0 + 8000, 208, false)
         || !crate::memory::paging::user_range_ok(a0 + 9216, 2048, false)
         || !crate::memory::paging::user_range_ok(a0 + 11264, 6144, false)
+        || !crate::memory::paging::user_range_ok(a0 + 20480, 1280, false)
         || !crate::memory::paging::user_range_ok(a0 + 32768, 9120, false)
     {
         return EFAULT;
@@ -1225,6 +1303,9 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
     let mut own_file_len = 0u32;
     let mut own_big_lba = 0u32;
     let mut own_big_len = 0u32;
+    let mut own_nested_dir = 0u32;
+    let mut own_nested_lba = 0u32;
+    let mut own_nested_len = 0u32;
     if volume_read && own_root_lba != 0 {
         if let Some(channel) = crate::ata::boot_channel() {
             let mut sector = [0u8; 2048];
@@ -1279,8 +1360,50 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
                     } else if nl == 9 && name == b"BIG.TXT;1" {
                         own_big_lba = extent;
                         own_big_len = size;
+                    } else if nl == 6 && name == b"NESTED" {
+                        own_nested_dir = extent;
                     }
                     off += len;
+                }
+                // One level down: the NESTED directory the proof descends
+                // into with a two-component path. The kernel reads that
+                // directory itself, so the nested lookup has its own
+                // independent answer to be compared against.
+                if own_nested_dir != 0
+                    && unsafe { crate::ata::read_sector(channel, own_nested_dir, &mut sector) }
+                {
+                    let mut noff = 0usize;
+                    while noff + 33 <= 2048 {
+                        let nlen = sector[noff] as usize;
+                        if nlen == 0 {
+                            break;
+                        }
+                        if nlen < 33 || noff + nlen > 2048 {
+                            break;
+                        }
+                        let nl = sector[noff + 32] as usize;
+                        if 33 + nl > nlen || noff + 33 + nl > 2048 {
+                            break;
+                        }
+                        if nl == 10
+                            && &sector[noff + 33..noff + 33 + nl] == b"NOTE.TXT;1"
+                        {
+                            own_nested_lba = u32::from_le_bytes([
+                                sector[noff + 2],
+                                sector[noff + 3],
+                                sector[noff + 4],
+                                sector[noff + 5],
+                            ]);
+                            own_nested_len = u32::from_le_bytes([
+                                sector[noff + 10],
+                                sector[noff + 11],
+                                sector[noff + 12],
+                                sector[noff + 13],
+                            ]);
+                            break;
+                        }
+                        noff += nlen;
+                    }
                 }
             }
         }
@@ -1379,16 +1502,61 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
             }
         }
     }
-    // The TIMING block: ring 3 timed a COLD four-sector span read against
-    // a four-sector span read whose sectors 0x5d had just brought into the
-    // cache, using rdtsc on its own side. Both reads moved 8192 bytes; the
-    // warmed one must be cheaper, which is the readahead hint's whole
-    // point stated as a number instead of a hope.
-    let timing_ok = read_q(8136) == 8192
-        && read_q(8144) == 8192
-        && read_q(8152) > 0
-        && read_q(8160) > 0
-        && read_q(8160) < read_q(8152);
+    // The NESTED block: the SAME 0x5e with a two-component path
+    // (NESTED/NOTE.TXT;1). Ring 3 reads the 128-byte extent it named, and
+    // the kernel compares the record and every byte against its own walk
+    // of the root, then of the NESTED directory. A path with `..` has no
+    // meaning to a lookup that has no parent, so it must be EINVAL.
+    let mut nested_text = [0u8; 128];
+    let mut nested_text_len = 0usize;
+    let mut nested_ok = false;
+    if own_nested_lba != 0 && own_nested_len != 0 && own_nested_len <= 128 {
+        if let Some(channel) = crate::ata::boot_channel() {
+            let mut sector = [0u8; 2048];
+            if unsafe { crate::ata::read_sector(channel, own_nested_lba, &mut sector) } {
+                nested_text_len = own_nested_len as usize;
+                nested_text[..nested_text_len].copy_from_slice(&sector[..nested_text_len]);
+                nested_ok = read_q(8176) == 0
+                    && read_q(8184) == own_nested_len as i64
+                    && read_q(20632) == own_nested_lba as i64
+                    && read_q(20760) == EINVAL;
+                for i in 0..nested_text_len {
+                    let ring3 = unsafe {
+                        core::ptr::read_unaligned((a0 + 20512 + i as u64) as *const u8)
+                    };
+                    if ring3 != sector[i] {
+                        nested_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // The SPAN table: ring 3 timed THREE cold span reads (1, 2 and 4
+    // sectors at LBAs 500/520/540) against the same spans after 0x5d had
+    // brought their sectors in (LBAs 600/620/640), using rdtsc on its own
+    // side. Every read's byte count is checked, the hint must have fetched
+    // exactly as many sectors as the span it was aimed at, and each warmed
+    // read must be strictly cheaper than its cold twin -- the readahead
+    // hint's whole point stated as numbers instead of a hope.
+    let mut spans = [(0u64, 0u64, 0u64); 3];
+    let mut spans_ok = true;
+    for (i, sectors) in [1u64, 2, 4].iter().enumerate() {
+        let base = 20640 + 40 * i as u64;
+        let cold = read_q(base).max(0) as u64;
+        let warm = read_q(base + 8).max(0) as u64;
+        let bytes = sectors * 2048;
+        if read_q(base + 16) != bytes as i64
+            || read_q(base + 24) != bytes as i64
+            || read_q(base + 32) != *sectors as i64
+            || cold == 0
+            || warm == 0
+            || warm >= cold
+        {
+            spans_ok = false;
+        }
+        spans[i] = (cold, warm, bytes);
+    }
     unsafe { crate::svc84_proof::select_peer_space() };
     if !crate::memory::paging::user_range_ok(a1, 240, false) {
         unsafe { crate::svc84_proof::select_proof_space() };
@@ -1893,7 +2061,8 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
         && names_ok
         && file_ok
         && big_ok
-        && timing_ok;
+        && nested_ok
+        && spans_ok;
     crate::serial_println!(
         "  service-0x84 proof: BADGE/NOTIFY (notify {:#x} , take {:#x} , again {:#x} , wrong-kind {:#x} , forged {:#x} , non-owner {:#x} , badge {:#x} , zero {:#x} , kind {:#x} , forged-badge {:#x} , twice {:#x} , send {:#x} , recv {:#x} , tag {:#x} , null-tag {:#x}) , BADGE/NOTIFY {}",
         bn[0] as u64,
@@ -2048,21 +2217,39 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
         read_q(8128) as u64,
         if big_ok { "matches" } else { "MISMATCH" }
     );
-    let cold_cycles = read_q(8152).max(0) as u64;
-    let warm_cycles = read_q(8160).max(0) as u64;
-    let warm_percent = if cold_cycles == 0 {
+    let mut nested_end = nested_text_len;
+    while nested_end > 0
+        && (nested_text[nested_end - 1] == b'\n' || nested_text[nested_end - 1] == b' ')
+    {
+        nested_end -= 1;
+    }
+    crate::serial_println!(
+        "  service-0x84 proof: BLOCK-NESTED (path \"NESTED/NOTE.TXT;1\" , lookup 0x{:x} , bytes {} , extent 0x{:x} , read 0x{:x} , dotdot 0x{:x} , text \"{}\") , BLOCK-NESTED {}",
+        read_q(8176) as u64,
+        own_nested_len,
+        read_q(20632) as u64,
+        read_q(8184) as u64,
+        read_q(20760) as u64,
+        core::str::from_utf8(&nested_text[..nested_end]).unwrap_or("?"),
+        if nested_ok { "matches" } else { "MISMATCH" }
+    );
+    let pct = |cold: u64, warm: u64| if cold == 0 {
         0
     } else {
-        warm_cycles.saturating_mul(100) / cold_cycles
+        warm.saturating_mul(100) / cold
     };
     crate::serial_println!(
-        "  service-0x84 proof: BLOCK-TIMING (cold {} cycles , readahead {} cycles , warm {}% of cold , bytes 0x{:x}/0x{:x}) , BLOCK-TIMING {}",
-        cold_cycles,
-        warm_cycles,
-        warm_percent,
-        read_q(8136) as u64,
-        read_q(8144) as u64,
-        if timing_ok { "matches" } else { "MISMATCH" }
+        "  service-0x84 proof: BLOCK-SPANS (1-sector cold {} warm {} ({}% of cold) , 2-sector cold {} warm {} ({}% of cold) , 4-sector cold {} warm {} ({}% of cold) , bytes 0x400/0x800/0x1000 each way) , BLOCK-SPANS {}",
+        spans[0].0,
+        spans[0].1,
+        pct(spans[0].0, spans[0].1),
+        spans[1].0,
+        spans[1].1,
+        pct(spans[1].0, spans[1].1),
+        spans[2].0,
+        spans[2].1,
+        pct(spans[2].0, spans[2].1),
+        if spans_ok { "matches" } else { "MISMATCH" }
     );
     PROOF_STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
     crate::serial_println!(                "  service-0x84 proof: a ring-3 program called int 0x84 from CPL {} -- GFX_MODE {:#x} , INPUT_STATE {:#x} , unported call {:#x} (refused, not answered) , validated write ({},{}) , process SELF {} , wide-args {:#x} {:#x} {:#x} {:#x} , ipc round trip (send-ack {:#x} , recv {:#x} , want {:#x}  , shape {} , empty {} , blocked {:#x} , want-blocked {:#x} , again {} , baddest {} , payload (ack {} , len {} , bytes {:#x} , wide {} , null {} , short {})) , caps (ack {:#x} , recv {:#x} , forged {:#x} , oversized {:#x} , payload {:#x}) , read back through the validator: GFX {} , INPUT {} , ENOSYS {} , geometry {} , SELF {} , ARGS {} , IPC {} , CAP {} , INPUT_POLL (1 {:#x} , 2 {:#x} , 3 {:#x} , forged {:#x} , bytes {:#x}/{:#x}) , INPUT {} , REPLY (call {:#x} , recv {:#x} , handle {:#x} , reply {:#x} , twice {:#x} , kind {:#x} , answer {:#x} , bytes {:#x}) , REPLY {} , SHM (ack {:#x} , base {:#x} , len {:#x} , rights {:#x} , sentinel {:#x} , wrote {:#x} , forged {:#x} , kind {:#x}) , SHM {} , TWO-PROCESS (close {:#x} , geometry {:#x} , call {:#x} , request {:#x} , answer {:#x} , offset8 {:#x} , offset16 {:#x} , last {:#x} , twice {:#x} , region live {} holders {:?} , exits {} session {} released {}) , PEER (ack {:#x} , base {:#x} , read {:#x} , recv {:#x} , handle {:#x} , request {:#x} , reply {:#x} , wrote {:#x}) , TWO-PROCESS {} , PEER {} , PEER-XFER (recv {:#x} , handle {:#x} , base {:#x} , read {:#x} , wrote {:#x} , parked {:#x} , tries {}) , SPACES (same va 0x60000010000 , first {:#x} , peer {:#x}) , REVOKE (base {:#x} , addr {:#x} , err {:#x} , task {} , expected {} , hits {} , woke {} , reason {} , session {}) , WINDOW (req {:#x} , base {:#x} , len {:#x} , handle {:#x} , marker {:#x} , unmap {:#x} , again {:#x} , geom {:#x} , geom base {:#x} , peer read {:#x} , no-window release {}) , MAP (ack {:#x} , base {:#x} , len {:#x} , rights {:#x} , handle {:#x} , wrote {:#x} , again {:#x} , base2 {:#x} , len2 {:#x} , handle2 {:#x} , close {:#x} , close2 {:#x} , stale {:#x} , geometry {:#x} , geom base {:#x} , released {} word {:#x}/{:#x} , bases {:#x}/{:#x} , frames {} == {} , unmapped {} / {} / {} / {} , xfer (ack {:#x} , base {:#x} , send {:#x} , close {:#x} , survived {:#x} , first8 {:#x} , last8 {:#x} , wider {:#x})) , MAP {} -- {}

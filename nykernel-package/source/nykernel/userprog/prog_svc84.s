@@ -1622,55 +1622,183 @@ _start:
     int $0x84
     mov %rax, 8128(%rbx)
 
-    /* 25g. TIMING: a COLD four-sector span read (LBA 500, 8192 bytes) into
-       BUF+21504, timed with rdtsc on THIS side. Ack at BUF+8136, the cycle
-       count at BUF+8152. */
+    /* 25g. A NESTED path (two components): the SAME 0x5e must descend into
+       the NESTED directory and name NOTE.TXT;1 there. Ack at BUF+8176, the
+       record's extent at BUF+20632. */
+    mov $6, %rdi
+    lea .Lnested_name(%rip), %rsi
+    lea 20480(%rbx), %rdx
+    mov $17, %r10
+    xor %r8, %r8
+    mov $0x5e, %rax
+    int $0x84
+    mov %rax, 8176(%rbx)
+    mov 20480(%rbx), %r12
+    mov %r12, 20632(%rbx)
+    mov 20488(%rbx), %r13
+    /* 25h. Read the whole 128-byte file the nested lookup named into
+       BUF+20512. Ack at BUF+8184. */
+    mov $6, %rdi
+    mov %r12, %rsi
+    lea 20512(%rbx), %rdx
+    mov %r13, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 8184(%rbx)
+    /* 25i. `..` in a path has no meaning to a lookup that keeps no parent:
+       the kernel must refuse it EINVAL (BUF+20760) before touching a
+       sector. */
+    mov $6, %rdi
+    lea .Ldotdot_name(%rip), %rsi
+    lea 20480(%rbx), %rdx
+    mov $14, %r10
+    xor %r8, %r8
+    mov $0x5e, %rax
+    int $0x84
+    mov %rax, 20760(%rbx)
+
+    /* 25j. SPAN TABLE: three cold span reads (1, 2 and 4 sectors at LBAs
+       500/520/540) each timed with rdtsc, then the SAME span at
+       600/620/640 after 0x5d brought it in -- the device work happens in
+       the hint, so the timed read is memory copies. Per size, stride 40
+       bytes at BUF+20640: cold cycles +0, warm +8, cold ack +16, warm ack
+       +24, hint ack +32. */
+    /* ---- 1 sector ---- */
     rdtsc
     shl $32, %rdx
     or %rdx, %rax
-    mov %rax, 8168(%rbx)
+    mov %rax, 20768(%rbx)
     mov $6, %rdi
     mov $500, %rsi
+    lea 21504(%rbx), %rdx
+    mov $2048, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 20656(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov 20768(%rbx), %rcx
+    sub %rcx, %rax
+    mov %rax, 20640(%rbx)
+    mov $6, %rdi
+    mov $600, %rsi
+    xor %rdx, %rdx
+    mov $1, %r10
+    xor %r8, %r8
+    mov $0x5d, %rax
+    int $0x84
+    mov %rax, 20672(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, 20768(%rbx)
+    mov $6, %rdi
+    mov $600, %rsi
+    lea 21504(%rbx), %rdx
+    mov $2048, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 20664(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov 20768(%rbx), %rcx
+    sub %rcx, %rax
+    mov %rax, 20648(%rbx)
+    /* ---- 2 sectors ---- */
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, 20768(%rbx)
+    mov $6, %rdi
+    mov $520, %rsi
+    lea 21504(%rbx), %rdx
+    mov $4096, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 20696(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov 20768(%rbx), %rcx
+    sub %rcx, %rax
+    mov %rax, 20680(%rbx)
+    mov $6, %rdi
+    mov $620, %rsi
+    xor %rdx, %rdx
+    mov $2, %r10
+    xor %r8, %r8
+    mov $0x5d, %rax
+    int $0x84
+    mov %rax, 20712(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, 20768(%rbx)
+    mov $6, %rdi
+    mov $620, %rsi
+    lea 21504(%rbx), %rdx
+    mov $4096, %r10
+    xor %r8, %r8
+    mov $0x59, %rax
+    int $0x84
+    mov %rax, 20704(%rbx)
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov 20768(%rbx), %rcx
+    sub %rcx, %rax
+    mov %rax, 20688(%rbx)
+    /* ---- 4 sectors ---- */
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, 20768(%rbx)
+    mov $6, %rdi
+    mov $540, %rsi
     lea 21504(%rbx), %rdx
     mov $8192, %r10
     xor %r8, %r8
     mov $0x59, %rax
     int $0x84
-    mov %rax, 8136(%rbx)
+    mov %rax, 20736(%rbx)
     rdtsc
     shl $32, %rdx
     or %rdx, %rax
-    mov 8168(%rbx), %rcx
+    mov 20768(%rbx), %rcx
     sub %rcx, %rax
-    mov %rax, 8152(%rbx)
-    /* 25h. The READAHEAD hint (0x5d) for LBA 600's four sectors, then the
-       SAME span read through 0x59: the device work happened in the hint,
-       so this read is memory copies. Ack at BUF+8144, cycles at BUF+8160. */
+    mov %rax, 20720(%rbx)
     mov $6, %rdi
-    mov $600, %rsi
+    mov $640, %rsi
     xor %rdx, %rdx
     mov $4, %r10
     xor %r8, %r8
     mov $0x5d, %rax
     int $0x84
+    mov %rax, 20752(%rbx)
     rdtsc
     shl $32, %rdx
     or %rdx, %rax
-    mov %rax, 8168(%rbx)
+    mov %rax, 20768(%rbx)
     mov $6, %rdi
-    mov $600, %rsi
+    mov $640, %rsi
     lea 21504(%rbx), %rdx
     mov $8192, %r10
     xor %r8, %r8
     mov $0x59, %rax
     int $0x84
-    mov %rax, 8144(%rbx)
+    mov %rax, 20744(%rbx)
     rdtsc
     shl $32, %rdx
     or %rdx, %rax
-    mov 8168(%rbx), %rcx
+    mov 20768(%rbx), %rcx
     sub %rcx, %rax
-    mov %rax, 8160(%rbx)
+    mov %rax, 20728(%rbx)
 
     /* 14. EXIT (0x4e): releases what this table still holds and
        terminates THIS task. The proof's verdict is read by task 0, which
@@ -1689,6 +1817,10 @@ _start:
     .ascii "BIG.TXT;1"
 .Lmissing_name:
     .ascii "NOPE.TXT;1"
+.Lnested_name:
+    .ascii "NESTED/NOTE.TXT;1"
+.Ldotdot_name:
+    .ascii "../HELLO.TXT;1"
 
 .hang:
     pause

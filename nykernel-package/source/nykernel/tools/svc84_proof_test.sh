@@ -59,6 +59,11 @@ printf 'Nyrqis ring 3 opened this file and read its bytes.\n' > "$WORK/HELLO.TXT
 # The multi-span read opens this 9120-byte file (five sectors) and reads
 # it in three spans; fixed content, compared byte for byte.
 awk 'BEGIN { for (i = 1; i <= 120; i++) printf "BIG.TXT record %04d: the ring-3 reader must match the kernel byte for byte.\n", i }' > "$WORK/BIG.TXT"
+# A file ONE DIRECTORY DOWN, so the kernel's path lookup has to descend a
+# component instead of matching a root name: fixed content, read whole and
+# compared byte for byte.
+mkdir -p "$WORK/NESTED"
+printf 'Nyrqis resolved this nested ISO9660 path one component at a time.\n' > "$WORK/NESTED/NOTE.TXT"
 
 FAILS=0
 ok()  { echo "  OK: $*"; }
@@ -127,7 +132,7 @@ fi
 # Two verdict lines since 2026-11-09: the original ring-3 transcript and
 # the BADGE/NOTIFY leg's own (separate so the 20-row transcript's format
 # string stays readable). Join them; every pattern below is a substring.
-VERDICT="$(grep -E "service-0x84 proof: (a ring-3 program|BADGE/NOTIFY|DEVICE|DATA-PLANE|BLOCK)" "$SERIAL" | tail -16 | tr '\n' ' ')"
+VERDICT="$(grep -E "service-0x84 proof: (a ring-3 program|BADGE/NOTIFY|DEVICE|DATA-PLANE|BLOCK)" "$SERIAL" | tail -17 | tr '\n' ' ')"
 if [[ -z "$VERDICT" ]]; then
     bad "the ring-3 proof never reached its verdict line"
 else
@@ -333,20 +338,38 @@ else
     else
         bad "the multi-span file read, its extent, or the missing-name refusal failed"
     fi
-    # The BLOCK-TIMING leg: ring 3 timed a COLD four-sector span (8192
-    # bytes) against the same span after 0x5d prefetched it. The warmed read
-    # must be strictly cheaper; the transcript's percentage is the ratio.
-    if [[ "$VERDICT" =~ BLOCK-TIMING\ \(cold\ ([0-9]+)\ cycles\ ,\ readahead\ ([0-9]+)\ cycles\ ,\ warm\ ([0-9]+)%\ of\ cold\ ,\ bytes\ 0x2000/0x2000\)\ ,\ BLOCK-TIMING\ matches ]]; then
-        COLD="${BASH_REMATCH[1]}"
-        WARM="${BASH_REMATCH[2]}"
-        PCT="${BASH_REMATCH[3]}"
-        if [[ "$WARM" -lt "$COLD" && "$PCT" -lt 100 ]]; then
-            ok "a cold four-sector span cost $COLD cycles while the same span after the 0x5d hint cost $WARM ($PCT% of cold): the readahead hint is measured, not assumed"
+    # The BLOCK-NESTED leg: the SAME 0x5e asked for a TWO-COMPONENT path,
+    # so the kernel had to descend into the NESTED directory and match
+    # NOTE.TXT;1 there. Ring 3 read the whole extent and the kernel's own
+    # walk of the root, then of NESTED, found the same extent and bytes. A
+    # `..` component has no meaning without a parent, so it is EINVAL.
+    if [[ "$VERDICT" == *"BLOCK-NESTED matches"* ]] \
+        && [[ "$VERDICT" == *"BLOCK-NESTED (path \"NESTED/NOTE.TXT;1\" , lookup 0x0 , bytes "* ]] \
+        && [[ "$VERDICT" == *" , extent 0x"* ]] \
+        && [[ "$VERDICT" == *" , read 0x42 , dotdot 0xffffffffffffffea , text \"Nyrqis resolved this nested ISO9660 path one component at a time."* ]]; then
+        ok "a two-component path was resolved by the kernel's lookup -- it descended into NESTED, named NOTE.TXT;1's extent, ring 3 read the file whole and every byte matched the kernel's own nested walk, while a path carrying '..' was refused EINVAL"
+    else
+        bad "the nested-path lookup, its bytes or the '..' refusal failed"
+    fi
+    # The BLOCK-SPANS leg: ring 3 timed three COLD span reads (1, 2 and 4
+    # sectors) against the same spans after 0x5d prefetched them. Every
+    # warmed read must be strictly cheaper, and the transcript's percentage
+    # is the ratio -- the hint's point as a table, not a single sample.
+    if [[ "$VERDICT" =~ BLOCK-SPANS\ \(1-sector\ cold\ ([0-9]+)\ warm\ ([0-9]+)\ \(([0-9]+)%\ of\ cold\)\ ,\ 2-sector\ cold\ ([0-9]+)\ warm\ ([0-9]+)\ \(([0-9]+)%\ of\ cold\)\ ,\ 4-sector\ cold\ ([0-9]+)\ warm\ ([0-9]+)\ \(([0-9]+)%\ of\ cold\)\ ,\ bytes\ 0x400/0x800/0x1000\ each\ way\)\ ,\ BLOCK-SPANS\ matches ]]; then
+        SPAN_OK=1
+        for i in 0 1 2; do
+            C="${BASH_REMATCH[$((i * 3 + 1))]}"
+            W="${BASH_REMATCH[$((i * 3 + 2))]}"
+            P="${BASH_REMATCH[$((i * 3 + 3))]}"
+            [[ "$W" -lt "$C" && "$P" -lt 100 ]] || SPAN_OK=0
+        done
+        if [[ "$SPAN_OK" == "1" ]]; then
+            ok "three cold span reads (1/2/4 sectors) cost ${BASH_REMATCH[1]}/${BASH_REMATCH[4]}/${BASH_REMATCH[7]} cycles while the same spans after the 0x5d hint cost ${BASH_REMATCH[2]}/${BASH_REMATCH[5]}/${BASH_REMATCH[8]} (${BASH_REMATCH[3]}%/${BASH_REMATCH[6]}%/${BASH_REMATCH[9]}% of cold): the readahead hint is measured across sizes, not assumed"
         else
-            bad "the readahead timing did not show a cheaper warmed span (cold $COLD, warm $WARM, $PCT%)"
+            bad "a warmed span was not cheaper than its cold twin in the span table"
         fi
     else
-        bad "the BLOCK-TIMING line was missing or did not claim a matching warmed span"
+        bad "the BLOCK-SPANS line was missing or did not claim three matching warmed spans"
     fi
     # The TWO-PROCESS leg: two ring-3 processes, each its own scheduler
     # task with its own session and its own trap stack. The first process

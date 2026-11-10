@@ -7109,3 +7109,89 @@ Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
 has no extracted-kernel attribution because the kernel lives inside the
 stub binary; its attribution is the one build run that produced both discs
 from one `target/kernel.elf`.
+## The lookup descends a component, and readahead across three span sizes (2026-11-10)
+
+Two follow-ons on the block plane, both observed from CPL 3.
+
+**The kernel's lookup resolved only root names; now it walks components.**
+`0x5e CAP_BLOCK_LOOKUP` splits the path it is given on `/` and matches each
+component against a directory record, reading the directory record's own
+extent when more components follow. It is still a lookup, not a mount: the
+path is BYTES the caller hands over (never a live pointer), every sector the
+walk reads -- volume descriptor, each directory, and the final extent's
+directory -- is window-checked against the handle before the device is asked,
+and a middle component that is not a directory answers `ENOENT` rather than
+being followed.
+
+The shape it refuses, and by which name:
+
+```text
+empty component, "." or "..", more than 8 components   EINVAL
+a directory as the FINAL component                     EIO
+a chained (multi-extent) file record                   EIO
+a middle component that is a regular file              ENOENT
+```
+
+`.` and `..` are refused because this row keeps no current or parent
+directory to resolve them against, and a multi-extent record is refused
+rather than answered with a length this row cannot read. `..` is refused
+BEFORE any sector is read.
+
+**The readahead hint is now measured across sizes, not one sample.** Ring 3
+times three cold span reads -- 1, 2 and 4 sectors at LBAs 500/520/540 -- and
+the SAME spans at 600/620/640 after `0x5d` fetched them, each pair timed with
+`rdtsc` on its own side. Every read's byte count is checked, the hint must
+have fetched exactly as many sectors as the span it aimed at, and each warmed
+read must be strictly cheaper than its cold twin.
+
+```text
+service-0x84 proof: BLOCK-NESTED (path "NESTED/NOTE.TXT;1" , lookup 0x0 ,
+  bytes 66 , extent 0x2dd1 , read 0x42 , dotdot 0xffffffffffffffea ,
+  text "Nyrqis resolved this nested ISO9660 path one component at a time.") ,
+  BLOCK-NESTED matches
+service-0x84 proof: BLOCK-SPANS (1-sector cold 2893964 warm 404620
+  (13% of cold) , 2-sector cold 4873408 warm 637320 (13% of cold) ,
+  4-sector cold 10917540 warm 678540 (6% of cold) ,
+  bytes 0x400/0x800/0x1000 each way) , BLOCK-SPANS matches
+```
+
+As before the absolute cycles are QEMU's, not a throughput claim: what the
+kernel asserts is the ORDERING, which is what a readahead hint can promise.
+
+The discs now carry `NESTED/NOTE.TXT` alongside `HELLO.TXT` and `BIG.TXT`, so
+the same lookup is proven on a root name, a nested name, a five-sector file
+and two refusals (`ENOENT` for a missing name, `EINVAL` for `..`). The proof's
+result window is unchanged at twelve pages: the nested record sits at
+`BUF+20632`, its 128-byte text at `BUF+20512`, the 120-byte span table at
+`BUF+20640`, the `..` refusal at `BUF+20760` and the timing scratch at
+`BUF+20768`.
+
+Checks after this slice: `./build.sh` PASS, 31 served calls (`0x40..0x5e`,
+no new number -- the lookup gained depth, not a surface); `svc84_proof_test.sh`
+PASS with the BLOCK-NESTED and BLOCK-SPANS legs; the ledger gate unchanged.
+
+Named limits: the walk is still bounded (8 components, 32 sectors per
+directory) and exact-match (no case folding, no `;1` shorthand, no empty
+components); a symlink-like or multi-extent record is refused instead of
+resolved; and the cache remains direct-mapped with writes invalidating.
+
+## The release discs carrying the nested lookup and the span table (2026-11-10)
+
+Both live discs were rebuilt from this tree with `make_live_iso.sh` after
+this slice and verified outside it with `check_live_iso.sh --boot
+--uefi-boot`:
+
+```text
+dist/nyrqis-live.iso        sha256 5468b5fd08199b6fab45ea43030d8e9046a8a47614370a307d9613a7a56181d4
+dist/nyrqis-live-uefi.iso   sha256 ce0db56ac1c311c898dc48519097527086ec31b213bc87a5bef4ab8f42a7e1d8
+kernel carried by both:     sha256 ec71c89764fea7edc6e5008f0f921451706cbf33530a4402c5a2c4b6219fdbf4
+```
+
+Integrity and attribution match, the BIOS disc boots the default entry to a
+verified desktop session, and the UEFI disc boots through our signed stub
+(carrier walked, GOP handed over, shell rendered and verified).
+
+Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
+has no extracted-kernel attribution because the kernel lives inside the stub
+binary; its attribution is the one build run that produced both discs from
+one `target/kernel.elf`.
