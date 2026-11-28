@@ -1266,7 +1266,7 @@ byte that matters most is the value header, which packs the type in its low five
 bits and `width - 1` in its top three: the width is checked against the type's
 own maximum before it decides how many bytes to read, which is what makes the
 fixture's two-byte `int` 1000 read as 1000 rather than as 232. A fifth real
-fixture (`userprog/classes_annotations.dex`, 724 bytes) carries a class
+fixture (`userprog/classes_annotations.dex`, 744 bytes) carries a class
 annotation with an int, a string and an array two levels deep around another
 array, one annotation each on a field, a method and that method's parameters
 (covering all three visibilities), and a static-values array for its two static
@@ -1357,6 +1357,22 @@ type 0 in the fields fixture, and its methods are make/run/size because names
 sort by index. Ten permanent boot controls -- a swapped pair and a copied entry
 per table -- require each named refusal, and every entry in all ten files still
 resolves, so a reader that validated entries one at a time would accept them.
+
+**2026-11-28 (third): a member index declared in two lists is refused.** The
+within-list rule (`ClassDataDuplicateMember`, a zero delta after a list's first
+entry) cannot see the other shape, because each list is sorted and unique on its
+own and the repeated index names a real table entry: a field declared BOTH
+static and instance, or a method declared BOTH direct and virtual. `class_data`
+now compares the two field lists with each other and the two method lists with
+each other once all four have parsed, refusing an overlap as
+`ClassDataDuplicateAcrossLists`; the comparison is a merge walk over the
+ascending absolute indices, so it allocates nothing, and field indices are only
+ever compared with field indices because `field_ids` and `method_ids` are
+separate namespaces. Two permanent controls on `classes_fields.dex` move one
+entry into the second list of its kind (delta 0 for the instance field, delta 1
+for the virtual method) keeping the item's 22-byte span, and a third shows the
+same three methods split 2+1 across direct and virtual with distinct indices
+being accepted.
 
 ## Phase 7 -- GPU / graphics kernel path ⬜
 

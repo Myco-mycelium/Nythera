@@ -5,6 +5,37 @@ Nyrqis repository. Update it in the same commit as any document or code
 change, per NPC-001 §6.5 and NPC-003 §6.2.
 
 ## Last Updated
+2026-11-28 (third) -- **A DEX member index declared in two of a class's lists is
+refused.**
+
+Android: `class_data_item`'s four lists must each be sorted by member index with
+no duplicates, which `ClassDataDuplicateMember` enforces from the delta -- a zero
+delta after a list's first entry names the previous member again. That rule
+cannot see the other shape, because each list is sorted and unique on its own, a
+list's first entry is exempt, and the repeated index names a perfectly valid
+table entry: a field declared BOTH static and instance, or a method declared
+BOTH direct and virtual. `class_data` now compares the two field lists with each
+other and the two method lists with each other once all four have parsed,
+refusing an overlap as `ClassDataDuplicateAcrossLists`. The comparison is a
+merge walk over the absolute indices (`lists_share_index`), which is one pass
+and no allocation because `class_members` has already refused any non-advancing
+delta; a field index is never compared with a method index, since `field_ids`
+and `method_ids` are separate namespaces and equal numbers across them mean
+nothing.
+
+Three permanent boot controls state it on `classes_fields.dex` without changing
+a byte of it: the instance list's single entry takes delta 0 (legal as a first
+entry, its absolute index) and names static field 0 again, the virtual list's
+single entry takes delta 1 and names direct method 1 (run) again, and a third
+variant splits the same three methods 2+1 across direct and virtual with
+distinct indices and is accepted -- so the rule is "an overlap is refused", not
+"two non-empty lists of a kind are refused". `fields_class_data_full` derives
+the four counts from the lists it is given, so every variant still has to be
+exactly the fixture's 22-byte span or the span rule refuses it. The fixture
+digests that older entries in this file and in `IMPLEMENTATION_STATUS.md` quoted
+from before the ordering increment were corrected to the files' current hashes
+in the same pass.
+
 2026-11-28 (second) -- **DEX's five id tables are held to the format's ordering
 and uniqueness rules -- and the fixtures were not valid DEX files.**
 
@@ -110,7 +141,7 @@ boolean. The load-bearing byte is the value header -- `type | (width - 1) << 5`
 many bytes to read, which is why the fixture's two-byte `int` 1000 is 1000 and
 not 232. Inline nesting is unbounded in the format, so the parser states its own
 depth bound instead of leaving that to the stack. A fifth real fixture,
-`userprog/classes_annotations.dex` (724 bytes, sha256 `179acbcc...`), carries a
+`userprog/classes_annotations.dex` (744 bytes, sha256 `13dd4b45...`), carries a
 class annotation with an int, a string and an array two levels deep, one
 annotation each on a field, a method and that method's parameters across all
 three visibilities, and a static-values array for its two static fields; its
@@ -137,9 +168,11 @@ DELTAS accumulated within each list (and each list restarts from its own), and a
 whose flags and `code_off` disagree in either direction (a native/abstract method
 with a body, an ordinary one without), and parses every non-zero `code_off`
 immediately. A fourth real fixture, `userprog/classes_fields.dex` (604 bytes,
-sha256 `e13618a9...`), carries three fields and three methods, two with
-hand-checkable bodies; `classes_methods.dex` stayed byte-identical and
-`classes_hello.dex` kept its pinned digest. Twelve new malformed-member controls
+sha256 `f383404e...`), carries three fields and three methods, two with
+hand-checkable bodies; `classes_methods.dex` and `classes_hello.dex` were
+unchanged by that increment (the later ordering increment re-sorted every pool,
+so the digests in the 2026-11-28 entries above are the current ones). Twelve new
+malformed-member controls
 run every boot, and the rule they rest on is now one of them: a variant's
 `class_data` is built by a helper that REFUSES an encoding grown past the
 fixture's 22-byte span instead of cutting it, and spliced by one that accepts

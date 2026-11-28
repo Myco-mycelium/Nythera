@@ -298,6 +298,16 @@ pub enum DexError {
     /// UNSIGNED a backwards step cannot be encoded -- a repeat is the only way
     /// a list can break that rule, so it is the one this reader can refuse.
     ClassDataDuplicateMember,
+    /// The same table index in two of a class's four lists: a field declared
+    /// both static and instance, or a method declared both direct and virtual.
+    ///
+    /// The within-list rule above cannot see this one -- each list is sorted
+    /// and unique on its own, and the repeated index names a perfectly valid
+    /// table entry -- so it is checked across the lists of the same kind, once
+    /// all four have parsed. A file where a FIELD index equals a METHOD index
+    /// is not refused: those are indices into different tables, and comparing
+    /// them would reject files the format allows.
+    ClassDataDuplicateAcrossLists,
     /// A `string_ids` table that is not in the order the format requires: the
     /// table must be sorted by UTF-16 code point values, and this entry sorts
     /// before the one in front of it.
@@ -1347,12 +1357,47 @@ pub fn class_data(data: &[u8], class_index: u32) -> Result<Option<ClassData>, De
     let instance_count = read_uleb128(data, &mut cursor)?;
     let direct_count = read_uleb128(data, &mut cursor)?;
     let virtual_count = read_uleb128(data, &mut cursor)?;
-    Ok(Some(ClassData {
+    let members = ClassData {
         static_fields: class_members(data, &mut cursor, static_count, false)?,
         instance_fields: class_members(data, &mut cursor, instance_count, false)?,
         direct_methods: class_members(data, &mut cursor, direct_count, true)?,
         virtual_methods: class_members(data, &mut cursor, virtual_count, true)?,
-    }))
+    };
+    // Each list is internally sorted and unique by the time it returns, but a
+    // field is either static or instance and a method either direct or
+    // virtual: no member may be declared twice in one class by being put in
+    // both lists. That is invisible to the per-list check (each list's own
+    // first entry is exempt, and the repeated index resolves fine), so it is
+    // asked across lists here. Field indices are compared only with field
+    // indices and method indices only with method indices -- the two tables
+    // are different namespaces, so equal numbers across them mean nothing.
+    if lists_share_index(&members.static_fields, &members.instance_fields)
+        || lists_share_index(&members.direct_methods, &members.virtual_methods)
+    {
+        return Err(DexError::ClassDataDuplicateAcrossLists);
+    }
+    Ok(Some(members))
+}
+
+/// Whether one member index appears in both of two lists of the same kind.
+///
+/// Both slices arrive ASCENDING, because [`class_members`] refuses a non-
+/// advancing delta and has accumulated it into the absolute index -- so the
+/// question is a merge walk, not a nested loop or a set: one pass over each
+/// list, no allocation, and no dependence on the lists being short.
+fn lists_share_index(a: &[ClassMember], b: &[ClassMember]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (left, right) = (a[i].index, b[j].index);
+        if left < right {
+            i += 1;
+        } else if right < left {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 /// Reads `count` encoded members from `*cursor`, accumulating the format's
@@ -1385,6 +1430,9 @@ pub fn class_data(data: &[u8], class_index: u32) -> Result<Option<ClassData>, De
 /// because its delta is its absolute index (0 is a legal first index), and the
 /// check sits before the index is resolved so a repeat is reported as the
 /// list-shape error it is rather than passing a table lookup that succeeds.
+///
+/// A repeat ACROSS two lists is a different shape and is refused by
+/// [`class_data`], which is the only caller that sees all four.
 ///
 /// # Why `code_off` is checked against the flags
 ///

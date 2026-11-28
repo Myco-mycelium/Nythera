@@ -1645,20 +1645,35 @@ fn fields_class_data(
     instance_delta: u32,
     methods: [(u32, u32, u32); 3],
 ) -> Option<Vec<u8>> {
+    fields_class_data_full(static_deltas, instance_delta, &methods, &[])
+}
+
+/// The general form of [`fields_class_data`]: the four counts are derived from
+/// the lists' own lengths, so a control can move an entry from the direct list
+/// to the virtual one -- or declare the same index in both -- without touching
+/// a count by hand. Every other byte is written the same way, and the result
+/// still has to be exactly the fixture's span.
+fn fields_class_data_full(
+    static_deltas: [u32; 2],
+    instance_delta: u32,
+    direct: &[(u32, u32, u32)],
+    virtual_methods: &[(u32, u32, u32)],
+) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    for count in [2u32, 1, 3, 0] {
-        push_uleb(&mut out, count);
-    }
+    push_uleb(&mut out, 2);
+    push_uleb(&mut out, 1);
+    push_uleb(&mut out, direct.len() as u32);
+    push_uleb(&mut out, virtual_methods.len() as u32);
     push_uleb(&mut out, static_deltas[0]);
     push_uleb(&mut out, 0x19);
     push_uleb(&mut out, static_deltas[1]);
     push_uleb(&mut out, 0x1a);
     push_uleb(&mut out, instance_delta);
     push_uleb(&mut out, 0x2);
-    for (delta, flags, code_off) in methods {
-        push_uleb(&mut out, delta);
-        push_uleb(&mut out, flags);
-        push_uleb(&mut out, code_off);
+    for (delta, flags, code_off) in direct.iter().chain(virtual_methods.iter()) {
+        push_uleb(&mut out, *delta);
+        push_uleb(&mut out, *flags);
+        push_uleb(&mut out, *code_off);
     }
     if out.len() > FIELD_CLASS_DATA_LEN {
         return None;
@@ -1706,14 +1721,31 @@ fn fields_variant(
     with_class_data(&fields_class_data(static_deltas, instance_delta, methods)?)
 }
 
+/// The same splice for a control that splits the three methods across the
+/// direct and virtual lists, or declares one in both.
+fn fields_variant_split(
+    static_deltas: [u32; 2],
+    instance_delta: u32,
+    direct: &[(u32, u32, u32)],
+    virtual_methods: &[(u32, u32, u32)],
+) -> Option<Vec<u8>> {
+    with_class_data(&fields_class_data_full(
+        static_deltas,
+        instance_delta,
+        direct,
+        virtual_methods,
+    )?)
+}
+
 /// Every malformed member/code shape the new tables must refuse, each on a copy
 /// of the real fixture with one claim broken: a field index past its table, a
 /// static delta that lands past it, a native method carrying a non-zero code_off,
 /// an ordinary method without any, a code_off past EOF, a method delta that lands past
 /// method_ids, a code_item whose words run past EOF, one whose argument window
-/// exceeds its frame, one whose entry stops before its code_off, and the span
-/// rule those copies rest on: a class_data that is not exactly the length the
-/// fixture reserves is refused, never fitted or cut.
+/// exceeds its frame, one whose entry stops before its code_off, an index declared
+/// in two lists of the same kind (field both static and instance, method both
+/// direct and virtual), and the span rule those copies rest on: a class_data that
+/// is not exactly the length the fixture reserves is refused, never fitted or cut.
 fn run_negative_member_refusals() -> bool {
     // A clause that did not refuse prints NOT refused, never ACCEPTED: with the
     // span rule above, "the control's file was never built" and "the parser
@@ -1849,6 +1881,52 @@ fn run_negative_member_refusals() -> bool {
         None => false,
     };
 
+    // The same index declared in two lists is a different shape from a repeat
+    // inside one: each list is sorted and unique on its own, and the repeated
+    // index resolves to a real member, so only a check ACROSS lists can see it.
+    // Both controls keep the item's width -- the lists still hold three entries
+    // and every delta is the same one byte -- so only the pairing is broken.
+    let field_in_two_lists = match fields_variant_split(
+        [0, 1],
+        // The instance list is one entry, and a first entry's delta IS its
+        // absolute index, so 0 is legal here and names static field 0 again.
+        0,
+        &[(0, 0x109, 0), (1, 0x9, FIELD_RUN_CODE_OFF as u32), (1, 0x9, FIELD_SIZE_CODE_OFF as u32)],
+        &[],
+    ) {
+        Some(corrupted) => {
+            matches!(dex::class_data(&corrupted, 0), Err(DexError::ClassDataDuplicateAcrossLists))
+        }
+        None => false,
+    };
+
+    let method_in_two_lists = match fields_variant_split(
+        [0, 1],
+        2,
+        &[(0, 0x109, 0), (1, 0x9, FIELD_RUN_CODE_OFF as u32)],
+        // The virtual list restarts from its own delta, so 1 is virtual method
+        // 1 -- the direct list's run() again, with valid flags and a real body.
+        &[(1, 0x9, FIELD_SIZE_CODE_OFF as u32)],
+    ) {
+        Some(corrupted) => {
+            matches!(dex::class_data(&corrupted, 0), Err(DexError::ClassDataDuplicateAcrossLists))
+        }
+        None => false,
+    };
+
+    // The other side of the rule: the same three methods split 2+1 across the
+    // direct and virtual lists with distinct indices are a legal class, so the
+    // cross-list check is not simply "two non-empty method lists are refused".
+    let split_lists_ok = match fields_variant_split(
+        [0, 1],
+        2,
+        &[(0, 0x109, 0), (1, 0x9, FIELD_RUN_CODE_OFF as u32)],
+        &[(2, 0x9, FIELD_SIZE_CODE_OFF as u32)],
+    ) {
+        Some(corrupted) => matches!(dex::class_data(&corrupted, 0), Ok(Some(_))),
+        None => false,
+    };
+
     let method_delta_past = match fields_variant(
         [0, 1],
         2,
@@ -1934,9 +2012,12 @@ fn run_negative_member_refusals() -> bool {
         && args_beyond_frame
         && entry_truncated
         && span_guard
-        && code_at_zero;
+        && code_at_zero
+        && field_in_two_lists
+        && method_in_two_lists
+        && split_lists_ok;
     serial_println!(
-        "  experimental dex-demo: member refusals -- a field index past field_ids {}, a static delta landing past it {}, a native method carrying a non-zero code_off {}, an ordinary method with none {}, an ABSTRACT method carrying one {} (while a native method without one is accepted {}), a code_off past EOF {}, a method delta landing past method_ids {}, a static list that repeats its field {} and a direct list that repeats its method {}, a code_item whose words run past EOF {}, one whose ins_size exceeds its registers {}, an entry that stops before its code_off {}, a class_data replacement one byte short, one byte long or an encoding grown past the span {}, and code_item(0) {} -- {}",
+        "  experimental dex-demo: member refusals -- a field index past field_ids {}, a static delta landing past it {}, a native method carrying a non-zero code_off {}, an ordinary method with none {}, an ABSTRACT method carrying one {} (while a native method without one is accepted {}), a code_off past EOF {}, a method delta landing past method_ids {}, a static list that repeats its field {} and a direct list that repeats its method {}, a code_item whose words run past EOF {}, one whose ins_size exceeds its registers {}, an entry that stops before its code_off {}, a class_data replacement one byte short, one byte long or an encoding grown past the span {}, code_item(0) {}, a field index declared both static and instance {}, a method index declared both direct and virtual {} (while the same three methods split 2+1 across direct and virtual, with distinct indices, are accepted {}) -- {}",
         if field_past { "refused FieldIndexOutOfBounds" } else { NOT_REFUSED },
         if delta_past { "refused FieldIndexOutOfBounds" } else { NOT_REFUSED },
         if native_with_code { "refused MethodCodeMismatch before the offset was resolved" } else { NOT_REFUSED },
@@ -1952,6 +2033,9 @@ fn run_negative_member_refusals() -> bool {
         if entry_truncated { "refused ClassDataTruncated" } else { NOT_REFUSED },
         if span_guard { "refused by the span rule" } else { "FITTED" },
         if code_at_zero { "refused CodeItemOutOfBounds" } else { NOT_REFUSED },
+        if field_in_two_lists { "refused ClassDataDuplicateAcrossLists" } else { NOT_REFUSED },
+        if method_in_two_lists { "refused ClassDataDuplicateAcrossLists" } else { NOT_REFUSED },
+        if split_lists_ok { "OK" } else { "refused" },
         verdict(ok)
     );
     ok

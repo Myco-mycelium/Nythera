@@ -223,7 +223,8 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "a code_item whose words run past EOF refused CodeItemTruncated" \
         "one whose ins_size exceeds its registers refused CodeItemRegisterMismatch" \
         "a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule" \
-        "and code_item(0) refused CodeItemOutOfBounds -- OK" \
+        "code_item(0) refused CodeItemOutOfBounds, a field index declared both static and instance refused ClassDataDuplicateAcrossLists" \
+        "a method index declared both direct and virtual refused ClassDataDuplicateAcrossLists (while the same three methods split 2+1 across direct and virtual, with distinct indices, are accepted OK) -- OK" \
         "experimental dex-demo: annotation tables -- a 744 byte DEX whose class Lnyrqis/hello/Annotated; names an annotations directory with 1 class, 1 field, 1 method and 1 parameter row(s): its class annotation is VISIBILITY_RUNTIME on Lnyrqis/hello/Marker;" \
         "with elements count=7 (an int), name=\"hello\" (a string) and flags=[true, false, [\"hello\"]] (nested arrays two deep), its field/method/parameter rows resolve to a BUILD item, a SYSTEM item and a RUNTIME item on member 0," \
         "and its static_values encoded array reads SEED=1000 -- the two-byte VALUE_INT whose width field a reader that ignored it would have read as 232 -- then label=\"hello\"; classes_fields.dex, whose class names no directory and no static values, answers None and an empty array -- OK" \
