@@ -8940,6 +8940,7 @@ entries one at a time would accept all ten.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-29 -- the self-test list gained the third-party DEX and refusals verdicts after this run -->
 ```
   experimental dex-demo: table order -- all six fixtures satisfy the format's rules: classes_fields.dex's 12 strings are sorted by content and unique, its 5 types sorted by string index, its 2 protos by (return type, param list), its 3 fields by (class, name, type) and its 3 methods by (class, name, proto) -- classes_methods.dex shows the order is not declaration order, its class descriptor being type 1 because "Ljava/lang/Object;" sorts first -- and the minimal file's empty tables pass too -- OK
   experimental dex-demo: order refusals -- a swapped string pair refused StringIdsNotSorted, a duplicated string refused StringIdsDuplicate, a swapped type pair refused TypeIdsNotSorted, a duplicated type refused TypeIdsDuplicate, a swapped proto pair refused ProtoIdsNotSorted, a duplicated proto refused ProtoIdsDuplicate, a swapped field pair refused FieldIdsNotSorted, a duplicated field refused FieldIdsDuplicate, a swapped method pair refused MethodIdsNotSorted, and a duplicated method refused MethodIdsDuplicate -- OK
@@ -9001,6 +9002,7 @@ is refused by the span rule like every other control, never fitted or cut.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-29 -- the self-test list gained the third-party DEX and refusals verdicts after this run -->
 ```
   experimental dex-demo: member refusals -- a field index past field_ids refused FieldIndexOutOfBounds, a static delta landing past it refused FieldIndexOutOfBounds, a native method carrying a non-zero code_off refused MethodCodeMismatch before the offset was resolved, an ordinary method with none refused MethodCodeMismatch, an ABSTRACT method carrying one refused MethodCodeMismatch (while a native method without one is accepted OK), a code_off past EOF refused CodeItemOutOfBounds, a method delta landing past method_ids refused MethodIndexOutOfBounds, a static list that repeats its field refused ClassDataDuplicateMember and a direct list that repeats its method refused ClassDataDuplicateMember, a code_item whose words run past EOF refused CodeItemTruncated, one whose ins_size exceeds its registers refused CodeItemRegisterMismatch, an entry that stops before its code_off refused ClassDataTruncated, a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule, code_item(0) refused CodeItemOutOfBounds, a field index declared both static and instance refused ClassDataDuplicateAcrossLists, a method index declared both direct and virtual refused ClassDataDuplicateAcrossLists (while the same three methods split 2+1 across direct and virtual, with distinct indices, are accepted OK) -- OK
   experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
@@ -9082,3 +9084,89 @@ PASS: every dex-demo line quoted in IMPLEMENTATION_STATUS.md is either printed b
   (50 quoted line(s): 31 as this boot printed them, 19 marked historical)
 ```
 
+## A real compiler's DEX file, and the opcode rule it found (2026-11-29, second)
+
+Every fixture above was written by `tools/make_dex_fixture.py`, which lays out
+each byte itself. That is what makes its offsets assertable, and also what
+limits it: a hand-built file can only confirm its author's reading of the
+format, and its author chose which debug opcodes to emit. `userprog/classes_d8.dex`
+(1036 bytes, sha256 `6b012382f83bc556449cfcc470d6281a2a9905a332ac00ccb2a1d4783d16e623`)
+is the first fixture here that is not ours to author. Eclipse Temurin 17's
+`javac` compiled `tools/dex-origin/Beacon.java` (a small class with two static
+fields, two instance fields, a constructor, a loop and a long accessor) and
+Android's own `d8` 8.3.37 converted the result; `tools/make_d8_fixture.sh`
+records the exact commands and the toolchain versions, and REFUSES a rebuild that
+does not reproduce the committed digest, so the specimen the demo describes
+cannot be swapped silently. That digest is also why the Java file's CODE layout
+is pinned: `javac -g` puts a line number in every debug position, so a comment
+added above the class shifts them and changes the file -- which is how this
+note ended up after the class rather than at the top of it, after a longer
+header failed the reproduction check.
+
+**What the compiler's file is.** 21 strings, 6 types, 4 protos, 4 fields, 5
+methods and one class in a 13-entry map, with every table in the format's order
+and both integrity fields correct. The class the source declares is there --
+`Ldev/nyrqis/probe/Beacon;`, public|final, extending `Object`, from
+`Beacon.java` -- and its members compose to the signatures the source states:
+`counter:I`, `stamp:J`, `advance(I)I`, `stamp()J`. `advance()`'s `code_item` is
+five registers, two incoming arguments and eighteen code units, and its
+`debug_info` states line 16, one parameter named `steps`, six positions and two
+locals. Two things only a compiler's output shows: `method_ids` contains
+`Ljava/lang/Object;.<init>`, a method this file names and does not define (the
+format allows it, and `method_id` only resolves the descriptor), and the string
+pool carries d8's own build record, `~~D8{...\"8.3.37\"}`, which the demo prints
+as the file stating where it came from rather than this document asserting it.
+
+**The bug it found.** That first boot PARSED the file and then failed on
+`advance()`'s debug stream, because it contains `DBG_END_LOCAL` (0x05). `dex.rs`
+had been refusing 0x05..=0x08 as "the range the format leaves undefined", which
+is not the format's rule: those four bytes are `END_LOCAL` and `RESTART_LOCAL`
+(one `uleb128` register each) and `SET_PROLOGUE_END`/`SET_EPILOGUE_BEGIN` (no
+operands), and every byte from 0x0a up is a special opcode. So
+`BadDebugInfoOpcode` described a byte value that cannot occur, while the range it
+refused is one ordinary javac loop emits. The four are decoded now, and the
+variant is gone rather than left unreachable: the map-refusal control that used
+to demand `0x05` be refused now requires an `END_LOCAL` whose register operand is
+NOT in the file to be `DebugInfoTruncated` (the bytes are missing, not the opcode
+undefined), and a hand-written sequence -- prologue, `END_LOCAL`,
+`RESTART_LOCAL`, epilogue, one special opcode -- proves all four are decoded, with
+one position and no local introduced by any of them.
+
+**The refusals, and why their offsets are read rather than written.** Twelve
+controls run on copies of the compiler's file: bad magic, corrupt checksum, a
+file one byte short of its own header's `file_size`, a `string_ids` entry
+pointing past EOF, a map entry retagged to `0x0009`, a map entry moved back to
+offset 0, a header count disagreeing with the map, a `class_def` naming type 6
+past `type_ids`, a method naming proto `0xffff`, a `class_data` offset at EOF,
+`advance()`'s `code_item` claiming 65535 words, and `debug_info(0)`. Every
+target is FOUND THROUGH THE HEADER -- the format's own field offsets, then the
+table entry the file itself declares -- because this file has no builder here to
+assert a layout, and a constant copied out of one d8 run would stop describing
+the fixture the moment the compiler laid it out differently. What is pinned is
+the file's digest, and each control asserts its exact refusal.
+
+Two of these controls were written against `parse` first and printed ACCEPTED,
+because `parse` validates the header, map and table ORDER and does not resolve
+class or method entries; they now ask `class_def` and `method_id`, which is where
+those claims live. One more was written with its synthetic debug item starting at
+offset 1, which made the item's `line_start` read the parameter count: the
+sequence now pads one byte so the item starts at 1 with `line_start` 1 meaning
+`line_start` 1. Both were caught by the gate's own transcript, not by review.
+
+The gate's needle list moved with the demo's sentence, and the two older
+sections that quoted the self-test line carry `transcript-at` markers now, as
+`tools/check_status_transcripts.py` requires.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+```
+  experimental dex-demo: third-party DEX -- a 1036 byte DEX this repository did not build (javac + d8, pinned by tools/make_d8_fixture.sh) parses and verifies: 21 strings, 6 types, 4 protos, 4 fields, 5 methods and 1 class in 13 map entries, all tables in the format's order; class 0 is Ldev/nyrqis/probe/Beacon; (public|final, flags 0x11) extending Object from Beacon.java, field 0 composes to Ldev/nyrqis/probe/Beacon;.counter:I, field 2 to Ldev/nyrqis/probe/Beacon;.stamp:J, method 2 to advance(I)I and method 3 to stamp()J, method 4 is a method this file NAMES but does not define (the last entry resolves to Object's <init>), its class_data lists 2 static / 2 instance field(s) and 2 direct / 2 virtual method(s), advance()'s code_item carries 5 registers, 2 incoming argument(s) and 18 code unit(s), its debug_info states line 16, parameter "steps", 6 positions and 2 local(s) (two START_LOCALs plus the END_LOCAL that closes one), and the file's own string pool entry 20 is the compiler's build record, naming version 8.3.37 -- OK
+  experimental dex-demo: third-party refusals -- on the compiler's own file, a bad magic refused BadMagic, a corrupt checksum refused BadChecksum, a file one byte short of its header's file_size refused FileSizeMismatch, a string_ids entry pointing past EOF refused StringDataOutOfBounds, a map entry retagged to item type 0x0009 refused UnknownMapItemType, a map entry moved back to offset 0 refused MapNotSorted, a header count that disagrees with the map refused MapSectionMismatch, a class_def naming type 6 past type_ids refused TypeIndexOutOfBounds, a method naming proto 0xffff refused ProtoIndexOutOfBounds, a class_data offset at EOF refused ClassDataOutOfBounds, advance()'s code_item claiming 65535 words refused CodeItemTruncated, and debug_info(0) refused DebugInfoOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK -- OK
+```
+
+```
+PASS: transcript-doc check self-test: 7 cases answered as required
+PASS: every dex-demo line quoted in IMPLEMENTATION_STATUS.md is either printed by the boot under test or marked historical with a transcript-at reason
+PASS: kernel reached BootPhase::Ready and exited cleanly; the C/D/E blocking-receive tape, the gate-park proof and the cross-session blocking call are pinned and matched
+```

@@ -456,9 +456,6 @@ pub enum DexError {
     DebugInfoOutOfBounds,
     /// A `debug_info_item` that stops before its header or its bytecode does.
     DebugInfoTruncated,
-    /// A `debug_info_item` opcode in 0x05..=0x08, the range the format leaves
-    /// undefined (0x0a..=0xff are the special opcodes).
-    BadDebugInfoOpcode,
 }
 
 #[derive(Debug)]
@@ -2428,8 +2425,12 @@ pub struct DebugInfo {
 /// The header's `line_start`, `parameters_size` and every parameter name (a
 /// `uleb128p1` string index, with 0 meaning `NO_INDEX`), then the bytecode: every
 /// operand is read at its own width (ULEB128, SLEB128 or `uleb128p1`), every
-/// string and type index is resolved, the undefined opcode range 0x05..=0x08 is
-/// refused, and the sequence must reach `DBG_END_SEQUENCE` inside the file. A
+/// string and type index is resolved, every one of the ten opcodes the format
+/// defines is decoded -- including END_LOCAL, RESTART_LOCAL, PROLOGUE_END and
+/// EPILOGUE_BEGIN, which this reader used to refuse as an "undefined" range
+/// (the format defines all four: 0x05..=0x08, and every byte above 0x09 is a
+/// special opcode) -- and the sequence must reach `DBG_END_SEQUENCE` inside
+/// the file. A
 /// file that stops first is `DebugInfoTruncated`; an operand whose bytes are
 /// present but encoded over-long is `BadUleb128`, because there the encoding is
 /// wrong rather than the item short.
@@ -2499,7 +2500,21 @@ pub fn debug_info(data: &[u8], off: u32) -> Result<DebugInfo, DexError> {
                 debug_optional_string(data, &mut cursor)?;
                 locals += 1;
             }
-            0x05..=0x08 => return Err(DexError::BadDebugInfoOpcode),
+            0x05 => {
+                // DBG_END_LOCAL: the register whose local goes out of scope at
+                // this address. One ULEB128, and no position entry -- a local
+                // ending is not a line number.
+                debug_uleb(data, &mut cursor)?;
+            }
+            0x06 => {
+                // DBG_RESTART_LOCAL: the register to re-introduce, whose name
+                // and type are the last local live there. This resolver does
+                // not track live locals, so only the operand is read.
+                debug_uleb(data, &mut cursor)?;
+            }
+            // DBG_SET_PROLOGUE_END and DBG_SET_EPILOGUE_BEGIN: flags on the
+            // NEXT emitted position, with no operands of their own.
+            0x07 | 0x08 => {}
             0x09 => {
                 // DBG_SET_FILE: a uleb128p1 source-file string index.
                 debug_optional_string(data, &mut cursor)?;

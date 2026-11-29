@@ -5,6 +5,38 @@ Nyrqis repository. Update it in the same commit as any document or code
 change, per NPC-001 §6.5 and NPC-003 §6.2.
 
 ## Last Updated
+2026-11-29 (second) -- **The DEX parser reads a compiler's own file, and that file
+found an opcode rule it had wrong.**
+
+Android: every DEX fixture in this repository was written by
+`tools/make_dex_fixture.py`, which lays out the bytes itself -- which is what
+makes its offsets assertable, and also what limits it, because a hand-built file
+can only confirm its author's reading of the format. `userprog/classes_d8.dex`
+(1036 bytes, sha256 `6b012382...`) is the first fixture that is not ours to
+author: Eclipse Temurin 17's `javac` plus Android's own `d8` 8.3.37 emitted it
+from `tools/dex-origin/Beacon.java`, and `tools/make_d8_fixture.sh` records the
+commands and refuses a rebuild that does not reproduce the committed digest. Its
+first boot parsed and verified 21 strings, 6 types, 4 protos, 4 fields, 5
+methods (including `Ljava/lang/Object;.<init>`, a method the file NAMES and does
+not define), one public final class and a 13-entry map -- and then failed on
+`advance()`'s `debug_info`, which contains `DBG_END_LOCAL` (0x05). `dex.rs` had
+been refusing 0x05..=0x08 as an "undefined" range; the format defines all four
+(`END_LOCAL` and `RESTART_LOCAL` with one register operand, `SET_PROLOGUE_END`
+and `SET_EPILOGUE_BEGIN` with none), and every byte above 0x09 is a special
+opcode, so `BadDebugInfoOpcode` described a byte value that does not exist. The
+variant is gone. The demo now asserts the compiler's file end to end -- composed
+`counter:I`/`stamp:J`/`advance(I)I`/`stamp()J` signatures, the class's flags and
+source, `class_data`'s four lists, `advance()`'s 5-register/18-word `code_item`,
+its 6 debug positions and 2 locals (two `START_LOCAL`s closed by that
+`END_LOCAL`), and d8's own build-record string, `~~D8{..."8.3.37"}` -- plus
+twelve permanent refusals on copies of it whose targets are found THROUGH THE
+HEADER rather than written down, since there is no builder here to assert an
+offset. The gate's needle list moved with the sentence, the control that
+demanded 0x05 be refused now requires an `END_LOCAL` with no register left to be
+`DebugInfoTruncated`, and a hand-written sequence proves all four opcodes are
+decoded. Two older sections quoting the self-test line took `transcript-at`
+markers, as the checker requires.
+
 2026-11-29 -- **The demo transcript lines the docs quote are checked against the
 boot.**
 A transcript is evidence about one build and a document is not compiled, so the

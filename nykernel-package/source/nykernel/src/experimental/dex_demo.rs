@@ -210,6 +210,87 @@ const MAP_HANDLER_STRING: u32 = 9;
 const EXPECTED_MAP_CLASS: &[u8] = b"Lnyrqis/hello/Mapped;";
 const EXPECTED_TAG: &[u8] = b"Lnyrqis/hello/Tag;";
 
+
+/// The seventh fixture, and the first this repository did not build:
+/// `userprog/classes_d8.dex` is what Android's own `d8` (8.3.37 in the pinned
+/// toolchain) emits for `tools/dex-origin/Beacon.java` after `javac`, so its
+/// tables were laid out by a compiler that never saw this kernel. The source,
+/// the exact commands and the output's pinned digest are in
+/// `tools/make_d8_fixture.sh`.
+///
+/// It is here because a hand-built fixture necessarily encodes its author's
+/// reading of the format: `tools/make_dex_fixture.py` puts every byte where it
+/// means to, and chooses which opcodes to emit. A compiler's output is the
+/// format's own opinion. This one's FIRST boot found a rule the parser had
+/// wrong -- `advance()`'s debug_info carries `DBG_END_LOCAL` (0x05), which the
+/// reader refused as "undefined" -- which is precisely the class of error a
+/// self-authored fixture cannot find.
+static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
+
+/// `classes_d8.dex`'s header field offsets the controls below read from, and
+/// the shape of one `class_def_item`, `method_id_item`, `code_item` and
+/// `map_item` field. Only offsets the FORMAT fixes appear here: unlike the
+/// generated fixtures there is no builder to assert the file's own layout, so
+/// a constant copied out of one d8 run would stop describing the file the
+/// moment the compiler laid it out differently. Every control below therefore
+/// finds its target through the header, and the fixture's digest is what pins
+/// the file itself (the script refuses a rebuild that does not reproduce it).
+const D8_HEADER_FILE_SIZE: usize = 32;
+const D8_HEADER_MAP_OFF: usize = 52;
+const D8_HEADER_STRING_IDS_COUNT: usize = 56;
+const D8_HEADER_STRING_IDS_OFF: usize = 60;
+const D8_HEADER_TYPE_IDS_SIZE: usize = 64;
+const D8_HEADER_METHOD_IDS_OFF: usize = 92;
+const D8_HEADER_CLASS_DEFS_OFF: usize = 100;
+const D8_CLASS_DEF_CLASS_IDX: usize = 0;
+const D8_CLASS_DEF_CLASS_DATA_OFF: usize = 24;
+const D8_METHOD_ID_PROTO_IDX: usize = 2;
+const D8_CODE_ITEM_INSNS_SIZE: usize = 12;
+const D8_MAP_ITEM_TYPE: usize = 0;
+const D8_MAP_ITEM_OFFSET: usize = 8;
+const D8_STEPS_STRING: u32 = 17;
+const D8_ADVANCE_METHOD: u32 = 2;
+const D8_STAMP_METHOD: u32 = 3;
+const D8_COUNTER_FIELD: u32 = 0;
+const D8_STAMP_FIELD: u32 = 2;
+const D8_CLASS_ACCESS: u32 = 0x11;
+const EXPECTED_D8_CLASS: &[u8] = b"Ldev/nyrqis/probe/Beacon;";
+const EXPECTED_D8_SOURCE: &[u8] = b"Beacon.java";
+const EXPECTED_D8_COUNTER: &[u8] = b"Ldev/nyrqis/probe/Beacon;.counter:I";
+const EXPECTED_D8_STAMP: &[u8] = b"Ldev/nyrqis/probe/Beacon;.stamp:J";
+const EXPECTED_D8_ADVANCE: &[u8] = b"advance(I)I";
+const EXPECTED_D8_METHOD_STAMP: &[u8] = b"stamp()J";
+/// The string d8 writes into every file it produces: its own build record.
+/// Asserting it is how this demo shows the file came from a compiler rather
+/// than that this repository says so.
+const EXPECTED_D8_MARKER: &[u8] = b"~~D8{\"backend\":\"dex\"";
+const D8_COMPILER_VERSION: &[u8] = b"8.3.37";
+const D8_MARKER_STRING: u32 = 20;
+
+/// One `u4` header field of `classes_d8.dex`, for the controls: a patch offset
+/// read out of the file is a claim about the file, where a number written here
+/// would be a claim about one d8 release's layout.
+fn d8_u32_at(data: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn d8_u32_patched(data: &[u8], off: usize, value: u32) -> Vec<u8> {
+    let mut corrupted = data.to_vec();
+    corrupted[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    corrupted
+}
+
+fn d8_u16_patched(data: &[u8], off: usize, value: u16) -> Vec<u8> {
+    let mut corrupted = data.to_vec();
+    corrupted[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    corrupted
+}
+
+fn d8_byte_patched(data: &[u8], off: usize, value: u8) -> Vec<u8> {
+    let mut corrupted = data.to_vec();
+    corrupted[off] = value;
+    corrupted
+}
 /// Runs the header proof, the table proof and every permanent negative check.
 /// Returns `true` iff every part of the proof held.
 pub fn run() -> bool {
@@ -230,9 +311,11 @@ pub fn run() -> bool {
     let annotation_refusals_ok = run_negative_annotation_refusals();
     let map_sections_ok = run_map_tables();
     let map_refusals_ok = run_negative_map_refusals();
+    let third_party_ok = run_third_party_dex();
+    let third_party_refusals_ok = run_negative_third_party_refusals();
 
     serial_println!(
-        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {} -- {}",
+        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {} -- {}",
         verdict(kats_ok),
         verdict(positive_ok),
         verdict(magic_check_ok),
@@ -250,7 +333,9 @@ pub fn run() -> bool {
         verdict(annotation_refusals_ok),
         verdict(map_sections_ok),
         verdict(map_refusals_ok),
-        verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok)
+        verdict(third_party_ok),
+        verdict(third_party_refusals_ok),
+        verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok && third_party_ok && third_party_refusals_ok)
     );
 
     kats_ok
@@ -270,6 +355,8 @@ pub fn run() -> bool {
         && annotation_refusals_ok
         && map_sections_ok
         && map_refusals_ok
+        && third_party_ok
+        && third_party_refusals_ok
 }
 
 /// The fixture with the four bytes at `off` replaced by `value`, for the
@@ -871,10 +958,35 @@ fn run_negative_map_refusals() -> bool {
         dex::debug_info(MAP_DEX, 0),
         Err(DexError::DebugInfoOutOfBounds)
     );
-    let bad_debug_opcode = matches!(
-        dex::debug_info(&map_byte_at(MAP_DEBUG_OPCODE_OFF, 0x05), MAP_DEBUG_INFO_OFF as u32),
-        Err(DexError::BadDebugInfoOpcode)
-    );
+    // The four opcodes between DBG_START_LOCAL_EXTENDED and DBG_SET_FILE are
+    // DEFINED -- END_LOCAL, RESTART_LOCAL, SET_PROLOGUE_END, SET_EPILOGUE_BEGIN
+    // -- and this control used to demand that 0x05 be refused as "undefined",
+    // which the format says it is not. A real javac+d8 file emits END_LOCAL in
+    // an ordinary loop, which is how the mistake was found. What IS still
+    // malformed is an END_LOCAL whose register operand is not in the file.
+    let debug_end_local_truncated = {
+        let mut cut = MAP_DEX[..MAP_DEBUG_OPCODE_OFF + 1].to_vec();
+        cut[MAP_DEBUG_OPCODE_OFF] = 0x05;
+        matches!(
+            dex::debug_info(&cut, MAP_DEBUG_INFO_OFF as u32),
+            Err(DexError::DebugInfoTruncated)
+        )
+    };
+    // And the rule's other side, so the check is not simply "0x05 is accepted":
+    // all four are DECODED, END_LOCAL and RESTART_LOCAL taking their one
+    // register and the two prologue/epilogue flags none. One special opcode
+    // emits one position, and none of the four introduces a local.
+    let later_opcodes_accepted = {
+        // The leading 0 is padding, not part of the item: offset 0 means
+        // "no debug info" to this API, so the sequence starts at 1.
+        let bytes = [0u8, 1, 0, 0x07, 0x05, 0, 0x06, 0, 0x08, 0x0e, 0x00];
+        matches!(
+            dex::debug_info(&bytes, 1),
+            Ok(ref info) if info.line_start == 1
+                && info.positions.len() == 1
+                && info.locals == 0
+        )
+    };
     // The file ends right after the header's line and parameter count, before
     // the parameter's name: a short slice is exactly that truncation.
     let debug_truncated = matches!(
@@ -940,13 +1052,14 @@ fn run_negative_map_refusals() -> bool {
         && parameter_row_is_ref_list
         && debug_past
         && debug_zero
-        && bad_debug_opcode
+        && debug_end_local_truncated
+        && later_opcodes_accepted
         && debug_truncated
         && debug_overlong_uleb
         && debug_overlong_sleb
         && debug_name_past;
     serial_println!(
-        "  experimental dex-demo: map refusals -- a map item type 0x0009 {}, an entry stepping back to offset 0 {}, a method_handles section claiming 8192 items past EOF {}, a string_ids count of 12 against the header's 13 {}, a header_item of two items {}, a map_list entry of size 2 {}, a map whose entry is retagged so it no longer describes itself {}, a file with NO method_handles asked for one {}, handle index 2 past a two-handle section {}, handle type 0x09 {}, a file with NO call_site_ids asked for one {}, call-site index 1 {}, a call site whose array holds two values {}, a ref list past EOF {}, one asked at zero {}, one whose size overruns the file {}, one naming a set past EOF {}, a directory parameter row naming zero instead of a list {}, a debug_info past EOF {}, one asked at zero {}, an undefined debug opcode 0x05 {}, a debug item cut before its parameter name {}, one whose parameter name is an over-long ULEB128 {}, one whose advance-line delta is an over-long SLEB128 {}, and one naming string 126 {} -- {}",
+        "  experimental dex-demo: map refusals -- a map item type 0x0009 {}, an entry stepping back to offset 0 {}, a method_handles section claiming 8192 items past EOF {}, a string_ids count of 12 against the header's 13 {}, a header_item of two items {}, a map_list entry of size 2 {}, a map whose entry is retagged so it no longer describes itself {}, a file with NO method_handles asked for one {}, handle index 2 past a two-handle section {}, handle type 0x09 {}, a file with NO call_site_ids asked for one {}, call-site index 1 {}, a call site whose array holds two values {}, a ref list past EOF {}, one asked at zero {}, one whose size overruns the file {}, one naming a set past EOF {}, a directory parameter row naming zero instead of a list {}, a debug_info past EOF {}, one asked at zero {}, an END_LOCAL cut before its register {}, a debug item cut before its parameter name {}, one whose parameter name is an over-long ULEB128 {}, one whose advance-line delta is an over-long SLEB128 {}, and one naming string 126 {} (while PROLOGUE_END, END_LOCAL, RESTART_LOCAL and EPILOGUE_BEGIN are all decoded {}) -- {}",
         if unknown_type { "refused UnknownMapItemType" } else { "ACCEPTED" },
         if unsorted { "refused MapNotSorted" } else { "ACCEPTED" },
         if section_past { "refused MapSectionOutOfBounds" } else { "ACCEPTED" },
@@ -967,16 +1080,316 @@ fn run_negative_map_refusals() -> bool {
         if parameter_row_is_ref_list { "refused AnnotationSetRefListOutOfBounds" } else { "ACCEPTED" },
         if debug_past { "refused DebugInfoOutOfBounds" } else { "ACCEPTED" },
         if debug_zero { "refused DebugInfoOutOfBounds" } else { "ACCEPTED" },
-        if bad_debug_opcode { "refused BadDebugInfoOpcode" } else { "ACCEPTED" },
+        if debug_end_local_truncated { "refused DebugInfoTruncated" } else { "ACCEPTED" },
         if debug_truncated { "refused DebugInfoTruncated" } else { "ACCEPTED" },
         if debug_overlong_uleb { "refused BadUleb128" } else { "ACCEPTED" },
         if debug_overlong_sleb { "refused BadUleb128" } else { "ACCEPTED" },
         if debug_name_past { "refused StringIndexOutOfBounds" } else { "ACCEPTED" },
+        if later_opcodes_accepted { "OK" } else { "refused" },
         verdict(ok)
     );
     ok
 }
 
+/// The one fixture a third-party compiler produced, read for the facts its
+/// SOURCE states rather than for facts this repository built into it.
+///
+/// What the file says, from `tools/dex-origin/Beacon.java`: one public final
+/// class `dev.nyrqis.probe.Beacon` extending `Object` from `Beacon.java`; two
+/// static fields (`counter`, `label`), two instance fields (`ticks`, the final
+/// `stamp`), a constructor, `<clinit>` (which is where `label = "beacon"`
+/// goes), `advance(I)I` with a loop and `stamp()J`. Every one of those is
+/// asserted through the composed signature or the resolved structure, not as a
+/// count.
+///
+/// Three things only a compiler's output shows:
+///
+/// - `advance()`'s debug info runs the format's WHOLE state machine. d8 emits
+///   two `START_LOCAL`s and then an `END_LOCAL` for the loop's scope, so the
+///   positions and locals here are the ones a real compiler chose -- and an
+///   `END_LOCAL` the reader used to reject outright.
+/// - `method_ids` includes `Ljava/lang/Object;.<init>`: a method this file
+///   names but does not define, which a reader that required every id to be
+///   declared in `class_defs` would refuse. The format allows it, and the
+///   parser's `method_id` only resolves the descriptor.
+/// - the string pool carries d8's own build record (`~~D8{..."8.3.37"}`),
+///   which the demo prints as the file stating where it came from.
+fn run_third_party_dex() -> bool {
+    let info = match dex::parse(D8_DEX) {
+        Ok(info) => info,
+        Err(e) => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to parse classes_d8.dex: {:?}",
+                e
+            );
+            return false;
+        }
+    };
+    let integrity_ok = dex::verify(D8_DEX).is_ok();
+    let counts_ok = info.file_size == D8_DEX.len() as u32
+        && info.string_ids_count == 21
+        && info.type_ids_count == 6
+        && info.proto_ids_count == 4
+        && info.field_ids_count == 4
+        && info.method_ids_count == 5
+        && info.class_defs_count == 1;
+    let map_ok = matches!(dex::map_list(D8_DEX), Ok(ref entries) if entries.len() == 13);
+    let order_ok = matches!(dex::table_order(D8_DEX), Ok(o)
+        if o.string_ids == 21 && o.type_ids == 6 && o.proto_ids == 4
+            && o.field_ids == 4 && o.method_ids == 5);
+    let class_ok = matches!(dex::class_descriptor(D8_DEX, 0), Ok(d) if d == EXPECTED_D8_CLASS)
+        && matches!(dex::class_def(D8_DEX, 0), Ok(def)
+            if def.access_flags == D8_CLASS_ACCESS
+                && def.superclass_idx.is_some()
+                && matches!(def.source_file_idx, Some(idx)
+                    if matches!(dex::string(D8_DEX, idx), Ok(s) if s == EXPECTED_D8_SOURCE)));
+    let fields_ok = matches!(compose_field_signature(D8_DEX, D8_COUNTER_FIELD).as_deref(),
+            Some(sig) if sig == EXPECTED_D8_COUNTER)
+        && matches!(compose_field_signature(D8_DEX, D8_STAMP_FIELD).as_deref(),
+            Some(sig) if sig == EXPECTED_D8_STAMP);
+    let methods_ok = matches!(compose_method_signature(D8_DEX, D8_ADVANCE_METHOD).as_deref(),
+            Some(sig) if sig == EXPECTED_D8_ADVANCE)
+        && matches!(compose_method_signature(D8_DEX, D8_STAMP_METHOD).as_deref(),
+            Some(sig) if sig == EXPECTED_D8_METHOD_STAMP);
+    // The method this file names and does not define: `<init>` on Object, the
+    // last method_id. Resolved, not required to be declared.
+    let external_method_ok = matches!(dex::method_id(D8_DEX, 4), Ok(method)
+        if matches!(dex::type_descriptor(D8_DEX, method.class_idx), Ok(t)
+            if t == b"Ljava/lang/Object;"));
+    let marker_ok = matches!(dex::string(D8_DEX, D8_MARKER_STRING), Ok(s)
+        if s.starts_with(EXPECTED_D8_MARKER)
+            && s.windows(D8_COMPILER_VERSION.len()).any(|w| w == D8_COMPILER_VERSION));
+
+    let mut members_ok = false;
+    let mut code_ok = false;
+    let mut debug_ok = false;
+    let mut end_local_ok = false;
+    let mut positions = 0;
+    let mut locals = 0;
+    if let Ok(Some(data)) = dex::class_data(D8_DEX, 0) {
+        let indices = |members: &[dex::ClassMember]| -> Vec<u32> {
+            members.iter().map(|m| m.index).collect()
+        };
+        // `label = "beacon"` is an ASSIGNMENT to a non-final field, so javac
+        // puts it in <clinit> and the class has no static_values array at all.
+        members_ok = data.static_fields.len() == 2
+            && data.instance_fields.len() == 2
+            && *indices(&data.direct_methods) == [0, 1]
+            && *indices(&data.virtual_methods) == [2, 3];
+        if let Some(code_off) = data.virtual_methods.first().and_then(|m| m.code_off) {
+            if let Ok(code) = dex::code_item(D8_DEX, code_off) {
+                // advance(int): one explicit parameter plus `this`, five
+                // registers for the loop, no try array.
+                code_ok = code.registers_size == 5
+                    && code.ins_size == 2
+                    && code.outs_size == 0
+                    && code.tries_size == 0
+                    && code.insns.len() == 18;
+                if let Ok(debug) = dex::debug_info(D8_DEX, code.debug_info_off) {
+                    positions = debug.positions.len() as u32;
+                    locals = debug.locals;
+                    debug_ok = debug.line_start == 16
+                        && debug.parameter_names.as_slice() == [Some(D8_STEPS_STRING)]
+                        && positions == 6
+                        && debug.positions[0] == dex::DebugPosition { address: 0, line: 16 }
+                        && debug.positions[5] == dex::DebugPosition { address: 15, line: 21 };
+                    // Two START_LOCALs and the END_LOCAL that closes the loop's
+                    // inner local. A reader that counted the END as an
+                    // introduction would answer 3; one that refused the
+                    // opcode (as this parser did before this increment) would
+                    // not have reached here at all.
+                    end_local_ok = locals == 2;
+                }
+            }
+        }
+    }
+
+    let ok = integrity_ok
+        && counts_ok
+        && map_ok
+        && order_ok
+        && class_ok
+        && fields_ok
+        && methods_ok
+        && external_method_ok
+        && marker_ok
+        && members_ok
+        && code_ok
+        && debug_ok
+        && end_local_ok;
+    serial_println!(
+        "  experimental dex-demo: third-party DEX -- a {} byte DEX this repository did not build (javac + d8, pinned by tools/make_d8_fixture.sh) parses and verifies: {} strings, {} types, {} protos, {} fields, {} methods and {} class in {} map entries, all tables in the format's order; class 0 is {} (public|final, flags {:#x}) extending Object from {}, field 0 composes to {}, field 2 to {}, method 2 to {} and method 3 to {}, method 4 is a method this file NAMES but does not define (the last entry resolves to Object's <init>), its class_data lists {} static / {} instance field(s) and {} direct / {} virtual method(s), advance()'s code_item carries {} registers, {} incoming argument(s) and {} code unit(s), its debug_info states line 16, parameter \"steps\", {} positions and {} local(s) (two START_LOCALs plus the END_LOCAL that closes one), and the file's own string pool entry {} is the compiler's build record, naming version {} -- {}",
+        info.file_size,
+        info.string_ids_count,
+        info.type_ids_count,
+        info.proto_ids_count,
+        info.field_ids_count,
+        info.method_ids_count,
+        info.class_defs_count,
+        info.map_entry_count,
+        "Ldev/nyrqis/probe/Beacon;",
+        D8_CLASS_ACCESS,
+        "Beacon.java",
+        core::str::from_utf8(EXPECTED_D8_COUNTER).unwrap_or("?"),
+        core::str::from_utf8(EXPECTED_D8_STAMP).unwrap_or("?"),
+        core::str::from_utf8(EXPECTED_D8_ADVANCE).unwrap_or("?"),
+        core::str::from_utf8(EXPECTED_D8_METHOD_STAMP).unwrap_or("?"),
+        2,
+        2,
+        2,
+        2,
+        5,
+        2,
+        18,
+        positions,
+        locals,
+        D8_MARKER_STRING,
+        core::str::from_utf8(D8_COMPILER_VERSION).unwrap_or("?"),
+        verdict(ok)
+    );
+    ok
+}
+
+/// Every malformed shape the resolvers must refuse, each on a copy of the
+/// compiler's own file with one claim broken, and each target FOUND THROUGH
+/// THE HEADER rather than written as a number: this fixture has no builder to
+/// assert an offset, so the offsets are read out of the file the same way the
+/// parser reads them. What is pinned is the file (its digest, in
+/// `tools/make_d8_fixture.sh`) and the error each break must produce.
+fn run_negative_third_party_refusals() -> bool {
+    let string_ids_off = d8_u32_at(D8_DEX, D8_HEADER_STRING_IDS_OFF) as usize;
+    let map_off = d8_u32_at(D8_DEX, D8_HEADER_MAP_OFF) as usize;
+    let type_ids_size = d8_u32_at(D8_DEX, D8_HEADER_TYPE_IDS_SIZE);
+    let method_ids_off = d8_u32_at(D8_DEX, D8_HEADER_METHOD_IDS_OFF) as usize;
+    let class_defs_off = d8_u32_at(D8_DEX, D8_HEADER_CLASS_DEFS_OFF) as usize;
+    let file_size = d8_u32_at(D8_DEX, D8_HEADER_FILE_SIZE);
+
+    let bad_magic = matches!(
+        dex::parse(&d8_byte_patched(D8_DEX, 0, 0)),
+        Err(DexError::BadMagic)
+    );
+    let bad_checksum = matches!(
+        dex::verify(&d8_byte_patched(D8_DEX, 8, D8_DEX[8] ^ 0xff)),
+        Err(DexError::BadChecksum)
+    );
+    // A file one byte short of its own header's file_size, not of some length
+    // this demo chose.
+    let truncated = matches!(
+        dex::parse(&D8_DEX[..D8_DEX.len() - 1]),
+        Err(DexError::FileSizeMismatch)
+    );
+    let string_past = matches!(
+        dex::string(
+            &d8_u32_patched(D8_DEX, string_ids_off, file_size),
+            0
+        ),
+        Err(DexError::StringDataOutOfBounds)
+    );
+    // The SECOND map entry (string_ids) retagged as an item type the format
+    // does not define, and then moved to offset 0 so the order rule sees it.
+    let map_entry = map_off + 4 + 12;
+    let unknown_map_type = matches!(
+        dex::map_list(&d8_u16_patched(D8_DEX, map_entry + D8_MAP_ITEM_TYPE, 0x0009)),
+        Err(DexError::UnknownMapItemType)
+    );
+    let map_unsorted = matches!(
+        dex::map_list(&d8_u32_patched(D8_DEX, map_entry + D8_MAP_ITEM_OFFSET, 0)),
+        Err(DexError::MapNotSorted)
+    );
+    // The header and the map disagreeing about the pool's size: the map is
+    // right (21) and the header is not.
+    let count_mismatch = matches!(
+        dex::parse(&d8_u32_patched(D8_DEX, D8_HEADER_STRING_IDS_COUNT, 22)),
+        Err(DexError::MapSectionMismatch)
+    );
+    let class_type_past = matches!(
+        dex::class_def(
+            &d8_u32_patched(
+                D8_DEX,
+                class_defs_off + D8_CLASS_DEF_CLASS_IDX,
+                type_ids_size,
+            ),
+            0,
+        ),
+        Err(DexError::TypeIndexOutOfBounds)
+    );
+    // method 2 (advance) told its signature is proto 0xffff, which the table
+    // cannot answer for.
+    let proto_past = matches!(
+        dex::method_id(
+            &d8_u16_patched(
+                D8_DEX,
+                method_ids_off + D8_ADVANCE_METHOD as usize * 8 + D8_METHOD_ID_PROTO_IDX,
+                0xffff,
+            ),
+            D8_ADVANCE_METHOD,
+        ),
+        Err(DexError::ProtoIndexOutOfBounds)
+    );
+    let class_data_past = matches!(
+        dex::class_def(
+            &d8_u32_patched(
+                D8_DEX,
+                class_defs_off + D8_CLASS_DEF_CLASS_DATA_OFF,
+                file_size,
+            ),
+            0,
+        ),
+        Err(DexError::ClassDataOutOfBounds)
+    );
+    // The code item's own word count pushed past the file, at the offset this
+    // file's class_data gives for advance() -- found by parsing it, not written
+    // down.
+    let code_truncated = match dex::class_data(D8_DEX, 0) {
+        Ok(Some(data)) => match data
+            .virtual_methods
+            .first()
+            .and_then(|m| m.code_off)
+        {
+            Some(code_off) => matches!(
+                dex::code_item(
+                    &d8_u32_patched(D8_DEX, code_off as usize + D8_CODE_ITEM_INSNS_SIZE, 0xffff),
+                    code_off,
+                ),
+                Err(DexError::CodeItemTruncated)
+            ),
+            None => false,
+        },
+        _ => false,
+    };
+    let debug_zero = matches!(dex::debug_info(D8_DEX, 0), Err(DexError::DebugInfoOutOfBounds));
+
+    let ok = bad_magic
+        && bad_checksum
+        && truncated
+        && string_past
+        && unknown_map_type
+        && map_unsorted
+        && count_mismatch
+        && class_type_past
+        && proto_past
+        && class_data_past
+        && code_truncated
+        && debug_zero;
+    serial_println!(
+        "  experimental dex-demo: third-party refusals -- on the compiler's own file, a bad magic {}, a corrupt checksum {}, a file one byte short of its header's file_size {}, a string_ids entry pointing past EOF {}, a map entry retagged to item type 0x0009 {}, a map entry moved back to offset 0 {}, a header count that disagrees with the map {}, a class_def naming type {} past type_ids {}, a method naming proto 0xffff {}, a class_data offset at EOF {}, advance()'s code_item claiming 65535 words {}, and debug_info(0) {} -- {}",
+        if bad_magic { "refused BadMagic" } else { "ACCEPTED" },
+        if bad_checksum { "refused BadChecksum" } else { "ACCEPTED" },
+        if truncated { "refused FileSizeMismatch" } else { "ACCEPTED" },
+        if string_past { "refused StringDataOutOfBounds" } else { "ACCEPTED" },
+        if unknown_map_type { "refused UnknownMapItemType" } else { "ACCEPTED" },
+        if map_unsorted { "refused MapNotSorted" } else { "ACCEPTED" },
+        if count_mismatch { "refused MapSectionMismatch" } else { "ACCEPTED" },
+        type_ids_size,
+        if class_type_past { "refused TypeIndexOutOfBounds" } else { "ACCEPTED" },
+        if proto_past { "refused ProtoIndexOutOfBounds" } else { "ACCEPTED" },
+        if class_data_past { "refused ClassDataOutOfBounds" } else { "ACCEPTED" },
+        if code_truncated { "refused CodeItemTruncated" } else { "ACCEPTED" },
+        if debug_zero { "refused DebugInfoOutOfBounds" } else { "ACCEPTED" },
+        verdict(ok)
+    );
+    ok
+}
 fn verdict(ok: bool) -> &'static str {
     if ok {
         "OK"

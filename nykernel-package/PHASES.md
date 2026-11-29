@@ -1388,6 +1388,24 @@ before the doc check. The sweep marked 11 fences quoting an older run (19 of the
 50 quoted dex-demo lines) and renamed the block titled "Last verified boot
 transcript" to the 2026-10-09 increment that actually printed it.
 
+**2026-11-29 (second): the DEX parser reads a real compiler's file.** All six DEX
+fixtures were hand-built by `tools/make_dex_fixture.py`, so every one of them
+encoded the same reading of the format -- including which debug opcodes exist.
+`userprog/classes_d8.dex` is the output of Eclipse Temurin 17's `javac` plus
+Android's own `d8` 8.3.37 for `tools/dex-origin/Beacon.java`
+(`tools/make_d8_fixture.sh` records the commands and pins the digest, refusing
+output that does not reproduce the file). It parses and verifies -- 21 strings,
+6 types, 4 protos, 4 fields, 5 methods, one class, a 13-entry map -- and its
+first boot found a real bug: `advance()`'s debug info carries `DBG_END_LOCAL`
+(0x05), which `dex.rs` refused as "undefined" along with 0x06..=0x08, for which
+the format defines END_LOCAL, RESTART_LOCAL, SET_PROLOGUE_END and
+SET_EPILOGUE_BEGIN. The range is decoded now (the two register operands read,
+the two flags no-ops) and `BadDebugInfoOpcode` is gone, because every byte above
+0x09 is a special opcode and no opcode byte is undefined. Twelve refusals run on
+copies of the compiler's file with their targets read out of its header; the
+demo asserts its composed signatures, its 6-position/2-local debug stream and
+d8's own build-record string; and the gate pins the two new sentences.
+
 ## Phase 7 -- GPU / graphics kernel path ⬜
 
 NPS-001 §3 names the GPU command submission path as the one deliberate
