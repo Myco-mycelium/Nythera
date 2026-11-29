@@ -1374,6 +1374,20 @@ for the virtual method) keeping the item's 22-byte span, and a third shows the
 same three methods split 2+1 across direct and virtual with distinct indices
 being accepted.
 
+**2026-11-29: the demo transcript lines the docs quote are checked against the
+boot.** Every DEX increment appends to the demo's output, so a section written
+earlier keeps quoting a sentence the boot no longer prints -- it had already
+happened twice, invisibly, because prose is not compiled. The BIOS gate now runs
+`tools/check_status_transcripts.py` over the log it just wrote and requires every
+quoted `experimental dex-demo` line to be either byte-identical to a line this
+boot printed or to live in a fence carrying a
+`<!-- transcript-at: YYYY-MM-DD -- what changed since -->` marker, refusing a
+marker over an all-current fence (and one without a date or reason) so the tag
+cannot lie in either direction. Seven self-test cases pin those verdicts and run
+before the doc check. The sweep marked 11 fences quoting an older run (19 of the
+50 quoted dex-demo lines) and renamed the block titled "Last verified boot
+transcript" to the 2026-10-09 increment that actually printed it.
+
 ## Phase 7 -- GPU / graphics kernel path ⬜
 
 NPS-001 §3 names the GPU command submission path as the one deliberate

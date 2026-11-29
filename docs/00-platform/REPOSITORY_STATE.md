@@ -5,6 +5,28 @@ Nyrqis repository. Update it in the same commit as any document or code
 change, per NPC-001 §6.5 and NPC-003 §6.2.
 
 ## Last Updated
+2026-11-29 -- **The demo transcript lines the docs quote are checked against the
+boot.**
+A transcript is evidence about one build and a document is not compiled, so the
+DEX demo's growing lines had already left two sections here and in
+`IMPLEMENTATION_STATUS.md` quoting a `member refusals` sentence the boot stopped
+printing. `tools/check_status_transcripts.py` reads the log the BIOS gate
+already wrote (`target/qemu-test-stdout.log`) and requires every quoted
+`  experimental dex-demo` line to be either byte-identical to a line this boot
+printed or to sit in a fence carrying
+`<!-- transcript-at: YYYY-MM-DD -- what changed since -->`; it refuses a marker
+left over a fence whose lines are current again and one without a date or a
+reason, so a section may be historical but cannot be silently stale. Seven
+`--self-test` cases pin each verdict, the gate runs them before the doc check,
+and mutating one word of a current quote in a copy of the file turned the check
+red and named the line. The sweep marked the 11 fences that quote an older run
+-- 19 of the 50 quoted dex-demo lines are historical, 31 are exactly what this
+boot prints -- and renamed the block titled "Last verified boot transcript" to
+the first DEX increment (2026-10-09) that printed it, since "last verified" was
+a currency claim no boot backed. Scope: the `  experimental dex-demo` prefix
+lines only; the win32 demo and the gate's own output arrive split across lines
+and would need a different rule.
+
 2026-11-28 (third) -- **A DEX member index declared in two of a class's lists is
 refused.**
 

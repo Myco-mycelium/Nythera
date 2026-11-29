@@ -309,9 +309,12 @@ log, not a description of what's planned.
   a temporary rebuild-and-revert test. First real boot attempt, zero
   bugs
 
-**Last verified boot transcript** (`tools/qemu_boot_test.sh`, passing,
-clean from-scratch build):
+**Boot transcript from the first DEX increment** (`tools/qemu_boot_test.sh`,
+passing, clean from-scratch build) -- the DEX lines here are the ones that
+increment printed; every later DEX increment appended to them, and each
+dated section below quotes its own run:
 
+<!-- transcript-at: 2026-10-09 -- the first DEX increment's boot, which printed only the 128-byte file; every later increment appended its own transcript below -->
 ```
 nyrqis kernel: phase 1 bring-up
   gdt: loaded (kernel code segment + tss)
@@ -499,6 +502,7 @@ the evidence runs on every boot, not just once during development:
 
 Verified transcript lines (from `tools/qemu_boot_test.sh`, passing):
 
+<!-- transcript-at: 2026-10-08 -- the self-test list here is the one that run printed; later DEX increments extended it -->
 ```
   heap: mapped 256 pages (1024 KiB) at 0x10000000000, global allocator live
   memory tlb-demo: mapped (frame Some(PhysAddr(0x1b7000))), unmapped (translate -> None), remapped (frame Some(PhysAddr(0x1bb000))); re-read 0xbbbbbbbbbbbbbbbb (expected 0xbbbbbbbbbbbbbbbb)
@@ -1605,6 +1609,7 @@ paths" claim is checkable line-for-line rather than asserted.
   ring-the-parity-bell instead of silently re-dividing behaviour.
 - The full transcripts follow. First the BIOS gate's guest output:
 
+<!-- transcript-at: 2026-10-23 -- a full BIOS gate transcript from that day; the dex-demo lines in it grew in later increments -->
 ```
 nyrqis kernel: phase 1 bring-up
   gdt: loaded (kernel code segment + tss)
@@ -1966,6 +1971,7 @@ nyrqis kernel: phase 1+2+3+4+ring3-elf-isolation-poc+guard-pages complete
 - And the UEFI gate's guest output (its first 14 non-kernel lines are
   the OVMF/stub handoff section catalogued above):
 
+<!-- transcript-at: 2026-10-23 -- a full UEFI gate transcript from that day; the dex-demo lines in it grew in later increments -->
 ```
 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
@@ -8328,6 +8334,7 @@ unterminated, because the scan runs on into the `map_list` and finds a NUL there
 now truncates the file at the terminator, which is the case it claims to test.
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing):
 
+<!-- transcript-at: 2026-11-25 -- these lines were printed before the id tables were held to sorted order, so they read the old declaration order -->
 ```
   experimental dex-demo: class tables -- a 294 byte DEX with 3 string(s), 2 type(s), 1 class(es): string 0/1/2 answer "Lnyrqis/hello/Hello;"/"Ljava/lang/Object;"/"Hello.java", type 0/1 resolve them as descriptors, and class 0 is Lnyrqis/hello/Hello; (public, flags 0x1) extending Ljava/lang/Object; with source file Hello.java -- OK
   experimental dex-demo: table refusals -- a string_data offset past EOF refused StringDataOutOfBounds, an over-long ULEB128 refused BadUleb128, a declared UTF-16 length of 19 for 20 units refused StringLengthMismatch, an unterminated string refused StringNotTerminated, a type index past the table refused TypeIndexOutOfBounds, a class index past the table refused ClassIndexOutOfBounds, and a class descriptor that does not start with L refused BadTypeDescriptor -- OK
@@ -8460,6 +8467,7 @@ the checks-line boolean doing its job: the prose read plausibly either way.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-25 -- the self-test list grew when the id-table ordering rules landed -->
 ```
   experimental dex-demo: method tables -- a 436 byte DEX with 1 proto(s) and 1 method(s): proto 0's shorty "VL" matches return type V and 1 parameter [Ljava/lang/String;, method 0 is main on Lnyrqis/hello/Hello; with signature main([Ljava/lang/String;)V (flags 0x109, ACC_PUBLIC|ACC_STATIC|ACC_NATIVE), listed in class_data with 0 static / 0 instance field(s) and 1 direct / 0 virtual method(s) -- OK
   experimental dex-demo: method refusals -- a proto index past the table refused ProtoIndexOutOfBounds, a method index past the table refused MethodIndexOutOfBounds, a class_data offset past EOF refused ClassDataOutOfBounds, a class_data whose counts overrun the file refused ClassDataTruncated, a parameter list offset past EOF refused TypeListOutOfBounds, a parameter type past the type table refused TypeIndexOutOfBounds, a shorty disagreeing with its parameter count refused ShortyLengthMismatch, a class_data field index past field_ids refused FieldIndexOutOfBounds, and a class_data method index past method_ids refused MethodIndexOutOfBounds -- OK
@@ -8578,6 +8586,7 @@ pinned digest.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-26 -- the member-refusals sentence and the self-test list grew with the 2026-11-28 duplicate rules -->
 ```
   experimental dex-demo: field and code tables -- a 604 byte DEX with 3 field(s), 3 method(s) and 2 code_item(s): field 2 composes to Lnyrqis/hello/Fields;.name:Ljava/lang/String;, class_data answers static field indices [0, 1], instance [2] (its own delta, not the static list's accumulator) and direct method indices [0, 1, 2], size()I carries a 2-word code_item at 0x194 reading [0x0012, 0x000f] (const/4 v0, #0; return v0) and run()V one at 0x1a8 writing and returning void, while make()V is ACC_NATIVE with code_off 0 -- OK
   experimental dex-demo: member refusals -- a field index past field_ids refused FieldIndexOutOfBounds, a static delta landing past it refused FieldIndexOutOfBounds, a native method carrying a non-zero code_off refused MethodCodeMismatch before the offset was resolved, an ordinary method with none refused MethodCodeMismatch, an ABSTRACT method carrying one refused MethodCodeMismatch (while a native method without one is accepted OK), a code_off past EOF refused CodeItemOutOfBounds, a method delta landing past method_ids refused MethodIndexOutOfBounds, a code_item whose words run past EOF refused CodeItemTruncated, one whose ins_size exceeds its registers refused CodeItemRegisterMismatch, an entry that stops before its code_off refused ClassDataTruncated, a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule, and code_item(0) refused CodeItemOutOfBounds -- OK
@@ -8682,6 +8691,7 @@ not catch. The four earlier fixtures regenerate byte for byte.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-26 -- this run printed the 724-byte annotations fixture; the 2026-11-27 section below quotes the 744-byte one -->
 ```
   experimental dex-demo: annotation tables -- a 724 byte DEX whose class Lnyrqis/hello/Annotated; names an annotations directory with 1 class, 1 field, 1 method and 1 parameter row(s): its class annotation is VISIBILITY_RUNTIME on Lnyrqis/hello/Marker; with elements count=7 (an int), name="hello" (a string) and flags=[true, false, ["hello"]] (nested arrays two deep), its field/method/parameter rows resolve to a BUILD item, a SYSTEM item and a RUNTIME item on member 0, and its static_values encoded array reads SEED=1000 -- the two-byte VALUE_INT whose width field a reader that ignored it would have read as 232 -- then label="hello"; classes_fields.dex, whose class names no directory and no static values, answers None and an empty array -- OK
   experimental dex-demo: annotation refusals -- a class_def annotations_off past EOF refused AnnotationsDirectoryOutOfBounds, a directory whose field count overruns the file refused AnnotationsDirectoryTruncated, a class_annotations_off past EOF refused AnnotationSetOutOfBounds, a set asked at offset zero refused AnnotationSetOutOfBounds, a set whose size overruns the file refused AnnotationSetTruncated, an annotation item past EOF refused AnnotationItemOutOfBounds, a visibility byte of 3 refused BadAnnotationVisibility, a value type 0x07 refused BadEncodedValueType, an int value claiming seven bytes refused BadEncodedValueArg, an annotation type index past type_ids refused TypeIndexOutOfBounds, a string value naming string 127 refused StringIndexOutOfBounds, a directory row naming field 5 refused FieldIndexOutOfBounds, a static_values_off past EOF refused EncodedArrayOutOfBounds, an array whose count overruns the file refused EncodedArrayTruncated, and arrays nested nine deep refused EncodedValueTooDeep -- OK
@@ -8797,6 +8807,7 @@ transcript above is the run it was taken from.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-27 -- the map-refusals sentence and the self-test list grew after this run -->
 ```
   experimental dex-demo: annotation tables -- a 744 byte DEX whose class Lnyrqis/hello/Annotated; names an annotations directory with 1 class, 1 field, 1 method and 1 parameter row(s): its class annotation is VISIBILITY_RUNTIME on Lnyrqis/hello/Marker; with elements count=7 (an int), name="hello" (a string) and flags=[true, false, ["hello"]] (nested arrays two deep), its field/method/parameter rows resolve to a BUILD item, a SYSTEM item and a RUNTIME item on member 0, and its static_values encoded array reads SEED=1000 -- the two-byte VALUE_INT whose width field a reader that ignored it would have read as 232 -- then label="hello"; classes_fields.dex, whose class names no directory and no static values, answers None and an empty array -- OK
   experimental dex-demo: map sections -- a 748 byte DEX whose map lists 20 entries in ascending offset order (header, the six header-declared tables, call_site_ids at 0xf4, method_handles at 0xf8, string_data, type_list, class_data, code_item, debug_info at 0x1b0, encoded_array, annotation_set_ref_list at 0x1c8, annotation_set, annotation_item, annotations_directory, map): handle 0 is a STATIC_GET of field 0 and handle 1 an INVOKE_STATIC of method 0, call site 0 reads the three-element array [handle 1, "handler", proto 0], the parameter row resolves through one ref-list entry to a RUNTIME Lnyrqis/hello/Tag; with note=5, and the debug_info item states line 1, one parameter "count", positions (0,1) and (1,2), and one local -- the class fixture's six-entry map reads back too -- OK
@@ -8839,6 +8850,7 @@ truncation control's reason. No fixture byte changed; the two controls patch the
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-27 -- the self-test list gained table order and order refusals after this run -->
 ```
   experimental dex-demo: map refusals -- a map item type 0x0009 refused UnknownMapItemType, an entry stepping back to offset 0 refused MapNotSorted, a method_handles section claiming 8192 items past EOF refused MapSectionOutOfBounds, a string_ids count of 12 against the header's 13 refused MapSectionMismatch, a header_item of two items refused MapSectionMismatch, a map_list entry of size 2 refused MapSectionMismatch, a map whose entry is retagged so it no longer describes itself refused NoMapListEntry, a file with NO method_handles asked for one refused MethodHandleSectionMissing, handle index 2 past a two-handle section refused MethodHandleIndexOutOfBounds, handle type 0x09 refused BadMethodHandleType, a file with NO call_site_ids asked for one refused CallSiteSectionMissing, call-site index 1 refused CallSiteIndexOutOfBounds, a call site whose array holds two values refused BadCallSiteShape, a ref list past EOF refused AnnotationSetRefListOutOfBounds, one asked at zero refused AnnotationSetRefListOutOfBounds, one whose size overruns the file refused AnnotationSetRefListTruncated, one naming a set past EOF refused AnnotationSetOutOfBounds, a directory parameter row naming zero instead of a list refused AnnotationSetRefListOutOfBounds, a debug_info past EOF refused DebugInfoOutOfBounds, one asked at zero refused DebugInfoOutOfBounds, an undefined debug opcode 0x05 refused BadDebugInfoOpcode, a debug item cut before its parameter name refused DebugInfoTruncated, one whose parameter name is an over-long ULEB128 refused BadUleb128, one whose advance-line delta is an over-long SLEB128 refused BadUleb128, and one naming string 126 refused StringIndexOutOfBounds -- OK
   experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
@@ -8873,6 +8885,7 @@ reach a real boot.
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-28 -- the member-refusals line grew when the cross-list rule landed later the same day -->
 ```
   experimental dex-demo: member refusals -- a field index past field_ids refused FieldIndexOutOfBounds, a static delta landing past it refused FieldIndexOutOfBounds, a native method carrying a non-zero code_off refused MethodCodeMismatch before the offset was resolved, an ordinary method with none refused MethodCodeMismatch, an ABSTRACT method carrying one refused MethodCodeMismatch (while a native method without one is accepted OK), a code_off past EOF refused CodeItemOutOfBounds, a method delta landing past method_ids refused MethodIndexOutOfBounds, a static list that repeats its field refused ClassDataDuplicateMember and a direct list that repeats its method refused ClassDataDuplicateMember, a code_item whose words run past EOF refused CodeItemTruncated, one whose ins_size exceeds its registers refused CodeItemRegisterMismatch, an entry that stops before its code_off refused ClassDataTruncated, a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule, and code_item(0) refused CodeItemOutOfBounds -- OK
   experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
@@ -8995,3 +9008,77 @@ Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
 Still absent and named: the string pool's de-duplication across different files,
 ART's `hiddenapi_class_data_item`, and the meaning of positions and annotations.
+
+## The DEX demo's quoted transcript lines are checked against the boot (2026-11-29)
+
+A transcript is evidence about ONE build, and this file is not compiled: every
+DEX increment appends to the demo's lines, so a section written earlier keeps
+quoting a sentence the boot no longer prints. That had already happened twice --
+the two older sections above still carry a `member refusals` line that ends
+`and code_item(0) refused CodeItemOutOfBounds -- OK`, which is what the demo
+printed before the duplicate rules landed, and nothing in the repository
+noticed. A reader has no way to tell a current quote from an old one.
+
+`tools/check_status_transcripts.py` closes that for the price of one pass over a
+log that already exists: the BIOS gate writes `target/qemu-test-stdout.log`
+before it matches its needles, so the check runs on THAT run's own output -- no
+rebuild, no second boot, no artifact. Every line this file quotes that starts
+`  experimental dex-demo` must be one of exactly two things, and the file has to
+say which:
+
+- **current** -- byte-identical to a line the boot under test printed. Nothing
+  to declare, and if the demo grows the check goes red and the quote gets fixed.
+- **historical** -- not printed by this boot, and the fence it lives in carries
+  a marker naming when it WAS printed and what changed since:
+
+      <!-- transcript-at: 2026-11-26 -- the member-refusals sentence and the
+           self-test list grew with the 2026-11-28 duplicate rules -->
+
+The marker is an HTML comment: invisible in the rendered document, explicit in
+the source, and required for EVERY fence holding a stale line, so a section
+cannot go quiet about being old.
+
+The rule is enforced in both directions, which is what keeps the tag from
+becoming its own lie. A marker over a fence whose dex-demo lines are all printed
+by this boot is refused: a marker left behind by a repaired quote would claim
+staleness that is no longer true, and a reader who learned to distrust marked
+lines would then distrust current ones. A marker without a date or without a
+reason is refused too. `--self-test` pins all seven verdicts -- current with no
+marker passes, stale without one refused, stale under a stated marker passes,
+malformed marker refused, marker over an all-current fence refused, a mixed
+fence refused without a marker and accepted with one -- and the gate runs those
+cases BEFORE the doc check, so a checker that has stopped refusing fails the
+gate instead of passing everything.
+
+The check was also proved against this real file, not only its synthetic cases:
+changing one word of a current quote in a COPY (`satisfy the format's rules` ->
+`satisfy the format rules`) turned it red, naming the edited line and the fence
+that states no marker; the real file was not edited for the control.
+
+**The sweep that came out of it.** Eleven fences quote an older run and now
+carry markers; of the 50 dex-demo lines this file quotes, 31 are exactly what
+this boot prints and 19 are historical by declaration. The stale lines are all
+superseded versions of live sentences (the self-test line grew at six later
+increments, the map-refusals sentence once and the member-refusals sentence
+twice -- the duplicate rules, then the cross-list rule -- and the annotations
+section quotes the 724-byte fixture a later section re-measures at 744), and one
+block needed more than a marker: the summary near the top said "Last verified
+boot transcript" over a run from 2026-10-09 whose demo printed only the
+128-byte file. "Last verified" was a currency claim no boot backed, so the block
+is now titled "Boot transcript from the first DEX increment" and says in place
+that every later increment appended its own transcript below.
+
+Scope, stated rather than implied: this checks the `  experimental dex-demo`
+prefix lines only. The win32 demo and the gate's own output arrive split across
+several lines, so the same rule would need a different reader, and the PASS
+below is not a claim about them. Nothing in `dex.rs`, the demo or any fixture
+changed here: the digests the sections above quote are still the files'.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+```
+PASS: transcript-doc check self-test: 7 cases answered as required
+PASS: every dex-demo line quoted in IMPLEMENTATION_STATUS.md is either printed by the boot under test or marked historical with a transcript-at reason
+  (50 quoted line(s): 31 as this boot printed them, 19 marked historical)
+```
+

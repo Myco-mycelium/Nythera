@@ -274,6 +274,23 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
             exit 1
         fi
     done
+    # The docs quote lines out of the log this run just wrote, and prose does
+    # not survive a rebuild: a section keeps quoting a demo line the boot has
+    # since grown, and a reader takes it for the current answer. Keep the quotes
+    # honest for the price of one pass over the log that already exists -- no
+    # rebuild, no new artifact. tools/check_status_transcripts.py refuses a
+    # quoted dex-demo line this boot did not print unless the fence it lives in
+    # states when it WAS printed (<!-- transcript-at: YYYY-MM-DD -- why -->),
+    # and also refuses a marker left over a fence that is current again. Its own
+    # controls run first, so a checker that has stopped refusing fails here.
+    _doc_py="$(command -v python3 || command -v python || true)"
+    if [[ -z "$_doc_py" ]]; then
+        echo "FAIL: no python3/python on PATH: the doc transcript check cannot run"
+        exit 1
+    fi
+    "$_doc_py" tools/check_status_transcripts.py --self-test || exit 1
+    "$_doc_py" tools/check_status_transcripts.py \
+        --doc IMPLEMENTATION_STATUS.md --transcript target/qemu-test-stdout.log || exit 1
     echo "PASS: kernel reached BootPhase::Ready and exited cleanly; the C/D/E blocking-receive tape, the gate-park proof and the cross-session blocking call are pinned and matched"
     exit 0
 elif [[ "$QEMU_STATUS" -eq 124 ]]; then
