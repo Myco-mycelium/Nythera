@@ -50,7 +50,6 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 PREFIX = "  experimental dex-demo"
@@ -194,7 +193,7 @@ def main(argv):
     transcript = log.read_text(encoding="utf-8", errors="replace").splitlines()
 
     fences = collect_fences(lines)
-    quoted = [n for f in fences for n, _ in f["lines"]]
+    quoted = [text for fence in fences for _, text in fence["lines"]]
     problems = analyse(lines, transcript)
     if problems:
         for problem in problems:
@@ -204,8 +203,7 @@ def main(argv):
         return 1
 
     printed = {line.rstrip() for line in transcript}
-    current = sum(1 for _, text in ((n, t) for f in fences for n, t in f["lines"])
-                  if text in printed)
+    current = sum(1 for text in quoted if text in printed)
     print(f"PASS: every dex-demo line quoted in {doc.name} is either printed by "
           f"the boot under test or marked historical with a transcript-at reason")
     print(f"  ({len(quoted)} quoted line(s): {current} as this boot printed them, "
