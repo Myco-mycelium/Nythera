@@ -215,9 +215,28 @@ if [[ "$BOOT" == "1" ]]; then
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then
         LOG=target/live-iso-check.log
         rm -f "$LOG"
-        timeout 120 qemu-system-x86_64 \
+        # Wait for the TRANSCRIPT, not for a wall clock. A live disc stays up
+        # (there is no exit of its own), but a fixed timeout is a claim about
+        # how fast the chain prints, and the platform identity cycle redraws
+        # five full surfaces before the device transcript: a 120 s cut ended
+        # this log in the middle of that cycle on a disc that was booting fine.
+        # The poll waits for the very lines the verdict below asserts, so it
+        # stops when the evidence is in and still bounds a real hang.
+        qemu-system-x86_64 \
             -cdrom "$ISO" -m 512 -serial "file:$LOG" -display none -no-reboot \
-            >/dev/null 2>&1
+            >/dev/null 2>&1 &
+        BIOS_PID=$!
+        for _ in $(seq 1 900); do
+            if grep -q "device-mode: desktop (source: kernel cmdline)" "$LOG" 2>/dev/null \
+               && grep -q "devices:   framebuffer    display  bound" "$LOG" 2>/dev/null \
+               && grep -q "devices:   ps2-aux        input    bound" "$LOG" 2>/dev/null; then
+                break
+            fi
+            kill -0 "$BIOS_PID" 2>/dev/null || break
+            sleep 1
+        done
+        kill "$BIOS_PID" 2>/dev/null
+        wait "$BIOS_PID" 2>/dev/null
         if grep -q "device-mode: desktop (source: kernel cmdline)" "$LOG" \
            && grep -q "devices:   framebuffer    display  bound" "$LOG" \
            && grep -q "devices:   ps2-aux        input    bound" "$LOG" \
@@ -271,14 +290,29 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                 cp "$VARSTEMPLATE" "$VARS"
                 rm -f "$LOG"
                 # The disc stays UP (it is a live medium, not a test
-                # build), so this run is expected to hit the timeout: only
-                # the transcript is under test.
-                timeout 300 qemu-system-x86_64 \
+                # build), so only the transcript is under test -- and the poll
+                # below stops QEMU as soon as that transcript holds the lines
+                # the verdict asserts, rather than after a fixed number of
+                # seconds the growing demo chain can outrun.
+                qemu-system-x86_64 \
                     -machine q35 -m 256 \
                     -drive if=pflash,format=raw,readonly=on,file="$CODE" \
                     -drive if=pflash,format=raw,file="$VARS" \
                     -cdrom "$UISO" -serial "file:$LOG" \
-                    -display none -no-reboot >/dev/null 2>&1
+                    -display none -no-reboot >/dev/null 2>&1 &
+                UEFI_PID=$!
+                for _ in $(seq 1 1200); do
+                    if grep -q "nyrqis ubld: stub alive under UEFI" "$LOG" 2>/dev/null \
+                       && grep -q "^nyrqis ubld: GOP " "$LOG" 2>/dev/null \
+                       && grep -q "devices: display -- .* 32bpp .*read-back verified" "$LOG" 2>/dev/null \
+                       && grep -q "device-mode: shell rendered" "$LOG" 2>/dev/null; then
+                        break
+                    fi
+                    kill -0 "$UEFI_PID" 2>/dev/null || break
+                    sleep 1
+                done
+                kill "$UEFI_PID" 2>/dev/null
+                wait "$UEFI_PID" 2>/dev/null
                 if grep -q "nyrqis ubld: stub alive under UEFI" "$LOG" \
                    && grep -q "^nyrqis ubld: GOP " "$LOG" \
                    && grep -q "devices: display -- .* 32bpp .*read-back verified" "$LOG" \

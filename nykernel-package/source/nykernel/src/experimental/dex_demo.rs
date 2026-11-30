@@ -240,12 +240,27 @@ const D8_HEADER_MAP_OFF: usize = 52;
 const D8_HEADER_STRING_IDS_COUNT: usize = 56;
 const D8_HEADER_STRING_IDS_OFF: usize = 60;
 const D8_HEADER_TYPE_IDS_SIZE: usize = 64;
+const D8_HEADER_TYPE_IDS_OFF: usize = 68;
+const D8_HEADER_PROTO_IDS_COUNT: usize = 72;
+const D8_HEADER_PROTO_IDS_OFF: usize = 76;
 const D8_HEADER_METHOD_IDS_OFF: usize = 92;
 const D8_HEADER_CLASS_DEFS_OFF: usize = 100;
 const D8_CLASS_DEF_CLASS_IDX: usize = 0;
+const D8_CLASS_DEF_SUPERCLASS_IDX: usize = 8;
+const D8_CLASS_DEF_INTERFACES_OFF: usize = 12;
 const D8_CLASS_DEF_CLASS_DATA_OFF: usize = 24;
 const D8_METHOD_ID_PROTO_IDX: usize = 2;
+const D8_PROTO_ID_PARAMETERS_OFF: usize = 8;
 const D8_CODE_ITEM_INSNS_SIZE: usize = 12;
+/// `class_data_item`'s four counts are one ULEB128 byte each in this file (every
+/// count is 2), so the virtual-method count is the fourth byte.
+const D8_CLASS_DATA_VIRTUAL_COUNT: usize = 3;
+/// A `string_id_item` is one `u4` offset.
+const D8_STRING_ID_ENTRY: usize = 4;
+/// A `type_id_item` is one `u4` string index.
+const D8_TYPE_ID_ENTRY: usize = 4;
+/// A `type_list` is a `u4` size followed by that many `u2` type indices.
+const D8_TYPE_LIST_HEADER: usize = 4;
 const D8_MAP_ITEM_TYPE: usize = 0;
 const D8_MAP_ITEM_OFFSET: usize = 8;
 const D8_STEPS_STRING: u32 = 17;
@@ -291,6 +306,40 @@ fn d8_byte_patched(data: &[u8], off: usize, value: u8) -> Vec<u8> {
     corrupted[off] = value;
     corrupted
 }
+
+/// The `type_ids` index that answers `descriptor`, found by scanning the table.
+///
+/// The resolution controls need to name the file's own int and void types, and
+/// asking the table is the difference between a control about the parser and a
+/// control about one d8 run's type numbering.
+fn d8_type_index(data: &[u8], descriptor: &[u8]) -> Option<u32> {
+    let count = d8_u32_at(data, D8_HEADER_TYPE_IDS_SIZE);
+    (0..count).find(|&index| {
+        matches!(dex::type_descriptor(data, index), Ok(found) if found == descriptor)
+    })
+}
+
+/// The `string_data_item` offset a `string_ids` entry names, for the one control
+/// that rewrites a string's bytes.
+fn d8_string_data_off(data: &[u8], string_index: u32) -> usize {
+    let ids_off = d8_u32_at(data, D8_HEADER_STRING_IDS_OFF) as usize;
+    d8_u32_at(data, ids_off + string_index as usize * D8_STRING_ID_ENTRY) as usize
+}
+
+/// The parameters offset of the first proto that declares one -- this file's
+/// `advance(I)I` -- found through the proto table rather than written down.
+fn d8_first_parameter_list(data: &[u8]) -> Option<u32> {
+    let count = d8_u32_at(data, D8_HEADER_PROTO_IDS_COUNT);
+    let table_off = d8_u32_at(data, D8_HEADER_PROTO_IDS_OFF) as usize;
+    (0..count)
+        .map(|index| {
+            d8_u32_at(
+                data,
+                table_off + index as usize * 12 + D8_PROTO_ID_PARAMETERS_OFF,
+            )
+        })
+        .find(|&parameters_off| parameters_off != 0)
+}
 /// Runs the header proof, the table proof and every permanent negative check.
 /// Returns `true` iff every part of the proof held.
 pub fn run() -> bool {
@@ -313,9 +362,11 @@ pub fn run() -> bool {
     let map_refusals_ok = run_negative_map_refusals();
     let third_party_ok = run_third_party_dex();
     let third_party_refusals_ok = run_negative_third_party_refusals();
+    let resolution_ok = run_dex_resolution();
+    let resolution_refusals_ok = run_negative_resolution_refusals();
 
     serial_println!(
-        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {} -- {}",
+        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {}, resolution pass {}, resolution refusals {} -- {}",
         verdict(kats_ok),
         verdict(positive_ok),
         verdict(magic_check_ok),
@@ -335,7 +386,9 @@ pub fn run() -> bool {
         verdict(map_refusals_ok),
         verdict(third_party_ok),
         verdict(third_party_refusals_ok),
-        verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok && third_party_ok && third_party_refusals_ok)
+        verdict(resolution_ok),
+        verdict(resolution_refusals_ok),
+        verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok && third_party_ok && third_party_refusals_ok && resolution_ok && resolution_refusals_ok)
     );
 
     kats_ok
@@ -1390,6 +1443,164 @@ fn run_negative_third_party_refusals() -> bool {
     );
     ok
 }
+/// The resolution pass over the compiler's file: every index checked against
+/// the table it names, and the `method_ids` split between methods Beacon
+/// declares and methods the file only names.
+///
+/// The split is the interesting number. Four of the five method ids name methods
+/// `class_data` lists on the one class this file defines; the fifth is
+/// `Object.<init>`, whose class is not in this file at all -- the format's own
+/// external reference, which a checker that required every method id to be
+/// declared here would refuse. The demo asserts both sides, so the pass cannot
+/// pass by counting five declared methods or by refusing the file.
+fn run_dex_resolution() -> bool {
+    let report = match dex::resolve(D8_DEX) {
+        Ok(report) => report,
+        Err(e) => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to resolve classes_d8.dex: {:?}",
+                e
+            );
+            return false;
+        }
+    };
+    let ok = report.strings == 21
+        && report.types == 6
+        && report.protos == 4
+        && report.fields == 4
+        && report.methods == 5
+        && report.classes == 1
+        && report.interfaces == 0
+        && report.declared_methods == 4
+        && report.external_methods == 1;
+    serial_println!(
+        "  experimental dex-demo: resolution pass -- on the compiler's own file, {} string(s), {} type(s), {} proto(s), {} field(s), {} method(s) and {} class(es) resolve through each other, the class names {} interface(s), {} of the {} method id(s) are declared by the class the file defines and {} name a class it does not (Object.<init>) -- {}",
+        report.strings,
+        report.types,
+        report.protos,
+        report.fields,
+        report.methods,
+        report.classes,
+        report.interfaces,
+        report.declared_methods,
+        report.methods,
+        report.external_methods,
+        verdict(ok)
+    );
+    ok
+}
+
+/// The cross-table rules `resolve` exists for, each broken on one copy of the
+/// compiler's file and each target found through the file's own tables.
+///
+/// Six shapes, and why each is a claim only the whole file can check: a
+/// superclass naming the int type (a class_def the per-entry checkout accepts),
+/// an interface list pointing at a parameter list of ints, `advance(I)I`'s
+/// parameter turned into void while its shorty still says `II`, the virtual
+/// method count cut by one so `stamp()` is named but no longer declared, the
+/// last `type_ids` entry pointed past the string pool (still sorted, so only the
+/// resolution pass reaches it), and the `I` string rewritten to `H` (still one
+/// unit, still in the pool's sorted order, no longer a type at all).
+fn run_negative_resolution_refusals() -> bool {
+    let class_defs_off = d8_u32_at(D8_DEX, D8_HEADER_CLASS_DEFS_OFF) as usize;
+    let type_ids_off = d8_u32_at(D8_DEX, D8_HEADER_TYPE_IDS_OFF) as usize;
+    let type_ids_count = d8_u32_at(D8_DEX, D8_HEADER_TYPE_IDS_SIZE);
+    let string_ids_count = d8_u32_at(D8_DEX, D8_HEADER_STRING_IDS_COUNT);
+    let int_type = d8_type_index(D8_DEX, b"I");
+    let void_type = d8_type_index(D8_DEX, b"V");
+    let parameter_list = d8_first_parameter_list(D8_DEX);
+    let class_data_off = dex::class_def(D8_DEX, 0)
+        .ok()
+        .map(|def| def.class_data_off as usize);
+
+    let superclass_not_class = match int_type {
+        Some(int_type) => matches!(
+            dex::resolve(&d8_u32_patched(
+                D8_DEX,
+                class_defs_off + D8_CLASS_DEF_SUPERCLASS_IDX,
+                int_type,
+            )),
+            Err(DexError::SuperclassNotAClass)
+        ),
+        None => false,
+    };
+    let interface_not_class = match parameter_list {
+        Some(list) => matches!(
+            dex::resolve(&d8_u32_patched(
+                D8_DEX,
+                class_defs_off + D8_CLASS_DEF_INTERFACES_OFF,
+                list,
+            )),
+            Err(DexError::InterfaceNotAClass)
+        ),
+        None => false,
+    };
+    let parameter_is_void = match (parameter_list, void_type) {
+        (Some(list), Some(void_type)) => matches!(
+            dex::resolve(&d8_u16_patched(
+                D8_DEX,
+                list as usize + D8_TYPE_LIST_HEADER,
+                void_type as u16,
+            )),
+            Err(DexError::ProtoParameterNotAType)
+        ),
+        _ => false,
+    };
+    let undeclared_method = match class_data_off {
+        Some(off) => matches!(
+            dex::resolve(&d8_byte_patched(
+                D8_DEX,
+                off + D8_CLASS_DATA_VIRTUAL_COUNT,
+                1,
+            )),
+            Err(DexError::MethodNotDeclaredByItsClass)
+        ),
+        None => false,
+    };
+    let type_string_past = matches!(
+        dex::resolve(&d8_u32_patched(
+            D8_DEX,
+            type_ids_off + (type_ids_count as usize - 1) * D8_TYPE_ID_ENTRY,
+            string_ids_count,
+        )),
+        Err(DexError::StringIndexOutOfBounds)
+    );
+    let type_not_a_type = match int_type {
+        Some(int_type) => {
+            let string_index =
+                d8_u32_at(D8_DEX, type_ids_off + int_type as usize * D8_TYPE_ID_ENTRY);
+            // `I` declares one UTF-16 unit, so its `string_data_item` is a
+            // one-byte length followed by the byte that spells it.
+            let at = d8_string_data_off(D8_DEX, string_index) + 1;
+            matches!(
+                dex::resolve(&d8_byte_patched(D8_DEX, at, b'H')),
+                Err(DexError::TypeNotAType)
+            )
+        }
+        None => false,
+    };
+
+    let ok = superclass_not_class
+        && interface_not_class
+        && parameter_is_void
+        && undeclared_method
+        && type_string_past
+        && type_not_a_type;
+    serial_println!(
+        "  experimental dex-demo: resolution refusals -- on the compiler's own file, a superclass naming type {} (the int) {}, an interface list pointing at the int parameter list {}, advance(I)I's parameter turned into void while its shorty still reads II {}, the virtual method count cut to one so stamp() is named but undeclared {}, the last type_ids entry pointed at string {} past the pool {}, and the I string rewritten to H (one unit, still sorted, no longer a type) {} -- {}",
+        int_type.map_or(-1, |index| index as i32),
+        if superclass_not_class { "refused SuperclassNotAClass" } else { "ACCEPTED" },
+        if interface_not_class { "refused InterfaceNotAClass" } else { "ACCEPTED" },
+        if parameter_is_void { "refused ProtoParameterNotAType" } else { "ACCEPTED" },
+        if undeclared_method { "refused MethodNotDeclaredByItsClass" } else { "ACCEPTED" },
+        string_ids_count,
+        if type_string_past { "refused StringIndexOutOfBounds" } else { "ACCEPTED" },
+        if type_not_a_type { "refused TypeNotAType" } else { "ACCEPTED" },
+        verdict(ok)
+    );
+    ok
+}
+
 fn verdict(ok: bool) -> &'static str {
     if ok {
         "OK"

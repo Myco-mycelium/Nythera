@@ -29,7 +29,7 @@ yet -- noted here so it's not lost by the time Phase 9 starts.
 | 3 | Scheduling / processes | ✅ Pre-normative proof done & verified; ✅ Policy increments landed 2026-10-11 (enforcing §5 lifecycle; §5.5/§5.6 termination walked live by task J) — conformance track open | NPS-002 (**Accepted** 2026-10-11, AG row I1) |
 | 4 | Kernel IPC | ✅ Pre-normative proof done & verified; ✅ Policy increments landed 2026-10-11 (§5.4 arbiter + §4.3 revocation + §3 blocking receive) — conformance track open | NPS-003 (**Accepted** 2026-10-11, AG row I2) |
 | 5 | Windows compatibility | 🚧 Prerequisites done; PE32+ loader + a 22-export Win32 API surface (files with size and seek, modules, runtime loading, heap size/reallocation) landed | NPS-007 (Accepted; scope confirmation needed — see below) |
-| 6 | Android compatibility | 🚧 DEX format parser landed: header + map_list + Adler-32/SHA-1 integrity + the string/type/class tables | NPS-008 (Accepted) |
+| 6 | Android compatibility | 🚧 DEX format parser landed: header + map_list + Adler-32/SHA-1 integrity, the string/type/class/field/method/annotation tables, and a whole-file resolution pass | NPS-008 (Accepted) |
 | 7 | GPU / graphics kernel path | ⬜ Not started | NPS-001 §3, NPS-013 (Accepted) |
 | 8 | Storage integration | ⬜ Not started | NPS-004 (Accepted), NyVault (source/nyhal-linux-backend precedent) |
 | 9 | Gaming subsystem / multi-device | ⬜ Not started | NPS-006, NPS-012, NPS-014 (Accepted) |

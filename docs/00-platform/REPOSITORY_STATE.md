@@ -5,6 +5,36 @@ Nyrqis repository. Update it in the same commit as any document or code
 change, per NPC-001 §6.5 and NPC-003 §6.2.
 
 ## Last Updated
+2026-11-30 -- **DEX resolves the whole file: every index against the table it
+names, and a method its own class must declare.**
+
+Android: the per-entry resolvers could each answer about the entry they were
+handed while the file as a whole held claims no table backed -- the same shape
+this log already recorded when a control written against `parse` printed
+ACCEPTED. `dex::resolve` now reads the file in the format's dependency order and
+returns a `ResolveReport` counting what it walked: every `type_ids` entry must be
+a real type descriptor, every proto parameter a non-void type, every field's
+declaring class a class and its type non-void, every method's declaring class a
+class, every class_def's superclass and interfaces CLASSES, and every `method_id`
+whose class this file defines must be declared by that class's `class_data`. A
+method id naming a class outside the file is the format's own external reference
+(`Object.<init>` in the d8 fixture) and is counted, not refused: the fixture
+reports 4 declared and 1 external. The same pass reads each class's `class_data`,
+annotations directory and static values, and `ClassDef` gained the
+`interfaces_off` field nothing had parsed. Six permanent refusals on copies of
+the compiler's `classes_d8.dex` pin the new rules -- a superclass naming the int
+type, an interface list of ints, a void parameter behind a matching shorty, a
+virtual count cut so `stamp()` is undeclared, a type string index past the pool,
+and `I` rewritten to `H` -- with every target found through the file's tables so
+the control cannot agree with one d8 run's layout by accident.
+
+Release on the same day: both discs were rebuilt from that gated kernel
+(`make_live_iso.sh --no-build`, so the ISOs carry `target/kernel.elf` =
+`71e9a238...`), and `tools/check_live_iso.sh` now polls for its verdict lines
+instead of bounding the boot with a fixed timeout -- the identity cycle redraws
+five surfaces before the device transcript, and a 120 s cut had ended a healthy
+boot mid-cycle. BIOS and UEFI both boot to PASS, receipt included.
+
 2026-11-29 (second) -- **The DEX parser reads a compiler's own file, and that file
 found an opcode rule it had wrong.**
 

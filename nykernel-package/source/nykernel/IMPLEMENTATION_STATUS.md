@@ -9159,6 +9159,7 @@ sections that quoted the self-test line carry `transcript-at` markers now, as
 
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
+<!-- transcript-at: 2026-11-29 -- the self-test line gained the resolution pass and refusal verdicts after this run -->
 ```
   experimental dex-demo: third-party DEX -- a 1036 byte DEX this repository did not build (javac + d8, pinned by tools/make_d8_fixture.sh) parses and verifies: 21 strings, 6 types, 4 protos, 4 fields, 5 methods and 1 class in 13 map entries, all tables in the format's order; class 0 is Ldev/nyrqis/probe/Beacon; (public|final, flags 0x11) extending Object from Beacon.java, field 0 composes to Ldev/nyrqis/probe/Beacon;.counter:I, field 2 to Ldev/nyrqis/probe/Beacon;.stamp:J, method 2 to advance(I)I and method 3 to stamp()J, method 4 is a method this file NAMES but does not define (the last entry resolves to Object's <init>), its class_data lists 2 static / 2 instance field(s) and 2 direct / 2 virtual method(s), advance()'s code_item carries 5 registers, 2 incoming argument(s) and 18 code unit(s), its debug_info states line 16, parameter "steps", 6 positions and 2 local(s) (two START_LOCALs plus the END_LOCAL that closes one), and the file's own string pool entry 20 is the compiler's build record, naming version 8.3.37 -- OK
   experimental dex-demo: third-party refusals -- on the compiler's own file, a bad magic refused BadMagic, a corrupt checksum refused BadChecksum, a file one byte short of its header's file_size refused FileSizeMismatch, a string_ids entry pointing past EOF refused StringDataOutOfBounds, a map entry retagged to item type 0x0009 refused UnknownMapItemType, a map entry moved back to offset 0 refused MapNotSorted, a header count that disagrees with the map refused MapSectionMismatch, a class_def naming type 6 past type_ids refused TypeIndexOutOfBounds, a method naming proto 0xffff refused ProtoIndexOutOfBounds, a class_data offset at EOF refused ClassDataOutOfBounds, advance()'s code_item claiming 65535 words refused CodeItemTruncated, and debug_info(0) refused DebugInfoOutOfBounds -- OK
@@ -9170,3 +9171,98 @@ PASS: transcript-doc check self-test: 7 cases answered as required
 PASS: every dex-demo line quoted in IMPLEMENTATION_STATUS.md is either printed by the boot under test or marked historical with a transcript-at reason
 PASS: kernel reached BootPhase::Ready and exited cleanly; the C/D/E blocking-receive tape, the gate-park proof and the cross-session blocking call are pinned and matched
 ```
+
+## The DEX resolution pass: every index against its table, and a method its class must declare (2026-11-30)
+
+Every resolver this module grew answers about the entry it is HANDED. `method_id`
+resolves method 2 without asking whether method 2's class declares it;
+`class_def` checks that a superclass INDEX is in the type table without asking
+whether the type it names is a class; `proto_id` checks that each parameter
+INDEX resolves without asking whether it resolves to something a parameter can
+be. A file can therefore pass `parse` -- header, map, table order -- and every
+individual lookup while holding claims no table backs. That is not hypothetical
+here: this file already records a refusal written against `parse` that printed
+ACCEPTED, because `parse` does not resolve class or method entries.
+
+`dex::resolve` closes that gap in one whole-file pass, and returns a
+`ResolveReport` with a count per table it walked. In the format's dependency
+order:
+
+- every `type_ids` entry is a TYPE DESCRIPTOR (`L...;`, an array of one, a
+  primitive, or `V`), not merely a string -- `TypeNotAType`;
+- every proto's parameter is a non-void type (`ProtoParameterNotAType`), its
+  shorty and return type already held by `proto_id`;
+- every field's declaring class is a class and its type is a non-void type
+  (`FieldDeclaringClassNotAClass`, `FieldTypeNotAType`), and every method's
+  declaring class is a class (`MethodDeclaringClassNotAClass`);
+- every class_def is a class, and its `superclass_idx` and every entry of its
+  `interfaces_off` list names a CLASS, not an array or a primitive
+  (`SuperclassNotAClass`, `InterfaceNotAClass`);
+- every `method_id` whose `class_idx` names a class THIS FILE defines is
+  declared by that class's `class_data` (`MethodNotDeclaredByItsClass`).
+
+The last rule is the one with a direction to get wrong. The format allows a
+method id to name a method defined outside the file -- the d8 fixture's
+`Object.<init>` is exactly that -- so requiring every id to be declared here
+would refuse a legal file. The pass therefore splits them: methods whose
+declaring class the file defines must be listed by it, and the rest are counted
+as `external_methods`. The d8 fixture states the split in numbers: 4 declared,
+1 external.
+
+Read the same pass also does the per-class tables it already had entry points
+for -- `class_data` (every field and method), `annotations_directory` (rows,
+sets, items, encoded values) and `static_values` -- so a malformed index in any
+of them is refused by the pass that claims to have read the file, not only by
+the demo that happens to print it. `ClassDef` gained `interfaces_off` for this:
+the field was in the record and parsed by nobody.
+
+**The controls, and why each shape needs the whole file.** Six run on copies of
+the compiler's own `classes_d8.dex`, and each target is found through the
+file's tables rather than written down:
+
+- a `class_def` superclass naming the file's own INT type --
+  `SuperclassNotAClass`;
+- `interfaces_off` pointed at `advance(I)I`'s parameter list, whose one type is
+  int -- `InterfaceNotAClass`;
+- that parameter turned into `V` while the shorty still reads `II` -- the shorty
+  rule agrees with a one-element list, so only the parameter's own type can
+  refuse it: `ProtoParameterNotAType`;
+- the virtual-method count cut from two to one, so `stamp()` is still a
+  `method_id` on Beacon and no list declares it --
+  `MethodNotDeclaredByItsClass`;
+- the last `type_ids` entry pointed at string 21 past the pool, while keeping the
+  table's ascending order so the container checks pass and the resolution pass
+  is the one that answers -- `StringIndexOutOfBounds`;
+- the `I` string rewritten to `H`: one UTF-16 unit (the declared length still
+  agrees), still inside the pool's byte order (`Beacon.java` < `H` < `II`), and
+  no longer a type descriptor at all -- `TypeNotAType`.
+
+Two of those are the same reason stated twice: the container checks are about
+the SHAPE of tables, and a file can hold every table in order while an entry in
+one names the wrong KIND of thing in another.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+```
+  experimental dex-demo: resolution pass -- on the compiler's own file, 21 string(s), 6 type(s), 4 proto(s), 4 field(s), 5 method(s) and 1 class(es) resolve through each other, the class names 0 interface(s), 4 of the 5 method id(s) are declared by the class the file defines and 1 name a class it does not (Object.<init>) -- OK
+  experimental dex-demo: resolution refusals -- on the compiler's own file, a superclass naming type 0 (the int) refused SuperclassNotAClass, an interface list pointing at the int parameter list refused InterfaceNotAClass, advance(I)I's parameter turned into void while its shorty still reads II refused ProtoParameterNotAType, the virtual method count cut to one so stamp() is named but undeclared refused MethodNotDeclaredByItsClass, the last type_ids entry pointed at string 21 past the pool refused StringIndexOutOfBounds, and the I string rewritten to H (one unit, still sorted, no longer a type) refused TypeNotAType -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK -- OK
+```
+
+**A release check that measured its own clock.** The live-ISO gate boots a
+disc that stays up, so it bounded the boot with a fixed `timeout 120` -- fine
+while the device transcript printed early, wrong once the platform identity
+cycle (five full surfaces, each read back) moved in front of it: the cut ended
+the transcript mid-cycle and both legs reported FAIL on a disc whose own boot
+reached all 622 transcript lines when given time. `tools/check_live_iso.sh` now
+polls for the very lines its verdict greps and then stops QEMU; the assertions
+are unchanged, only the waiting is. Both legs then passed on the same discs --
+BIOS and UEFI, each booting kernel `71e9a238...`, with
+`dist/nyrqis-live.boot-receipt.json` recording PASS per leg.
+
+Still absent, and unchanged by this pass: the meaning of the code units
+`code_item` returns (an interpreter's job, not a table check), an annotation's
+meaning, APK/ZIP container unwrapping and multidex, and ART's private
+`hiddenapi_class_data_item`. `resolve` is a stronger reading of one file's
+indices, not a verifier: it does not prove the bytecode, and it accepts a
+method id naming a class outside the file because the format does.

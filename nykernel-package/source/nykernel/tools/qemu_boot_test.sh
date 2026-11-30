@@ -248,7 +248,13 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "experimental dex-demo: third-party refusals -- on the compiler's own file, a bad magic refused BadMagic" \
         "a class_def naming type 6 past type_ids refused TypeIndexOutOfBounds, a method naming proto 0xffff refused ProtoIndexOutOfBounds" \
         "advance()'s code_item claiming 65535 words refused CodeItemTruncated, and debug_info(0) refused DebugInfoOutOfBounds -- OK" \
-        "experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK -- OK" \
+        "experimental dex-demo: resolution pass -- on the compiler's own file, 21 string(s), 6 type(s), 4 proto(s), 4 field(s), 5 method(s) and 1 class(es) resolve through each other" \
+        "the class names 0 interface(s), 4 of the 5 method id(s) are declared by the class the file defines and 1 name a class it does not (Object.<init>) -- OK" \
+        "experimental dex-demo: resolution refusals -- on the compiler's own file, a superclass naming type 0 (the int) refused SuperclassNotAClass" \
+        "an interface list pointing at the int parameter list refused InterfaceNotAClass, advance(I)I's parameter turned into void while its shorty still reads II refused ProtoParameterNotAType" \
+        "the virtual method count cut to one so stamp() is named but undeclared refused MethodNotDeclaredByItsClass" \
+        "the last type_ids entry pointed at string 21 past the pool refused StringIndexOutOfBounds, and the I string rewritten to H (one unit, still sorted, no longer a type) refused TypeNotAType -- OK" \
+        "experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK -- OK" \
         "the next 16-byte allocation answered" \
         "-- OK, a real Windows program can allocate and free its own memory through this kernel" \
         "experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true realloc=true cursor=true" \

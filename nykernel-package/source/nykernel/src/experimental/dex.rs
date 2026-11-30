@@ -91,6 +91,17 @@
 //!   through [`code_item`] so a class_data entry cannot carry a body nothing
 //!   checked.
 //!
+//! [`resolve`] is the pass that asks the CROSS-TABLE questions the per-entry
+//! resolvers above cannot: that every `type_ids` entry is a type descriptor
+//! rather than merely a string, that a proto's parameters are non-void types,
+//! that a field's or a method's declaring class is a class, that a class_def's
+//! superclass and interfaces name classes, and that a method_id naming a class
+//! THIS file defines is declared by that class's `class_data` (a method id naming
+//! a class the file does not define -- `Object.<init>` in the d8 fixture -- is a
+//! legal external reference, counted rather than refused). It also reads each
+//! class's `class_data`, annotation directory and static values, so every index
+//! in the file is checked in one pass.
+//!
 //! Still absent, and named rather than implied: the MEANING of the code units
 //! `code_item` returns (decoding, verifying and executing Dalvik instructions is
 //! an interpreter or an AOT compiler -- a different undertaking, not a table
@@ -456,6 +467,39 @@ pub enum DexError {
     DebugInfoOutOfBounds,
     /// A `debug_info_item` that stops before its header or its bytecode does.
     DebugInfoTruncated,
+    /// A `type_ids` entry whose string is not a type descriptor the format
+    /// defines: a primitive, `V`, a class, or an array of one. The table is what
+    /// every other index is checked against, so an entry that is not a type at
+    /// all leaves those checks with nothing to answer.
+    TypeNotAType,
+    /// A `class_def_item.superclass_idx` that resolves to a type which is not a
+    /// class (`L...;`). `NO_INDEX` is the format's "none"; an int, an array or
+    /// void in this field is a file whose class hierarchy names no class.
+    SuperclassNotAClass,
+    /// A `class_def_item.interfaces_off` list entry that is not a class. An
+    /// interface list names classes, so an int, an array or void there is a
+    /// claim the format cannot hold.
+    InterfaceNotAClass,
+    /// A `proto_id_item`'s parameter list containing `V` (or a descriptor that
+    /// is not a type at all). Void is a return type; the format does not allow
+    /// it as a parameter, so a proto that names one describes no signature.
+    ProtoParameterNotAType,
+    /// A `field_id_item.class_idx` that is not a class. A field is declared BY
+    /// a class, so an array or a primitive in this position names no declarer.
+    FieldDeclaringClassNotAClass,
+    /// A `field_id_item.type_idx` that is `V` or not a type at all. A field
+    /// cannot have void type.
+    FieldTypeNotAType,
+    /// A `method_id_item.class_idx` that is not a class -- the same rule as a
+    /// field's declaring class, for the same reason.
+    MethodDeclaringClassNotAClass,
+    /// A `method_id` whose `class_idx` names a class THIS FILE defines, while
+    /// that class's `class_data` does not declare the method. A method id naming
+    /// a class outside the file (a library method such as `Object.<init>`) is
+    /// legal and is reported as external rather than refused; a method id naming
+    /// a class in the file that has no such entry is a declaration nothing in
+    /// the file backs.
+    MethodNotDeclaredByItsClass,
 }
 
 #[derive(Debug)]
@@ -480,6 +524,10 @@ pub struct ClassDef {
     /// The superclass's TYPE index, or `None` for `NO_INDEX` (`java.lang.Object`
     /// has no superclass in DEX terms).
     pub superclass_idx: Option<u32>,
+    /// The class's `interfaces_off`: 0 when it implements nothing, otherwise the
+    /// `type_list` [`type_list`] reads. The entries are TYPE indices, and
+    /// [`resolve`] holds each one to being a class rather than any type.
+    pub interfaces_off: u32,
     /// The source file's STRING index, or `None` when the file does not name
     /// one. Resolved by the caller through [`string`].
     pub source_file_idx: Option<u32>,
@@ -1060,6 +1108,7 @@ pub fn class_def(data: &[u8], index: u32) -> Result<ClassDef, DexError> {
     let class_idx = read_u32(data, item_off).ok_or(DexError::ClassIndexOutOfBounds)?;
     let access_flags = read_u32(data, item_off + 4).ok_or(DexError::ClassIndexOutOfBounds)?;
     let superclass = read_u32(data, item_off + 8).ok_or(DexError::ClassIndexOutOfBounds)?;
+    let interfaces_off = read_u32(data, item_off + 12).ok_or(DexError::ClassIndexOutOfBounds)?;
     let source_file = read_u32(data, item_off + 16).ok_or(DexError::ClassIndexOutOfBounds)?;
     let annotations_off = read_u32(data, item_off + 20).ok_or(DexError::ClassIndexOutOfBounds)?;
     let class_data_off = read_u32(data, item_off + 24).ok_or(DexError::ClassIndexOutOfBounds)?;
@@ -1089,6 +1138,9 @@ pub fn class_def(data: &[u8], index: u32) -> Result<ClassDef, DexError> {
     // read by exactly one resolver, and a class that names a place outside the
     // file should be refused as a class, before that resolver allocates
     // anything.
+    if interfaces_off != 0 && interfaces_off as usize >= data.len() {
+        return Err(DexError::TypeListOutOfBounds);
+    }
     if class_data_off != 0 && class_data_off as usize >= data.len() {
         return Err(DexError::ClassDataOutOfBounds);
     }
@@ -1102,6 +1154,7 @@ pub fn class_def(data: &[u8], index: u32) -> Result<ClassDef, DexError> {
         class_idx,
         access_flags,
         superclass_idx,
+        interfaces_off,
         source_file_idx,
         class_data_off,
         annotations_off,
@@ -1662,6 +1715,223 @@ pub fn table_order(data: &[u8]) -> Result<TableOrder, DexError> {
         field_ids: fields,
         method_ids: methods,
     })
+}
+
+/// Whether `bytes` is a class descriptor (`L...;`).
+///
+/// The inner check is deliberate: `La;b;` starts with `L` and ends with `;` and
+/// is still not a class name, and this is the helper every "is this a class"
+/// answer below relies on.
+fn is_class_descriptor(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && bytes[0] == b'L'
+        && bytes[bytes.len() - 1] == b';'
+        && !bytes[1..bytes.len() - 1]
+            .iter()
+            .any(|&byte| byte == b';' || byte == b'[')
+}
+
+/// Whether `bytes` is one of the format's eight single-letter primitive
+/// descriptors. `V` is deliberately absent: void is a return type, never a
+/// field's, a parameter's or an array's component type.
+fn is_primitive_descriptor(bytes: &[u8]) -> bool {
+    bytes.len() == 1
+        && matches!(
+            bytes[0],
+            b'Z' | b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D'
+        )
+}
+
+/// Whether `bytes` is any type descriptor the format defines: a primitive, `V`,
+/// a class, or an array of one.
+///
+/// Array dimensions are bounded at 255, the format's own limit -- the descriptor
+/// spells them as literal `[` bytes, so the bound is a property of the string
+/// and is checked here rather than assumed.
+fn is_type_descriptor(bytes: &[u8]) -> bool {
+    if bytes.first() == Some(&b'[') {
+        let mut dimensions = 0usize;
+        while bytes.get(dimensions) == Some(&b'[') {
+            dimensions += 1;
+        }
+        if dimensions > 255 {
+            return false;
+        }
+        let component = &bytes[dimensions..];
+        return is_primitive_descriptor(component) || is_class_descriptor(component);
+    }
+    is_primitive_descriptor(bytes) || bytes == b"V" || is_class_descriptor(bytes)
+}
+
+/// What [`resolve`] checked: one count per table it walked, plus how the
+/// `method_ids` split between methods a class in this file declares and methods
+/// it only names.
+///
+/// The counts are the report's whole value: a caller that printed "resolved"
+/// without them would be asserting a pass over tables it never said how much of.
+#[derive(Debug, PartialEq, Eq, Default)]
+pub struct ResolveReport {
+    pub strings: u32,
+    pub types: u32,
+    pub protos: u32,
+    pub fields: u32,
+    pub methods: u32,
+    pub classes: u32,
+    pub interfaces: u32,
+    /// `method_ids` whose declaring class is defined in this file AND whose
+    /// `class_data` lists the method.
+    pub declared_methods: u32,
+    /// `method_ids` whose declaring class this file does not define (library
+    /// methods such as `Object.<init>`). Legal, and counted rather than refused.
+    pub external_methods: u32,
+}
+
+/// Resolves the WHOLE file, index by index, instead of one table entry at a time.
+///
+/// # The gap this closes
+///
+/// Every resolver above answers about the entry it is handed: `method_id` will
+/// resolve method 2 without ever asking whether method 2's class declares it, and
+/// `class_def` will resolve a superclass INDEX without asking whether the type it
+/// names is a class. A file can therefore pass `parse` (header, map, ordering)
+/// and every individual lookup while holding claims no table backs -- which is
+/// exactly what this module's own history recorded: a refusal that printed
+/// ACCEPTED because the check had been written against `parse`.
+///
+/// This pass asks the cross-table questions, in the order the format's
+/// dependencies run:
+///
+/// - **The string pool** is resolved by [`table_order`] on the way in (every
+///   entry's MUTF-8 and declared length), so its count is reported, not re-read.
+/// - **Every `type_ids` entry is a type**, not merely a string: a primitive, `V`,
+///   a class descriptor, or an array of one ([`DexError::TypeNotAType`]).
+/// - **Every proto's parameter is a type and is not void**
+///   ([`DexError::ProtoParameterNotAType`]); its shorty and return type are
+///   already held by [`proto_id`].
+/// - **Every field's declaring class is a class and its type is a non-void type**
+///   ([`DexError::FieldDeclaringClassNotAClass`],
+///   [`DexError::FieldTypeNotAType`]), and **every method's declaring class is a
+///   class** ([`DexError::MethodDeclaringClassNotAClass`]).
+/// - **Every class_def is a class**, and its `superclass_idx` and every entry of
+///   its `interfaces_off` list is a class, not an array or a primitive
+///   ([`DexError::SuperclassNotAClass`], [`DexError::InterfaceNotAClass`]).
+/// - **Every `method_id` naming a class THIS file defines is declared by it**:
+///   the absolute indices a `class_data` returns are compared with the method id
+///   table ([`DexError::MethodNotDeclaredByItsClass`]). A method id naming a class
+///   the file does not define is an external reference the format allows -- the
+///   d8 fixture's `Object.<init>` is one -- and is counted in
+///   [`ResolveReport::external_methods`] rather than refused.
+/// - **Each class's own tables** are read too, so their indices are resolved as
+///   part of the same pass rather than only when a demo happens to ask:
+///   `class_data` (every field and method, via [`field_id`]/[`method_id`]),
+///   `annotations_directory` (its rows, sets, items and encoded values) and
+///   `static_values`.
+///
+/// The two class passes are separate because the declaration rule needs the
+/// method id table and every class's members at once: the first pass reads the
+/// hierarchy claims, the second gathers each class's methods (sorted, so the
+/// membership question is a binary search over ascending absolute indices) and
+/// walks the method id table against them. `parse` is called first, so this pass
+/// only ever runs on a file whose header, map and table ORDER are already valid;
+/// it is a second, stronger reading of the same bytes, not a replacement for the
+/// container checks.
+pub fn resolve(data: &[u8]) -> Result<ResolveReport, DexError> {
+    let info = parse(data)?;
+    let mut report = ResolveReport {
+        strings: info.string_ids_count,
+        types: info.type_ids_count,
+        protos: info.proto_ids_count,
+        fields: info.field_ids_count,
+        methods: info.method_ids_count,
+        classes: info.class_defs_count,
+        ..ResolveReport::default()
+    };
+
+    for index in 0..info.type_ids_count {
+        if !is_type_descriptor(type_descriptor(data, index)?) {
+            return Err(DexError::TypeNotAType);
+        }
+    }
+
+    for index in 0..info.proto_ids_count {
+        let proto = proto_id(data, index)?;
+        for parameter in type_list(data, proto.parameters_off)? {
+            let descriptor = type_descriptor(data, parameter)?;
+            if descriptor == b"V" || !is_type_descriptor(descriptor) {
+                return Err(DexError::ProtoParameterNotAType);
+            }
+        }
+    }
+
+    for index in 0..info.field_ids_count {
+        let field = field_id(data, index)?;
+        if !is_class_descriptor(type_descriptor(data, field.class_idx)?) {
+            return Err(DexError::FieldDeclaringClassNotAClass);
+        }
+        let field_type = type_descriptor(data, field.type_idx)?;
+        if field_type == b"V" || !is_type_descriptor(field_type) {
+            return Err(DexError::FieldTypeNotAType);
+        }
+    }
+
+    for index in 0..info.method_ids_count {
+        let method = method_id(data, index)?;
+        if !is_class_descriptor(type_descriptor(data, method.class_idx)?) {
+            return Err(DexError::MethodDeclaringClassNotAClass);
+        }
+    }
+
+    for class_index in 0..info.class_defs_count {
+        let def = class_def(data, class_index)?;
+        // The same shape check `class_descriptor` applies, reached through the
+        // resolver so position 0 of the table is not a special case.
+        class_descriptor(data, class_index)?;
+        if let Some(superclass) = def.superclass_idx {
+            if !is_class_descriptor(type_descriptor(data, superclass)?) {
+                return Err(DexError::SuperclassNotAClass);
+            }
+        }
+        for interface in type_list(data, def.interfaces_off)? {
+            if !is_class_descriptor(type_descriptor(data, interface)?) {
+                return Err(DexError::InterfaceNotAClass);
+            }
+            report.interfaces += 1;
+        }
+    }
+
+    for class_index in 0..info.class_defs_count {
+        let def = class_def(data, class_index)?;
+        let mut declared: Vec<u32> = match class_data(data, class_index)? {
+            Some(members) => members
+                .direct_methods
+                .iter()
+                .chain(members.virtual_methods.iter())
+                .map(|member| member.index)
+                .collect(),
+            None => Vec::new(),
+        };
+        declared.sort_unstable();
+        for method_index in 0..info.method_ids_count {
+            if method_id(data, method_index)?.class_idx != def.class_idx {
+                continue;
+            }
+            if declared.binary_search(&method_index).is_err() {
+                return Err(DexError::MethodNotDeclaredByItsClass);
+            }
+            report.declared_methods += 1;
+        }
+        // The class's own annotation and static-value tables, resolved here so a
+        // malformed index in either is refused by the same pass that claims to
+        // have read the file rather than only by the demo that prints it.
+        if def.annotations_off != 0 {
+            annotations_directory(data, class_index)?;
+        }
+        if def.static_values_off != 0 {
+            static_values(data, class_index)?;
+        }
+    }
+    report.external_methods = info.method_ids_count - report.declared_methods;
+    Ok(report)
 }
 
 /// One `code_item` as this module reads it: the register frame the method
