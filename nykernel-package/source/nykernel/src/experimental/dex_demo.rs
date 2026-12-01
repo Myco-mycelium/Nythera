@@ -16,7 +16,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::experimental::dex::{self, DexError};
+use crate::experimental::dex::{self, DexError, Instruction};
 use crate::serial_println;
 
 /// A real, hand-constructed, checksum-and-signature-correct minimal
@@ -364,9 +364,12 @@ pub fn run() -> bool {
     let third_party_refusals_ok = run_negative_third_party_refusals();
     let resolution_ok = run_dex_resolution();
     let resolution_refusals_ok = run_negative_resolution_refusals();
+    let instructions_ok = run_dex_instructions();
+    let payloads_ok = run_dex_payloads();
+    let instruction_refusals_ok = run_negative_instruction_refusals();
 
     serial_println!(
-        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {}, resolution pass {}, resolution refusals {} -- {}",
+        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {}, resolution pass {}, resolution refusals {}, instruction decoding {}, payload decoding {}, instruction refusals {} -- {}",
         verdict(kats_ok),
         verdict(positive_ok),
         verdict(magic_check_ok),
@@ -388,7 +391,10 @@ pub fn run() -> bool {
         verdict(third_party_refusals_ok),
         verdict(resolution_ok),
         verdict(resolution_refusals_ok),
-        verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok && third_party_ok && third_party_refusals_ok && resolution_ok && resolution_refusals_ok)
+        verdict(instructions_ok),
+        verdict(payloads_ok),
+        verdict(instruction_refusals_ok),
+        verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok && third_party_ok && third_party_refusals_ok && resolution_ok && resolution_refusals_ok && instructions_ok && payloads_ok && instruction_refusals_ok)
     );
 
     kats_ok
@@ -410,6 +416,11 @@ pub fn run() -> bool {
         && map_refusals_ok
         && third_party_ok
         && third_party_refusals_ok
+        && resolution_ok
+        && resolution_refusals_ok
+        && instructions_ok
+        && payloads_ok
+        && instruction_refusals_ok
 }
 
 /// The fixture with the four bytes at `off` replaced by `value`, for the
@@ -1596,6 +1607,386 @@ fn run_negative_resolution_refusals() -> bool {
         string_ids_count,
         if type_string_past { "refused StringIndexOutOfBounds" } else { "ACCEPTED" },
         if type_not_a_type { "refused TypeNotAType" } else { "ACCEPTED" },
+        verdict(ok)
+    );
+    ok
+}
+
+/// The `code_off` of the method with absolute `method_index`, found through the
+/// class's own `class_data` rather than written down as a number: the d8 file's
+/// layout belongs to that `d8` run, and a constant copied out of it would stop
+/// describing the file the moment the compiler laid it out differently.
+fn d8_method_code_off(method_index: u32) -> Option<usize> {
+    let members = dex::class_data(D8_DEX, 0).ok().flatten()?;
+    members
+        .direct_methods
+        .iter()
+        .chain(members.virtual_methods.iter())
+        .find(|member| member.index == method_index)
+        .and_then(|member| member.code_off)
+        .map(|off| off as usize)
+}
+
+/// Every method in the compiler's file that has a body, as `(method, code_off)`.
+fn d8_code_items() -> Vec<(u32, usize)> {
+    let mut items = Vec::new();
+    if let Ok(Some(members)) = dex::class_data(D8_DEX, 0) {
+        for member in members
+            .direct_methods
+            .iter()
+            .chain(members.virtual_methods.iter())
+        {
+            if let Some(off) = member.code_off {
+                items.push((member.index, off as usize));
+            }
+        }
+    }
+    items
+}
+
+/// A copy of the compiler's file with `units` written over the `code_item`'s
+/// instruction stream at `code_off`. The payload controls use it to state a
+/// different instruction stream inside the same file without moving any offset
+/// another table names.
+fn d8_with_insns(code_off: usize, units: &[u16]) -> Vec<u8> {
+    let mut corrupted = D8_DEX.to_vec();
+    let size = d8_u32_at(D8_DEX, code_off + D8_CODE_ITEM_INSNS_SIZE) as usize;
+    for (index, unit) in units.iter().take(size).enumerate() {
+        // `code_item`'s header is the format's fixed 16 bytes.
+        let at = code_off + 16 + index * 2;
+        corrupted[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    corrupted
+}
+
+/// The compiler's four code items, decoded and structurally verified: every
+/// code unit assigned to one instruction at its format's width, every branch
+/// and switch target on a boundary, every register inside the frame, and every
+/// invoke's register count equal to its callee's parameter list plus a receiver
+/// where the invoke is not static.
+///
+/// The per-method facts are asserted, not merely counted: `advance(I)I` is a
+/// 5-register frame whose 18 units tile into 12 instructions, with the loop's
+/// `if-ge` at pc 2 branching to pc 10 and its `goto` at pc 9 back to pc 2 -- the
+/// two targets a decoder that read offsets as absolute (or forgot that a switch
+/// case is absolute while a branch is relative) gets wrong.
+fn run_dex_instructions() -> bool {
+    let advance_off = match d8_method_code_off(D8_ADVANCE_METHOD) {
+        Some(off) => off,
+        None => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to find advance(I)I's code_off in classes_d8.dex"
+            );
+            return false;
+        }
+    };
+    let advance = match dex::decode(D8_DEX, advance_off as u32) {
+        Ok(decoded) => decoded,
+        Err(e) => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to decode advance(I)I: {:?}",
+                e
+            );
+            return false;
+        }
+    };
+
+    let tiled: u32 = advance.instructions.iter().map(|decoded| decoded.len).sum();
+    let loop_target_ok = matches!(
+        &advance.instructions[2].instruction,
+        Instruction::Branch { opcode: 0x35, target: 10, registers } if registers.len() == 2
+    );
+    let goto_target_ok = matches!(
+        &advance.instructions[6].instruction,
+        Instruction::Branch { opcode: 0x28, target: 2, .. }
+    );
+
+    let mut methods = 0u32;
+    let mut instructions = 0u32;
+    let mut units = 0u32;
+    for (_, code_off) in d8_code_items() {
+        match dex::decode(D8_DEX, code_off as u32) {
+            Ok(decoded) => {
+                methods += 1;
+                instructions += decoded.instructions.len() as u32;
+                units += decoded.instructions.iter().map(|entry| entry.len).sum::<u32>();
+            }
+            Err(e) => {
+                serial_println!(
+                    "  experimental dex-demo: FAILED to decode the code_item at {}: {:?}",
+                    code_off,
+                    e
+                );
+                return false;
+            }
+        }
+    }
+
+    let ok = advance.registers_size == 5
+        && advance.ins_size == 2
+        && advance.instructions.len() == 12
+        && advance.payloads == 0
+        && tiled == 18
+        && loop_target_ok
+        && goto_target_ok
+        && methods == 4
+        && instructions == 20
+        && units == 32;
+    serial_println!(
+        "  experimental dex-demo: instruction decoding -- the compiler's file's {} code_item(s) decode to {} typed instruction(s) over {} code unit(s); advance(I)I's 18 units tile into 12 instructions with if-ge at pc 2 branching to pc 10 and goto at pc 9 branching to pc 2, every register operand inside its 5-register frame and both invoke sites matching their callees' prototypes -- {}",
+        methods,
+        instructions,
+        units,
+        verdict(ok)
+    );
+    ok
+}
+
+/// The three variable-width payload forms, each decoded out of a real
+/// `code_item` in the compiler's file whose 18-unit stream is rewritten to carry
+/// it. A payload's width is stated by its own header, so decoding one is how a
+/// reader learns where the next instruction starts -- and its targets are
+/// absolute code-unit addresses, checked against the instruction boundaries the
+/// same decode produced.
+fn run_dex_payloads() -> bool {
+    let advance_off = match d8_method_code_off(D8_ADVANCE_METHOD) {
+        Some(off) => off,
+        None => return false,
+    };
+
+    // packed-switch v0, +11 at pc 1; payload at pc 12, one key starting at 0,
+    // its case targeting the nop at pc 3.
+    let mut packed = vec![0u16; 18];
+    packed[0] = 0x0012; // const/4 v0, #0
+    packed[1] = 0x002b; // packed-switch v0, +11
+    packed[2] = 11;
+    packed[11] = 0x000e; // return-void (the payload's guard)
+    packed[12] = 0x0100; // packed-switch-payload
+    packed[13] = 1; // size
+    packed[14] = 0; // first_key (lo)
+    packed[15] = 0; // first_key (hi)
+    packed[16] = 4; // target (lo): the first nop after the 3-unit switch
+    packed[17] = 0; // target (hi)
+    let packed_decoded = dex::decode(&d8_with_insns(advance_off, &packed), advance_off as u32).ok();
+    let packed_ok = match &packed_decoded {
+        Some(decoded) => {
+            decoded.payloads == 1
+                && decoded.instructions.len() == 11
+                && matches!(
+                    decoded.instructions.iter().find_map(|entry| match &entry.instruction {
+                        Instruction::PackedSwitch(payload) => Some(payload),
+                        _ => None,
+                    }),
+                    Some(payload) if payload.first_key == 0 && payload.targets == [4]
+                )
+        }
+        None => false,
+    };
+
+    // sparse-switch v0, +10 at pc 0; payload at pc 10, one key, target pc 2.
+    let mut sparse = vec![0u16; 18];
+    sparse[0] = 0x002c; // sparse-switch v0, +10
+    sparse[1] = 10;
+    sparse[9] = 0x000e; // return-void
+    sparse[10] = 0x0200; // sparse-switch-payload
+    sparse[11] = 1; // size
+    sparse[12] = 0; // key (lo)
+    sparse[13] = 0; // key (hi)
+    sparse[14] = 3; // target (lo): the first nop after the 3-unit switch
+    sparse[15] = 0; // target (hi)
+    let sparse_decoded = dex::decode(&d8_with_insns(advance_off, &sparse), advance_off as u32).ok();
+    let sparse_ok = match &sparse_decoded {
+        Some(decoded) => {
+            decoded.payloads == 1
+                && matches!(
+                    decoded.instructions.iter().find_map(|entry| match &entry.instruction {
+                        Instruction::SparseSwitch(payload) => Some(payload),
+                        _ => None,
+                    }),
+                    Some(payload) if payload.keys == [0] && payload.targets == [3]
+                )
+        }
+        None => false,
+    };
+
+    // fill-array-data v0, +9 at pc 1; payload at pc 10, one 2-byte element whose
+    // data field is padded to a 4-byte boundary (one extra unit).
+    let mut fill = vec![0u16; 18];
+    fill[0] = 0x0012; // const/4 v0, #0
+    fill[1] = 0x0026; // fill-array-data v0, +9
+    fill[2] = 9;
+    fill[9] = 0x000e; // return-void
+    fill[10] = 0x0300; // fill-array-data-payload
+    fill[11] = 2; // element_width
+    fill[12] = 1; // element count (lo)
+    fill[13] = 0; // element count (hi)
+    fill[14] = 0x1234; // the element's bytes, 0x34 then 0x12
+    let fill_decoded = dex::decode(&d8_with_insns(advance_off, &fill), advance_off as u32).ok();
+    let fill_ok = match &fill_decoded {
+        Some(decoded) => {
+            decoded.payloads == 1
+                && matches!(
+                    decoded.instructions.iter().find_map(|entry| match &entry.instruction {
+                        Instruction::FillArray(payload) => Some(payload),
+                        _ => None,
+                    }),
+                    Some(payload) if payload.element_width == 2
+                        && payload.element_count == 1
+                        && payload.data == [0x34, 0x12]
+                )
+        }
+        None => false,
+    };
+
+    let ok = packed_ok && sparse_ok && fill_ok;
+    serial_println!(
+        "  experimental dex-demo: switch and array payloads -- a packed-switch payload (one key from 0, case at pc 4), a sparse-switch payload (one key, case at pc 3) and a fill-array-data payload (one 2-byte element, 0x3412, padded to the 4-byte boundary) each decode out of a code_item at the width its header states, and each case target lands on an instruction boundary -- {}",
+        verdict(ok)
+    );
+    ok
+}
+
+/// Ten refusals on copies of the compiler's own file, each breaking one claim
+/// the decoder makes and each on a byte whose position is found through the
+/// file's class_data rather than written down.
+fn run_negative_instruction_refusals() -> bool {
+    let advance_off = match d8_method_code_off(D8_ADVANCE_METHOD) {
+        Some(off) => off,
+        None => return false,
+    };
+    let init_off = match d8_method_code_off(1) {
+        Some(off) => off,
+        None => return false,
+    };
+    let unit = |index: usize| advance_off + 16 + index * 2;
+
+    // if-ge at pc 2: its +8 offset becomes +6, one unit into add-int/lit8's
+    // operands at pc 8 -- inside the instruction, not on it.
+    let branch_not_aligned = matches!(
+        dex::decode(
+            &d8_byte_patched(D8_DEX, unit(3), 6),
+            advance_off as u32
+        ),
+        Err(DexError::BranchTargetNotAligned)
+    );
+    // goto at pc 9: -7 becomes +127, past the 18-unit method.
+    let branch_out_of_bounds = matches!(
+        dex::decode(
+            &d8_byte_patched(D8_DEX, unit(9) + 1, 0x7f),
+            advance_off as u32
+        ),
+        Err(DexError::BranchTargetOutOfBounds)
+    );
+    // return at pc 17: v1 becomes v7, outside the 5-register frame.
+    let register_out_of_range = matches!(
+        dex::decode(
+            &d8_byte_patched(D8_DEX, unit(17) + 1, 0x07),
+            advance_off as u32
+        ),
+        Err(DexError::RegisterOutOfRange)
+    );
+    // <init>'s invoke-direct {v0}: Object.<init>()V needs one register (the
+    // receiver); the count is cut to zero.
+    let invoke_arity = matches!(
+        dex::decode(
+            &d8_byte_patched(D8_DEX, init_off + 16 + 1, 0x00),
+            init_off as u32
+        ),
+        Err(DexError::InvokeArityMismatch)
+    );
+    // the final return's opcode becomes 0xe3, which the format leaves unused.
+    let unknown_opcode = matches!(
+        dex::decode(
+            &d8_byte_patched(D8_DEX, unit(17), 0xe3),
+            advance_off as u32
+        ),
+        Err(DexError::UnknownOpcode)
+    );
+    // the final return becomes const, a 3-unit instruction at the last unit.
+    let instruction_truncated = matches!(
+        dex::decode(
+            &d8_byte_patched(D8_DEX, unit(17), 0x14),
+            advance_off as u32
+        ),
+        Err(DexError::InstructionTruncated)
+    );
+
+    // A packed payload claiming 256 entries cannot fit in the item.
+    let mut overrun = vec![0u16; 18];
+    overrun[0] = 0x0012;
+    overrun[1] = 0x002b;
+    overrun[2] = 11;
+    overrun[11] = 0x000e;
+    overrun[12] = 0x0100;
+    overrun[13] = 0x0100;
+    let switch_overrun = matches!(
+        dex::decode(&d8_with_insns(advance_off, &overrun), advance_off as u32),
+        Err(DexError::BadSwitchPayload)
+    );
+
+    // The payload ident placed at odd pc 11.
+    let mut misaligned = vec![0u16; 18];
+    misaligned[0] = 0x0012;
+    misaligned[1] = 0x002b;
+    misaligned[2] = 10;
+    misaligned[10] = 0x000e;
+    misaligned[11] = 0x0100;
+    misaligned[12] = 1;
+    misaligned[13] = 0;
+    misaligned[14] = 0;
+    misaligned[15] = 3;
+    misaligned[16] = 0;
+    let payload_misaligned = matches!(
+        dex::decode(
+            &d8_with_insns(advance_off, &misaligned),
+            advance_off as u32
+        ),
+        Err(DexError::BadPayloadAlignment)
+    );
+
+    // The payload's guard (return at pc 11) replaced by a nop, so a sequential
+    // execution would fall into it.
+    let mut unguarded = vec![0u16; 18];
+    unguarded[0] = 0x0012;
+    unguarded[1] = 0x002b;
+    unguarded[2] = 11;
+    unguarded[12] = 0x0100;
+    unguarded[13] = 1;
+    unguarded[16] = 3;
+    let payload_unguarded = matches!(
+        dex::decode(
+            &d8_with_insns(advance_off, &unguarded),
+            advance_off as u32
+        ),
+        Err(DexError::PayloadNotAfterBranch)
+    );
+
+    // A fill-array-data payload whose element width is 3 -- not 1, 2, 4 or 8.
+    let mut bad_fill = vec![0u16; 18];
+    bad_fill[0] = 0x0012;
+    bad_fill[1] = 0x0026;
+    bad_fill[2] = 9;
+    bad_fill[9] = 0x000e;
+    bad_fill[10] = 0x0300;
+    bad_fill[11] = 3;
+    bad_fill[12] = 1;
+    let fill_width = matches!(
+        dex::decode(&d8_with_insns(advance_off, &bad_fill), advance_off as u32),
+        Err(DexError::BadFillArrayPayload)
+    );
+
+    let ok = branch_not_aligned
+        && branch_out_of_bounds
+        && register_out_of_range
+        && invoke_arity
+        && unknown_opcode
+        && instruction_truncated
+        && switch_overrun
+        && payload_misaligned
+        && payload_unguarded
+        && fill_width;
+    serial_println!(
+        "  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload -- {}",
         verdict(ok)
     );
     ok

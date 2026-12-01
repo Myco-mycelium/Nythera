@@ -2989,12 +2989,16 @@ The pre-existing list continues unchanged:
   remains is the other ~99.9% of the API and the NT system-call layer
   beneath it
 - Real Android application compatibility -- `experimental::dex` parses
-  a DEX file's container format and validates its structure (including,
-  now, its Adler-32 checksum and SHA-1 signature via
-  `experimental::crypto`), nothing more. No bytecode interpretation or
-  AOT compilation (no ART/Dalvik semantics of any kind), and no APK
-  (ZIP) container unwrapping -- this parser handles a standalone `.dex`
-  file, not one extracted from a real `.apk`
+  a DEX file's container format and validates its structure (including
+  its Adler-32 checksum and SHA-1 signature via `experimental::crypto`),
+  resolves every stored index against the table it names, and now DECODES
+  each method's `code_item` into typed instructions, verifying that every
+  branch and switch target lands on an instruction boundary, every register
+  operand fits the frame and every `invoke-*`'s register count matches its
+  callee's prototype. It still does not INTERPRET or AOT-compile those
+  instructions (no ART/Dalvik execution semantics), decode try/catch
+  handlers, or unwrap an APK (ZIP) container -- this parser handles a
+  standalone `.dex` file, not one extracted from a real `.apk`
 - Preemptive (timer-driven) ring-3 task switching -- once listed here
   as an open gap ("the round-robin now handles three tasks (E, F, G),
   but is still cooperative-only: a ring-3 task must itself `int 0x81`
@@ -9246,7 +9250,10 @@ Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 ```
   experimental dex-demo: resolution pass -- on the compiler's own file, 21 string(s), 6 type(s), 4 proto(s), 4 field(s), 5 method(s) and 1 class(es) resolve through each other, the class names 0 interface(s), 4 of the 5 method id(s) are declared by the class the file defines and 1 name a class it does not (Object.<init>) -- OK
   experimental dex-demo: resolution refusals -- on the compiler's own file, a superclass naming type 0 (the int) refused SuperclassNotAClass, an interface list pointing at the int parameter list refused InterfaceNotAClass, advance(I)I's parameter turned into void while its shorty still reads II refused ProtoParameterNotAType, the virtual method count cut to one so stamp() is named but undeclared refused MethodNotDeclaredByItsClass, the last type_ids entry pointed at string 21 past the pool refused StringIndexOutOfBounds, and the I string rewritten to H (one unit, still sorted, no longer a type) refused TypeNotAType -- OK
-  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK -- OK
+  experimental dex-demo: instruction decoding -- the compiler's file's 4 code_item(s) decode to 20 typed instruction(s) over 32 code unit(s); advance(I)I's 18 units tile into 12 instructions with if-ge at pc 2 branching to pc 10 and goto at pc 9 branching to pc 2, every register operand inside its 5-register frame and both invoke sites matching their callees' prototypes -- OK
+  experimental dex-demo: switch and array payloads -- a packed-switch payload (one key from 0, case at pc 4), a sparse-switch payload (one key, case at pc 3) and a fill-array-data payload (one 2-byte element, 0x3412, padded to the 4-byte boundary) each decode out of a code_item at the width its header states, and each case target lands on an instruction boundary -- OK
+  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK -- OK
 ```
 
 **A release check that measured its own clock.** The live-ISO gate boots a

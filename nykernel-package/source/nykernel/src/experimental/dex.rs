@@ -102,10 +102,20 @@
 //! class's `class_data`, annotation directory and static values, so every index
 //! in the file is checked in one pass.
 //!
-//! Still absent, and named rather than implied: the MEANING of the code units
-//! `code_item` returns (decoding, verifying and executing Dalvik instructions is
-//! an interpreter or an AOT compiler -- a different undertaking, not a table
-//! this module forgot), the MEANING of an annotation (a `VALUE_ENUM`'s field is
+//! [`decode`] reads a method's code as INSTRUCTIONS rather than as words:
+//! every code unit is assigned to one instruction at its format's width, the
+//! three inline payload forms (`packed-switch`, `sparse-switch`,
+//! `fill-array-data`) are decoded as the variable-width data they are, and the
+//! stream is then verified structurally -- every branch and switch case lands on
+//! an instruction boundary, every register operand fits the method's frame, and
+//! an `invoke-*`'s register count matches the CALLEE's prototype (parameters
+//! plus a receiver unless static). Those are claims about the file's own bytes;
+//! they do not give an opcode a meaning or execute anything.
+//!
+//! Still absent, and named rather than implied: EXECUTION of the decoded
+//! instructions (an interpreter or an AOT compiler -- a different undertaking,
+//! not a table this module forgot), try/catch handler ranges (the `try_item`
+//! array is bounded, not decoded), the MEANING of an annotation (a `VALUE_ENUM`'s field is
 //! resolved as a field, not proven to be an enum constant; a parameter
 //! annotation's set count is not compared to a proto's parameter list), the
 //! string *pool* de-duplication rules, and ART's private
@@ -500,6 +510,54 @@ pub enum DexError {
     /// a class in the file that has no such entry is a declaration nothing in
     /// the file backs.
     MethodNotDeclaredByItsClass,
+    /// A code unit whose low byte is not an opcode the format defines. The
+    /// unused ranges (0x3e..=0x43, 0x73, 0x79..=0x7a, 0xe3..=0xf9) and every
+    /// payload pseudo-opcode used where an instruction was expected are
+    /// refused here rather than decoded as a guess.
+    UnknownOpcode,
+    /// An instruction whose operands run past the end of its `code_item`. Every
+    /// format states its own length in code units, so this is a claim about the
+    /// item's `insns_size`, not a heuristic.
+    InstructionTruncated,
+    /// A branch, switch case or payload target that is not inside the method's
+    /// code: negative, or at/past `insns_size`. The format's offsets are
+    /// relative to the branch (switch cases are absolute), so a value outside
+    /// the item names no address the method has.
+    BranchTargetOutOfBounds,
+    /// A branch or switch target inside the code but not on an instruction
+    /// boundary -- in the middle of a multi-unit instruction's operands, or at
+    /// a payload's first unit. Dalvik rewrites such a target rather than
+    /// executing half an instruction, so a file that states one is refused.
+    BranchTargetNotAligned,
+    /// An instruction operand naming a register at or past the method's
+    /// `registers_size`. The frame is what every operand index is checked
+    /// against, so this is the rule `code_item` states as `ins_size <=
+    /// registers_size` applied one level down, to the code units themselves.
+    RegisterOutOfRange,
+    /// An `invoke-*` whose encoded register count does not fit the CALLEE's
+    /// prototype: one register per parameter, plus the receiver unless the
+    /// invoke is static. The target is resolved through `method_ids`, so this
+    /// is a claim the file's own tables answer rather than a shape guess.
+    InvokeArityMismatch,
+    /// A payload pseudo-opcode at an odd code-unit address. `packed-switch`,
+    /// `sparse-switch` and `fill-array-data` payloads are 4-byte aligned by the
+    /// format, and Dalvik addresses them only through an aligned `31t`
+    /// instruction; an odd one is not a payload any branch can name.
+    BadPayloadAlignment,
+    /// A `packed-switch-payload` or `sparse-switch-payload` whose header, size
+    /// or target array does not fit inside the `code_item`. The count is what
+    /// says how many units follow, so a count past the item is a truncated
+    /// payload rather than a long one.
+    BadSwitchPayload,
+    /// A `fill-array-data-payload` whose element width is not 1, 2, 4 or 8, or
+    /// whose element count and width claim more bytes than the code item holds.
+    BadFillArrayPayload,
+    /// A payload at a position a sequential execution would reach: the format
+    /// requires every payload to follow an unconditional control transfer (a
+    /// `goto`, a `return`, a `throw`), and a payload anywhere else would be
+    /// executed as an instruction. Refused as the shape error it is, before the
+    /// payload's own bytes are read.
+    PayloadNotAfterBranch,
 }
 
 #[derive(Debug)]
@@ -2016,6 +2074,954 @@ pub fn code_item(data: &[u8], off: u32) -> Result<CodeItem, DexError> {
         debug_info_off,
         insns,
     })
+}
+
+/// The three payload pseudo-opcodes: a `code_item`'s instruction stream may
+/// carry them inline, and their first 16-bit unit is this value rather than an
+/// opcode. `packed-switch` and `sparse-switch` instructions name one by a code
+/// unit offset; `fill-array-data` names one the same way.
+const PACKED_SWITCH_PAYLOAD: u16 = 0x0100;
+const SPARSE_SWITCH_PAYLOAD: u16 = 0x0200;
+const FILL_ARRAY_DATA_PAYLOAD: u16 = 0x0300;
+
+/// Which table an instruction's index operand names. The format fixes this per
+/// opcode (an `iget` indexes `field_ids`, a `const-string` indexes `string_ids`),
+/// so the decoder reports the namespace with the index instead of a bare number
+/// a caller would have to look up in the opcode table again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexSpace {
+    String,
+    Type,
+    Field,
+    Method,
+    Proto,
+    CallSite,
+    MethodHandle,
+}
+
+/// A `packed-switch-payload`: a first key and one absolute target per key, the
+/// keys being `first_key + index`. The targets are absolute CODE-UNIT addresses
+/// (the format's switch cases are not relative to the payload).
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackedSwitchPayload {
+    pub first_key: i32,
+    pub targets: Vec<i32>,
+}
+
+/// A `sparse-switch-payload`: the keys in ascending order and their targets,
+/// both absolute code-unit addresses.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SparseSwitchPayload {
+    pub keys: Vec<i32>,
+    pub targets: Vec<i32>,
+}
+
+/// A `fill-array-data-payload`: the element width, the element count and the
+/// raw bytes, read at exactly the width the header states (the payload's data
+/// field is padded to a 4-byte boundary, which is part of its length).
+#[derive(Debug, PartialEq, Eq)]
+pub struct FillArrayPayload {
+    pub element_width: u16,
+    pub element_count: u32,
+    pub data: Vec<u8>,
+}
+
+/// One decoded instruction, typed by the format's OPERAND LAYOUT rather than
+/// by the operation. The opcode byte names the operation (it is the format's
+/// own identity); the variant says which operands it carries and how they were
+/// read. A caller that wants "what does this do" reads `opcode`; a caller that
+/// wants "what does it touch" reads the variant.
+///
+/// The register operands are `u16` because the `3rc`/`4rcc` range forms address
+/// up to 255 registers, and a `Vec` because a range is not a fixed five. The
+/// decoder has already checked every one against the frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Instruction {
+    /// `10x`: no operands (`nop`, `return-void`).
+    Plain { opcode: u8 },
+    /// `11x`: one register (`return`, `throw`, `move-result`).
+    Register { opcode: u8, register: u16 },
+    /// `12x`, `22x`, `32x`: two registers, widths differ.
+    Registers { opcode: u8, registers: Vec<u16> },
+    /// `11n`, `21s`, `21h`, `31i`, `51l`, `22b`, `22s`: registers and a
+    /// constant, widened to `i64` here so `shl`/`high16` forms are stated as
+    /// their VALUE rather than as their encoding.
+    Literal {
+        opcode: u8,
+        registers: Vec<u16>,
+        literal: i64,
+    },
+    /// `21c`, `31c`, `22c`: registers and a table index in `space`.
+    Indexed {
+        opcode: u8,
+        registers: Vec<u16>,
+        index: u32,
+        space: IndexSpace,
+    },
+    /// `10t`, `20t`, `30t`, `21t`, `22t`: a conditional or unconditional
+    /// branch, with its target resolved to an absolute code-unit address.
+    Branch {
+        opcode: u8,
+        registers: Vec<u16>,
+        target: u32,
+    },
+    /// `35c`, `3rc` `invoke-*`: the registers passed and the method they name.
+    Invoke {
+        opcode: u8,
+        registers: Vec<u16>,
+        method: u32,
+    },
+    /// `35c`, `3rc` `filled-new-array`: the registers and the array type.
+    FilledNewArray {
+        opcode: u8,
+        registers: Vec<u16>,
+        array_type: u32,
+    },
+    /// `35c`/`3rc` `invoke-custom`: the registers and the `call_site_ids` entry
+    /// that names the bootstrap and the call-site prototype.
+    InvokeCustom {
+        opcode: u8,
+        registers: Vec<u16>,
+        call_site: u32,
+    },
+    /// `45cc`/`4rcc` `invoke-polymorphic`: the registers, the method handle's
+    /// target method and the call-site prototype the instruction also carries.
+    InvokePolymorphic {
+        opcode: u8,
+        registers: Vec<u16>,
+        method: u32,
+        proto: u32,
+    },
+    /// `31t` `packed-switch`/`sparse-switch`: the register tested and the
+    /// absolute address of the payload it names.
+    Switch {
+        opcode: u8,
+        register: u16,
+        payload: u32,
+    },
+    /// `31t` `fill-array-data`: the array register and the payload address.
+    FillArrayData {
+        opcode: u8,
+        register: u16,
+        payload: u32,
+    },
+    /// A decoded `packed-switch-payload` (not executable code).
+    PackedSwitch(PackedSwitchPayload),
+    /// A decoded `sparse-switch-payload` (not executable code).
+    SparseSwitch(SparseSwitchPayload),
+    /// A decoded `fill-array-data-payload` (not executable code).
+    FillArray(FillArrayPayload),
+}
+
+/// One instruction in the decoded stream: where it starts (`pc`), how many code
+/// units it occupies (`len`) and what it decoded to. `len` is what makes an
+/// instruction boundary a fact rather than a search.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedInstruction {
+    pub pc: u32,
+    pub len: u32,
+    pub instruction: Instruction,
+}
+
+/// A whole `code_item`, decoded: the register frame and the typed instruction
+/// stream, with every branch target resolved and every operand checked.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedCode {
+    pub registers_size: u16,
+    pub ins_size: u16,
+    pub outs_size: u16,
+    pub instructions: Vec<DecodedInstruction>,
+    /// How many payload pseudo-instructions the stream carries (each one is
+    /// also an `Instruction` entry, so the stream stays addressable by pc).
+    pub payloads: u32,
+}
+
+/// The operand layout an opcode uses, as the format defines it. The variants are
+/// named after the format's own codes so a reader can check this table against
+/// the specification line by line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    F10x,
+    F12x,
+    F11n,
+    F11x,
+    F10t,
+    F20t,
+    F22x,
+    F21t,
+    F21s,
+    F21h,
+    F21c,
+    F23x,
+    F22b,
+    F22t,
+    F22s,
+    F22c,
+    F32x,
+    F30t,
+    F31t,
+    F31i,
+    F31c,
+    F35c,
+    F3rc,
+    F45cc,
+    F4rcc,
+    F51l,
+}
+
+/// The format `opcode` uses, or `None` for a byte the format leaves undefined.
+///
+/// The unused ranges are the ones the instruction listing marks `unused`: 0x3e
+/// through 0x43, 0x73, 0x79 and 0x7a, and 0xe3 through 0xf9. Every other byte
+/// has a layout, which is why an undefined byte is a refusal rather than a
+/// short instruction.
+fn opcode_format(opcode: u8) -> Option<Format> {
+    let format = match opcode {
+        0x00 | 0x0e => Format::F10x,
+        0x01 | 0x04 | 0x07 | 0x21 | 0x7b..=0x8f | 0xb0..=0xcf => Format::F12x,
+        0x02 | 0x05 | 0x08 => Format::F22x,
+        0x03 | 0x06 | 0x09 => Format::F32x,
+        0x0a..=0x0d | 0x0f..=0x11 | 0x1d | 0x1e | 0x27 => Format::F11x,
+        0x12 => Format::F11n,
+        0x13 | 0x16 => Format::F21s,
+        0x14 | 0x17 => Format::F31i,
+        0x15 | 0x19 => Format::F21h,
+        0x18 => Format::F51l,
+        0x1a | 0x1c | 0x1f | 0x22 | 0x60..=0x6d | 0xfe | 0xff => Format::F21c,
+        0x1b => Format::F31c,
+        0x20 | 0x23 | 0x52..=0x5f => Format::F22c,
+        0x24 | 0x6e..=0x72 | 0xfc => Format::F35c,
+        0x25 | 0x74..=0x78 | 0xfd => Format::F3rc,
+        0x26 | 0x2b | 0x2c => Format::F31t,
+        0x28 => Format::F10t,
+        0x29 => Format::F20t,
+        0x2a => Format::F30t,
+        0x2d..=0x31 | 0x44..=0x51 | 0x90..=0xaf => Format::F23x,
+        0x32..=0x37 => Format::F22t,
+        0x38..=0x3d => Format::F21t,
+        0xd0..=0xd7 => Format::F22s,
+        0xd8..=0xe2 => Format::F22b,
+        0xfa => Format::F45cc,
+        0xfb => Format::F4rcc,
+        _ => return None,
+    };
+    Some(format)
+}
+
+/// The table an `Indexed` instruction's index names, fixed per opcode.
+fn opcode_index_space(opcode: u8) -> IndexSpace {
+    match opcode {
+        0x1a | 0x1b => IndexSpace::String,
+        0x1c | 0x1f | 0x20 | 0x22 | 0x23 => IndexSpace::Type,
+        0x52..=0x6d => IndexSpace::Field,
+        0x6e..=0x72 | 0x74..=0x78 => IndexSpace::Method,
+        0xfc | 0xfd => IndexSpace::CallSite,
+        0xfe => IndexSpace::MethodHandle,
+        0xff => IndexSpace::Proto,
+        // Only `21c`/`31c`/`22c` reach this helper, and every opcode in those
+        // formats is named above; the fallback exists so the function is total.
+        _ => IndexSpace::Type,
+    }
+}
+
+/// Decodes and checks one `code_item`'s instruction stream.
+///
+/// # What this proves, and what it deliberately does not
+///
+/// Every code unit is assigned to exactly one instruction (the format fixes
+/// each opcode's length), so the returned stream's `pc`/`len` pairs tile
+/// `insns_size` with no gap and no overlap. On that tiling it checks the three
+/// claims the format makes about operands:
+///
+/// - **Registers fit the frame.** Every register operand is below
+///   `registers_size`; a `3rc` range is expanded register by register, so a
+///   range whose last element leaves the frame is refused too.
+/// - **Branches land on instruction boundaries.** A relative branch resolves
+///   against its own `pc`, a switch case is absolute, and every target must be
+///   a `pc` an instruction (not a payload) starts at. A target inside a
+///   multi-unit instruction's operands is the classic hand-written-decoder
+///   error, and it is invisible to a check that only bounds the target.
+/// - **Invokes match their callee.** An `invoke-*`'s encoded register count is
+///   compared with the target method's prototype: one register per parameter,
+///   plus the receiver unless the invoke is static. The target is resolved
+///   through `method_ids`, so an arity claim is answered by the file's own
+///   tables. `filled-new-array` carries a count of elements, not arguments, and
+///   is not held to this rule.
+///
+/// The inline payloads are decoded as typed instructions -- `packed-switch`,
+/// `sparse-switch` and `fill-array-data` -- because their widths are stated by
+/// their own headers and a decoder that skipped them could not say where the
+/// next instruction starts. A payload must be 4-byte aligned and must follow an
+/// unconditional control transfer, which is how the format keeps it from being
+/// executed as code.
+///
+/// What it does NOT do: assign a semantic meaning to an opcode (this is still a
+/// reader and a structural verifier, not an interpreter), prove a method's
+/// result type, or check a `try_item`'s handler addresses -- handlers are not
+/// decoded yet. Those are named in the module doc rather than implied here.
+pub fn decode(data: &[u8], off: u32) -> Result<DecodedCode, DexError> {
+    let item = code_item(data, off)?;
+    let words = &item.insns;
+    let mut instructions: Vec<DecodedInstruction> = Vec::new();
+    let mut pc = 0usize;
+    let mut previous_opcode: Option<u8> = None;
+
+    while pc < words.len() {
+        let unit = words[pc];
+        if unit == PACKED_SWITCH_PAYLOAD
+            || unit == SPARSE_SWITCH_PAYLOAD
+            || unit == FILL_ARRAY_DATA_PAYLOAD
+        {
+            if pc % 2 != 0 {
+                return Err(DexError::BadPayloadAlignment);
+            }
+            if !matches!(
+                previous_opcode,
+                Some(0x0e..=0x11) | Some(0x27) | Some(0x28..=0x2a)
+            ) {
+                return Err(DexError::PayloadNotAfterBranch);
+            }
+            let (instruction, len) = decode_payload(words, pc)?;
+            instructions.push(DecodedInstruction {
+                pc: pc as u32,
+                len: len as u32,
+                instruction,
+            });
+            pc += len;
+            // A second payload directly after the first has no control
+            // transfer in front of it, so clearing this refuses that shape.
+            previous_opcode = None;
+            continue;
+        }
+
+        let (instruction, len) = decode_instruction(data, words, pc, item.registers_size)?;
+        for &register in instruction_registers(&instruction) {
+            if register >= item.registers_size {
+                return Err(DexError::RegisterOutOfRange);
+            }
+        }
+        previous_opcode = Some((unit & 0xff) as u8);
+        instructions.push(DecodedInstruction {
+            pc: pc as u32,
+            len: len as u32,
+            instruction,
+        });
+        pc += len;
+    }
+
+    // Boundaries are known only once the whole stream is decoded, so targets are
+    // checked here, against the tiling above rather than against a guess.
+    let end = words.len() as u32;
+    let mut starts: Vec<u32> = Vec::new();
+    let mut payload_starts: Vec<u32> = Vec::new();
+    for decoded in &instructions {
+        match &decoded.instruction {
+            Instruction::PackedSwitch(_)
+            | Instruction::SparseSwitch(_)
+            | Instruction::FillArray(_) => payload_starts.push(decoded.pc),
+            _ => starts.push(decoded.pc),
+        }
+    }
+
+    for decoded in &instructions {
+        match &decoded.instruction {
+            Instruction::Branch { target, .. } => check_target(*target, &starts, end)?,
+            Instruction::Switch {
+                opcode, payload, ..
+            } => {
+                let named = instructions
+                    .iter()
+                    .find(|candidate| candidate.pc == *payload)
+                    .map(|candidate| &candidate.instruction);
+                let kind_matches = match (*opcode, named) {
+                    (0x2b, Some(Instruction::PackedSwitch(_))) => true,
+                    (0x2c, Some(Instruction::SparseSwitch(_))) => true,
+                    _ => false,
+                };
+                if !kind_matches {
+                    return Err(DexError::BadSwitchPayload);
+                }
+            }
+            Instruction::FillArrayData { payload, .. } => {
+                let named = instructions
+                    .iter()
+                    .find(|candidate| candidate.pc == *payload)
+                    .map(|candidate| &candidate.instruction);
+                if !matches!(named, Some(Instruction::FillArray(_))) {
+                    return Err(DexError::BadFillArrayPayload);
+                }
+            }
+            Instruction::PackedSwitch(payload) => {
+                for &target in &payload.targets {
+                    check_absolute_target(target, &starts, end)?;
+                }
+            }
+            Instruction::SparseSwitch(payload) => {
+                for &target in &payload.targets {
+                    check_absolute_target(target, &starts, end)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let payloads = payload_starts.len() as u32;
+    Ok(DecodedCode {
+        registers_size: item.registers_size,
+        ins_size: item.ins_size,
+        outs_size: item.outs_size,
+        instructions,
+        payloads,
+    })
+}
+
+/// A branch's absolute target, or a refusal when the signed offset leaves the
+/// address space before it can be checked against the method.
+fn absolute_target(pc: usize, offset: i32) -> Result<u32, DexError> {
+    let target = pc as i64 + offset as i64;
+    if target < 0 || target > u32::MAX as i64 {
+        return Err(DexError::BranchTargetOutOfBounds);
+    }
+    Ok(target as u32)
+}
+
+/// Whether `target` is an instruction boundary inside the method. `starts` is
+/// ascending because it was built from the decoded stream in order, so this is
+/// a binary search rather than a scan -- and payload starts are deliberately
+/// absent from it: a branch into a payload's bytes is not a boundary either.
+fn check_target(target: u32, starts: &[u32], end: u32) -> Result<(), DexError> {
+    if target >= end {
+        return Err(DexError::BranchTargetOutOfBounds);
+    }
+    if starts.binary_search(&target).is_err() {
+        return Err(DexError::BranchTargetNotAligned);
+    }
+    Ok(())
+}
+
+/// A switch case's target is an ABSOLUTE signed address, not an offset.
+fn check_absolute_target(target: i32, starts: &[u32], end: u32) -> Result<(), DexError> {
+    if target < 0 {
+        return Err(DexError::BranchTargetOutOfBounds);
+    }
+    check_target(target as u32, starts, end)
+}
+
+/// The registers an instruction names, for the frame check. Payloads name none.
+fn instruction_registers(instruction: &Instruction) -> &[u16] {
+    match instruction {
+        Instruction::Register { register, .. } => core::slice::from_ref(register),
+        Instruction::Registers { registers, .. }
+        | Instruction::Literal { registers, .. }
+        | Instruction::Indexed { registers, .. }
+        | Instruction::Branch { registers, .. }
+        | Instruction::Invoke { registers, .. }
+        | Instruction::FilledNewArray { registers, .. }
+        | Instruction::InvokeCustom { registers, .. }
+        | Instruction::InvokePolymorphic { registers, .. } => registers.as_slice(),
+        Instruction::Switch { register, .. } | Instruction::FillArrayData { register, .. } => {
+            core::slice::from_ref(register)
+        }
+        Instruction::Plain { .. }
+        | Instruction::PackedSwitch(_)
+        | Instruction::SparseSwitch(_)
+        | Instruction::FillArray(_) => &[],
+    }
+}
+
+/// Reads one payload starting at `pc`. The caller has already checked alignment
+/// and that the previous instruction was a control transfer.
+fn decode_payload(words: &[u16], pc: usize) -> Result<(Instruction, usize), DexError> {
+    match words[pc] {
+        PACKED_SWITCH_PAYLOAD => {
+            let count = *words.get(pc + 1).ok_or(DexError::BadSwitchPayload)? as usize;
+            let len = 4usize
+                .checked_add(count.checked_mul(2).ok_or(DexError::BadSwitchPayload)?)
+                .ok_or(DexError::BadSwitchPayload)?;
+            if pc.checked_add(len).ok_or(DexError::BadSwitchPayload)? > words.len() {
+                return Err(DexError::BadSwitchPayload);
+            }
+            let first_key = payload_i32(words, pc + 2);
+            let mut targets = Vec::with_capacity(count);
+            for index in 0..count {
+                targets.push(payload_i32(words, pc + 4 + index * 2));
+            }
+            Ok((
+                Instruction::PackedSwitch(PackedSwitchPayload { first_key, targets }),
+                len,
+            ))
+        }
+        SPARSE_SWITCH_PAYLOAD => {
+            let count = *words.get(pc + 1).ok_or(DexError::BadSwitchPayload)? as usize;
+            let len = 2usize
+                .checked_add(count.checked_mul(4).ok_or(DexError::BadSwitchPayload)?)
+                .ok_or(DexError::BadSwitchPayload)?;
+            if pc.checked_add(len).ok_or(DexError::BadSwitchPayload)? > words.len() {
+                return Err(DexError::BadSwitchPayload);
+            }
+            let mut keys = Vec::with_capacity(count);
+            let mut targets = Vec::with_capacity(count);
+            for index in 0..count {
+                keys.push(payload_i32(words, pc + 2 + index * 2));
+            }
+            for index in 0..count {
+                targets.push(payload_i32(words, pc + 2 + count * 2 + index * 2));
+            }
+            Ok((
+                Instruction::SparseSwitch(SparseSwitchPayload { keys, targets }),
+                len,
+            ))
+        }
+        FILL_ARRAY_DATA_PAYLOAD => {
+            let width = *words.get(pc + 1).ok_or(DexError::BadFillArrayPayload)? as u32;
+            if !matches!(width, 1 | 2 | 4 | 8) {
+                return Err(DexError::BadFillArrayPayload);
+            }
+            let count = payload_u32(words, pc + 2);
+            let bytes = (width as u64)
+                .checked_mul(count as u64)
+                .ok_or(DexError::BadFillArrayPayload)?;
+            // The data field is padded to a 4-byte boundary; expressing that in
+            // code units (two bytes each) is `ceil(bytes / 4) * 2`.
+            let data_units = bytes
+                .checked_add(3)
+                .ok_or(DexError::BadFillArrayPayload)?
+                / 4
+                * 2;
+            let len = 4usize
+                .checked_add(data_units as usize)
+                .ok_or(DexError::BadFillArrayPayload)?;
+            if pc.checked_add(len).ok_or(DexError::BadFillArrayPayload)? > words.len() {
+                return Err(DexError::BadFillArrayPayload);
+            }
+            let mut data = Vec::with_capacity(bytes as usize);
+            for index in 0..bytes as usize {
+                let unit = words[pc + 4 + index / 2];
+                data.push(if index % 2 == 0 {
+                    (unit & 0xff) as u8
+                } else {
+                    (unit >> 8) as u8
+                });
+            }
+            Ok((
+                Instruction::FillArray(FillArrayPayload {
+                    element_width: width as u16,
+                    element_count: count,
+                    data,
+                }),
+                len,
+            ))
+        }
+        _ => Err(DexError::BadSwitchPayload),
+    }
+}
+
+/// A 32-bit little-endian pair of code units at `at`, for payload fields whose
+/// bounds the caller has already established against the item.
+fn payload_u32(words: &[u16], at: usize) -> u32 {
+    words[at] as u32 | ((words[at + 1] as u32) << 16)
+}
+
+fn payload_i32(words: &[u16], at: usize) -> i32 {
+    payload_u32(words, at) as i32
+}
+
+/// Decodes the instruction at `pc`, reading every operand at its format's own
+/// width and resolving invokes against their callee's prototype.
+fn decode_instruction(
+    data: &[u8],
+    words: &[u16],
+    pc: usize,
+    registers_size: u16,
+) -> Result<(Instruction, usize), DexError> {
+    let unit = words[pc];
+    let opcode = (unit & 0xff) as u8;
+    let format = opcode_format(opcode).ok_or(DexError::UnknownOpcode)?;
+    let word = |index: usize| -> Result<u16, DexError> {
+        words
+            .get(index)
+            .copied()
+            .ok_or(DexError::InstructionTruncated)
+    };
+    let high = unit >> 8;
+    let a4 = (unit >> 8) & 0xf;
+    let b4 = (unit >> 12) & 0xf;
+
+    let (instruction, len) = match format {
+        Format::F10x => (Instruction::Plain { opcode }, 1),
+        Format::F12x => (
+            Instruction::Registers {
+                opcode,
+                registers: Vec::from([a4, b4]),
+            },
+            1,
+        ),
+        Format::F11n => {
+            let nibble = ((unit >> 12) & 0xf) as u8;
+            let literal = ((nibble << 4) as i8) >> 4;
+            (
+                Instruction::Literal {
+                    opcode,
+                    registers: Vec::from([a4]),
+                    literal: literal as i64,
+                },
+                1,
+            )
+        }
+        Format::F11x => (Instruction::Register { opcode, register: high }, 1),
+        Format::F10t => (
+            Instruction::Branch {
+                opcode,
+                registers: Vec::new(),
+                target: absolute_target(pc, (unit >> 8) as i8 as i32)?,
+            },
+            1,
+        ),
+        Format::F20t => (
+            Instruction::Branch {
+                opcode,
+                registers: Vec::new(),
+                target: absolute_target(pc, word(pc + 1)? as i16 as i32)?,
+            },
+            2,
+        ),
+        Format::F30t => {
+            let offset = (word(pc + 1)? as u32 | ((word(pc + 2)? as u32) << 16)) as i32;
+            (
+                Instruction::Branch {
+                    opcode,
+                    registers: Vec::new(),
+                    target: absolute_target(pc, offset)?,
+                },
+                3,
+            )
+        }
+        Format::F22x => (
+            Instruction::Registers {
+                opcode,
+                registers: Vec::from([high, word(pc + 1)?]),
+            },
+            2,
+        ),
+        Format::F21t => (
+            Instruction::Branch {
+                opcode,
+                registers: Vec::from([high]),
+                target: absolute_target(pc, word(pc + 1)? as i16 as i32)?,
+            },
+            2,
+        ),
+        Format::F21s => (
+            Instruction::Literal {
+                opcode,
+                registers: Vec::from([high]),
+                literal: word(pc + 1)? as i16 as i64,
+            },
+            2,
+        ),
+        Format::F21h => (
+            Instruction::Literal {
+                opcode,
+                registers: Vec::from([high]),
+                literal: (word(pc + 1)? as i16 as i64) << 16,
+            },
+            2,
+        ),
+        Format::F21c => (
+            Instruction::Indexed {
+                opcode,
+                registers: Vec::from([high]),
+                index: word(pc + 1)? as u32,
+                space: opcode_index_space(opcode),
+            },
+            2,
+        ),
+        Format::F23x => {
+            let packed = word(pc + 1)?;
+            (
+                Instruction::Registers {
+                    opcode,
+                    registers: Vec::from([high, packed & 0xff, packed >> 8]),
+                },
+                2,
+            )
+        }
+        Format::F22b => (
+            Instruction::Literal {
+                opcode,
+                registers: Vec::from([a4, b4]),
+                literal: (word(pc + 1)? >> 8) as i8 as i64,
+            },
+            2,
+        ),
+        Format::F22t => (
+            Instruction::Branch {
+                opcode,
+                registers: Vec::from([a4, b4]),
+                target: absolute_target(pc, word(pc + 1)? as i16 as i32)?,
+            },
+            2,
+        ),
+        Format::F22s => (
+            Instruction::Literal {
+                opcode,
+                registers: Vec::from([a4, b4]),
+                literal: word(pc + 1)? as i16 as i64,
+            },
+            2,
+        ),
+        Format::F22c => (
+            Instruction::Indexed {
+                opcode,
+                registers: Vec::from([a4, b4]),
+                index: word(pc + 1)? as u32,
+                space: opcode_index_space(opcode),
+            },
+            2,
+        ),
+        Format::F32x => (
+            Instruction::Registers {
+                opcode,
+                registers: Vec::from([word(pc + 1)?, word(pc + 2)?]),
+            },
+            3,
+        ),
+        Format::F31t => {
+            let offset = (word(pc + 1)? as u32 | ((word(pc + 2)? as u32) << 16)) as i32;
+            let payload = absolute_target(pc, offset)?;
+            if opcode == 0x26 {
+                (
+                    Instruction::FillArrayData {
+                        opcode,
+                        register: high,
+                        payload,
+                    },
+                    3,
+                )
+            } else {
+                (
+                    Instruction::Switch {
+                        opcode,
+                        register: high,
+                        payload,
+                    },
+                    3,
+                )
+            }
+        }
+        Format::F31i => {
+            let literal = (word(pc + 1)? as u32 | ((word(pc + 2)? as u32) << 16)) as i32 as i64;
+            (
+                Instruction::Literal {
+                    opcode,
+                    registers: Vec::from([high]),
+                    literal,
+                },
+                3,
+            )
+        }
+        Format::F31c => (
+            Instruction::Indexed {
+                opcode,
+                registers: Vec::from([high]),
+                index: word(pc + 1)? as u32 | ((word(pc + 2)? as u32) << 16),
+                space: IndexSpace::String,
+            },
+            3,
+        ),
+        Format::F35c => {
+            // `35c` packs the count in the HIGH nibble of the first unit's high
+            // byte (A) and the fifth register in the low nibble (G).
+            let count = b4 as usize;
+            if count > 5 {
+                return Err(DexError::InvokeArityMismatch);
+            }
+            let index = word(pc + 1)? as u32;
+            let packed = word(pc + 2)?;
+            let nibbles = [
+                a4,
+                packed & 0xf,
+                (packed >> 4) & 0xf,
+                (packed >> 8) & 0xf,
+                (packed >> 12) & 0xf,
+            ];
+            let registers = nibbles[..count].to_vec();
+            let instruction = match opcode {
+                0x24 => Instruction::FilledNewArray {
+                    opcode,
+                    registers,
+                    array_type: index,
+                },
+                0x6e..=0x72 => {
+                    if count as u32 != invoke_register_count(data, index, opcode)? {
+                        return Err(DexError::InvokeArityMismatch);
+                    }
+                    Instruction::Invoke {
+                        opcode,
+                        registers,
+                        method: index,
+                    }
+                }
+                0xfc => {
+                    if count as u32 != custom_register_count(data, index)? {
+                        return Err(DexError::InvokeArityMismatch);
+                    }
+                    Instruction::InvokeCustom {
+                        opcode,
+                        registers,
+                        call_site: index,
+                    }
+                }
+                _ => return Err(DexError::UnknownOpcode),
+            };
+            (instruction, 3)
+        }
+        Format::F3rc => {
+            let count = high as usize;
+            let index = word(pc + 1)? as u32;
+            let first = word(pc + 2)?;
+            let registers = register_range(first, count)?;
+            let instruction = match opcode {
+                0x25 => Instruction::FilledNewArray {
+                    opcode,
+                    registers,
+                    array_type: index,
+                },
+                0x74..=0x78 => {
+                    if count as u32 != invoke_register_count(data, index, opcode)? {
+                        return Err(DexError::InvokeArityMismatch);
+                    }
+                    Instruction::Invoke {
+                        opcode,
+                        registers,
+                        method: index,
+                    }
+                }
+                0xfd => {
+                    if count as u32 != custom_register_count(data, index)? {
+                        return Err(DexError::InvokeArityMismatch);
+                    }
+                    Instruction::InvokeCustom {
+                        opcode,
+                        registers,
+                        call_site: index,
+                    }
+                }
+                _ => return Err(DexError::UnknownOpcode),
+            };
+            (instruction, 3)
+        }
+        Format::F45cc => {
+            let count = b4 as usize;
+            if count > 5 {
+                return Err(DexError::InvokeArityMismatch);
+            }
+            let index = word(pc + 1)? as u32;
+            let packed = word(pc + 2)?;
+            let proto = word(pc + 3)? as u32;
+            let nibbles = [
+                a4,
+                packed & 0xf,
+                (packed >> 4) & 0xf,
+                (packed >> 8) & 0xf,
+                (packed >> 12) & 0xf,
+            ];
+            if count as u32 != polymorphic_register_count(data, proto)? {
+                return Err(DexError::InvokeArityMismatch);
+            }
+            (
+                Instruction::InvokePolymorphic {
+                    opcode,
+                    registers: nibbles[..count].to_vec(),
+                    method: index,
+                    proto,
+                },
+                4,
+            )
+        }
+        Format::F4rcc => {
+            let count = high as usize;
+            let index = word(pc + 1)? as u32;
+            let first = word(pc + 2)?;
+            let proto = word(pc + 3)? as u32;
+            if count as u32 != polymorphic_register_count(data, proto)? {
+                return Err(DexError::InvokeArityMismatch);
+            }
+            (
+                Instruction::InvokePolymorphic {
+                    opcode,
+                    registers: register_range(first, count)?,
+                    method: index,
+                    proto,
+                },
+                4,
+            )
+        }
+        Format::F51l => {
+            let mut bits = 0u64;
+            for index in 0..4 {
+                bits |= (word(pc + 1 + index)? as u64) << (16 * index);
+            }
+            (
+                Instruction::Literal {
+                    opcode,
+                    registers: Vec::from([high]),
+                    literal: bits as i64,
+                },
+                5,
+            )
+        }
+    };
+
+    // The frame is the one fact every register operand is held to; doing it here
+    // means no format can forget it.
+    for &register in instruction_registers(&instruction) {
+        if register >= registers_size {
+            return Err(DexError::RegisterOutOfRange);
+        }
+    }
+    Ok((instruction, len))
+}
+
+/// The `count` registers starting at `first`, for the range invoke forms. The
+/// last index is checked before the vector is built so a range cannot run past
+/// the 16-bit register namespace.
+fn register_range(first: u16, count: usize) -> Result<Vec<u16>, DexError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let last = first as u32 + count as u32 - 1;
+    if last > u16::MAX as u32 {
+        return Err(DexError::RegisterOutOfRange);
+    }
+    Ok((first..=last as u16).collect())
+}
+
+/// How many registers an `invoke-*` of `method` must pass: one per parameter,
+/// plus the receiver unless the invoke is static (0x71/0x77).
+fn invoke_register_count(data: &[u8], method: u32, opcode: u8) -> Result<u32, DexError> {
+    let resolved = method_id(data, method)?;
+    let proto = proto_id(data, resolved.proto_idx)?;
+    let mut expected = type_list(data, proto.parameters_off)?.len() as u32;
+    if !matches!(opcode, 0x71 | 0x77) {
+        expected += 1;
+    }
+    Ok(expected)
+}
+
+/// An `invoke-custom`'s arity is its call site's prototype: the bootstrap's
+/// method type, with no receiver in the count.
+fn custom_register_count(data: &[u8], call_site_index: u32) -> Result<u32, DexError> {
+    let site = call_site(data, call_site_index)?;
+    let proto = proto_id(data, site.proto_idx)?;
+    Ok(type_list(data, proto.parameters_off)?.len() as u32)
+}
+
+/// `invoke-polymorphic`'s arity is the prototype it carries: parameters plus the
+/// receiver, like `invoke-virtual`.
+fn polymorphic_register_count(data: &[u8], proto_index: u32) -> Result<u32, DexError> {
+    let proto = proto_id(data, proto_index)?;
+    Ok(type_list(data, proto.parameters_off)?.len() as u32 + 1)
 }
 
 /// One `encoded_value`, with whatever the format says to resolve about it.
