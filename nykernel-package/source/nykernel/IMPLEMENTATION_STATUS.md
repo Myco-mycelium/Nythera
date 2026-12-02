@@ -9392,3 +9392,20 @@ receipt covers this build for both legs -- so the claim is checkable against the
 committed artefacts, not just against this prose. The receipt also states the
 UEFI leg's limit: nothing on that disc is a standalone kernel file, so its
 digest is the stub's hash of the bytes it loaded.
+
+**The discs carry a debug-stripped kernel, deliberately.** `make_live_iso.sh`
+builds them with `NYKERNEL_STRIP_DEBUG=1`, so `build.sh` runs
+`strip --strip-debug` on `target/kernel.elf` BEFORE the carrier is signed and
+`dist/nyrqis-live.kernel.sha256` is recorded. That order is the point: the
+carrier's signature and the recorded digest both cover the stripped image that
+is actually on the disc, and the stub's own integrity check hashes those same
+bytes, so no pin describes bytes that no longer exist. Symbols are kept
+(`--strip-debug`, not `--strip-all`) because the stub resolves `uefi_entry` by
+name; only the `.debug_*` sections go -- 12,823 KiB to 3,973 KiB on this build
+-- which is most of why the images are small, since that kernel is embedded once
+on the BIOS disc and twice on the UEFI one (the payload, plus the attached
+negative carrier `carrier-neg-detached.der`, which by construction contains its
+own copy). The stripped kernel is a property of the BUILD, not of the format: a
+disc packaged from a plain `build.sh` with `--no-build` carries the unstripped
+image instead, as the discs replaced here did -- the digest in `dist/` is what
+settles which one an artifact holds.
