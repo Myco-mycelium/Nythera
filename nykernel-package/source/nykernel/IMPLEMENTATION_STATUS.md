@@ -9414,3 +9414,19 @@ table and REFUSES it, naming both ways out
 (`NYKERNEL_STRIP_DEBUG=1 ./build.sh` then package again, or drop `--no-build`),
 if any `.debug_*` section is still there. A host without `readelf` is refused
 too, rather than packaging a kernel whose sections cannot be checked.
+
+Packaging is byte-reproducible as well, because every date that used to come
+from the clock is pinned to one instant -- `SOURCE_DATE_EPOCH`, 2026-01-01,
+unless overridden: `make_live_iso.sh` passes it to xorriso
+(`--modification-date`, `--set_all_file_dates`) and to mtools for the ESP's
+directory entries, exports it so rust-lld stamps the stub's PE header with it
+instead of the wall clock, fixes the ESP's FAT volume serial with `mformat -N`
+(it is drawn at random per image otherwise), and links the stub with
+`/debug:none` so the CodeView record is not written -- that record names a PDB
+that is never shipped and carries a GUID lld picks at random per link. Two
+runs over the same kernel now produce identical digests, so a rebuild no longer
+invalidates a committed boot receipt merely by being later. The `grub-mkrescue`
+route cannot be pinned that way (it drives xorriso itself) and says so when it
+is used. `check_live_iso.sh` then reads the section table back out of the
+packaged `/boot/kernel.elf` and fails if it still carries `.debug_*` -- the
+packaging guard's other half, applied to the bytes that actually ship.

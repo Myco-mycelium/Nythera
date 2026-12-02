@@ -193,6 +193,25 @@ if command -v xorriso >/dev/null 2>&1; then
         else
             bad "the image carries kernel $EMBEDDED but $KERNEL_SHA_FILE records $WANT -- the ISO is stale relative to the digest"
         fi
+        # The discs are built from a STRIPPED kernel, and make_live_iso.sh
+        # refuses to package an unstripped one -- because that kernel is
+        # embedded once by GRUB and twice by the UEFI stub, so its .debug_*
+        # sections cost 8.4 MiB per copy and no loader ever reads them. That
+        # guard covers the packaging; this one reads the section table back out
+        # of the disc, so an artefact that reached dist/ some other way (an
+        # older packaging, a hand-made image) fails here instead of passing on
+        # its digest alone.
+        if command -v readelf >/dev/null 2>&1; then
+            DEBUG_SECTIONS="$(readelf -S -W "$EXTRACT" 2>/dev/null \
+                | awk '$3 ~ /^\.debug_/ {print $3}' | sort -u | tr '\n' ' ')"
+            if [[ -n "$DEBUG_SECTIONS" ]]; then
+                bad "the disc's /boot/kernel.elf still carries debug sections (${DEBUG_SECTIONS% }): it was packaged unstripped, which make_live_iso.sh refuses"
+            else
+                ok "and it carries no debug sections (the packaging strip ran)"
+            fi
+        else
+            echo "  note: readelf absent -- the packaged kernel's debug sections were not checked"
+        fi
         if [[ -s target/kernel.elf ]]; then
             BUILT="$(sha256sum target/kernel.elf | cut -d' ' -f1)"
             if [[ "$BUILT" == "$EMBEDDED" ]]; then

@@ -33,6 +33,11 @@
 #
 # Output: the ISO(s), each with a .sha256 beside it, plus
 # dist/nyrqis-live.kernel.sha256 recording the kernel image they carry.
+#
+# The image is byte-reproducible: two runs over the same kernel produce the
+# same ISO digests, so a rebuild cannot invalidate the committed boot receipt
+# merely by being later. Every date that used to come from the clock is pinned
+# to one fixed instant -- see the reproducibility block below.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -59,6 +64,29 @@ while [[ $# -gt 0 ]]; do
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+# ---------------------------------------------------------------------
+# Reproducibility: nothing in the image may come from the clock.
+# ---------------------------------------------------------------------
+# Measured on 2026-12-02: two runs over the SAME kernel produced different BIOS
+# and UEFI digests, which is enough to invalidate a committed boot receipt for
+# no reason at all. Three tools leaked the time; each is pinned below.
+#
+#   xorriso    the volume creation/modification dates and every file's mtime
+#              (--modification-date, --set_all_file_dates);
+#   mtools     the FAT volume serial number, RANDOM per image unless -N, and
+#              the directory entries' timestamps (honours SOURCE_DATE_EPOCH
+#              from mtools 4.0.24 on);
+#   rust-lld   the PE TimeDateStamp (honours SOURCE_DATE_EPOCH) and a random
+#              CodeView PDB GUID -- no PDB is shipped, so the stub links with
+#              /debug:none and that record is not written at all.
+#
+# The stamp is a fixed instant, not "the commit time", so the same tree always
+# gives the same bytes. Override it only to re-date a release:
+#   SOURCE_DATE_EPOCH=... ./tools/make_live_iso.sh
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"   # 2026-01-01T00:00:00Z
+export SOURCE_DATE_EPOCH
+ISO_DATE="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M%S)00"
 
 # Two ways to build the BIOS disc, because GRUB's Windows build ships
 # grub-mkimage but NOT grub-mkrescue (it is a shell wrapper around mkimage and
@@ -213,6 +241,12 @@ mkdir -p "$(dirname "$OUT")"
 if [[ "$GRUB_MKRESCUE" == "1" ]]; then
     echo "==> packaging $OUT (GRUB El Torito, Multiboot2)"
     ISO_ROUTE=grub-mkrescue
+    # grub-mkrescue drives xorriso itself and offers no hook for the date
+    # options above, so this route is NOT byte-reproducible. It is kept for
+    # hosts with no grub-mkimage modules directory; saying it here beats
+    # leaving a digest that changes per run looking like a build failure.
+    echo "  note: grub-mkrescue route -- ISO dates are not pinned, so this image"
+    echo "        is not byte-reproducible (the grub-mkimage + xorriso route is)"
     grub-mkrescue -o "$OUT" "$WORK" >/dev/null 2>&1
 else
     # The grub-mkrescue-free route. `-O i386-pc-eltorito` makes grub-mkimage
@@ -249,6 +283,7 @@ part_msdos part_gpt"
         -o "$WORK/boot/grub/eltorito.img" $GRUB_MODULES
     [[ -s "$WORK/boot/grub/eltorito.img" ]] || { echo "FAIL: grub-mkimage produced no eltorito image" >&2; exit 1; }
     xorriso -as mkisofs -o "$OUT" -V NYRQIS \
+        --modification-date=$ISO_DATE --set_all_file_dates $ISO_DATE \
         -b boot/grub/eltorito.img -no-emul-boot -boot-load-size 4 -boot-info-table \
         "$WORK"
 fi
@@ -292,7 +327,12 @@ if [[ "$UEFI" == "1" ]]; then
     fi
 
     echo "==> building the UEFI stub (the BIOS chain uses the same kernel image)"
-    (cd uefi && RUSTC_BOOTSTRAP=1 cargo build --target x86_64-unknown-uefi)
+    # /debug:none is part of the reproducibility contract, not a size change:
+    # the stub keeps its .debug_* sections and its byte size, and only the
+    # CodeView record -- whose PDB is never shipped and whose GUID lld picks at
+    # random per link -- stops being written.
+    (cd uefi && RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=/debug:none" \
+        RUSTC_BOOTSTRAP=1 cargo build --target x86_64-unknown-uefi)
     STUB_EFI=uefi/target/x86_64-unknown-uefi/debug/nyrqis_uefi_stub.efi
     [[ -s "$STUB_EFI" ]] || { echo "FAIL: stub built but not found at $STUB_EFI" >&2; exit 1; }
 
@@ -312,7 +352,10 @@ if [[ "$UEFI" == "1" ]]; then
     (( ESP_MIB < 4 )) && ESP_MIB=4
     ESP_BYTES=$(( ESP_MIB * 1024 * 1024 ))
     echo "==> ESP ${ESP_MIB} MiB for a $((STUB_BYTES / 1024)) KiB stub"
-    mformat -i "$ESP" -C -T $(( ESP_BYTES / 512 ))
+    # -N pins the FAT volume serial, which mformat otherwise draws at random
+    # for every image (0x4e595153 spells NYQS); the directory timestamps come
+    # from SOURCE_DATE_EPOCH.
+    mformat -i "$ESP" -C -T $(( ESP_BYTES / 512 )) -N 0x4e595153
     mmd -i "$ESP" ::EFI ::EFI/BOOT
     mcopy -i "$ESP" "$STUB_EFI" ::EFI/BOOT/BOOTX64.EFI
     [[ -s "$ESP" ]] || { echo "FAIL: ESP image generation produced nothing" >&2; exit 1; }
@@ -325,6 +368,7 @@ if [[ "$UEFI" == "1" ]]; then
     UOUT=dist/nyrqis-live-uefi.iso
     echo "==> packaging $UOUT (El Torito EFI -> signed stub ESP)"
     xorriso -as mkisofs -o "$UOUT" \
+        --modification-date=$ISO_DATE --set_all_file_dates $ISO_DATE \
         -isohybrid-gpt-basdat -eltorito-alt-boot \
         -e boot/efi.img -no-emul-boot -V NYRQIS_UEFI \
         "$UWORK" >/dev/null 2>&1
