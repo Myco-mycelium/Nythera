@@ -9366,3 +9366,29 @@ meaning, APK/ZIP container unwrapping and multidex, and ART's private
 `hiddenapi_class_data_item`. `resolve` is a stronger reading of one file's
 indices, not a verifier: it does not prove the bytecode, and it accepts a
 method id naming a class outside the file because the format does.
+
+## The release discs carrying the decoder's frame and try/catch work (2026-12-02)
+
+Both live discs were rebuilt from this tree with `make_live_iso.sh` after the
+instruction decoder's frame checks and its try/catch decoding landed, and
+verified from outside it with `check_live_iso.sh --boot --uefi-boot`:
+
+```
+dist/nyrqis-live.iso        sha256 91e8e7f325147f7466de034d18b7659a14bb1a8e7c7e8f2989abf22fd4b3b155
+dist/nyrqis-live-uefi.iso   sha256 a07425c97f1e0f8f5522dfa0adc063e612b9605d2c61613829b744b2f0ec2f3c
+kernel carried by both:     sha256 17af2eed8479da0edc171dc332fa63e9403396db80b1911cf4daa0727379e0ff
+```
+
+Both legs PASS on that kernel. The BIOS disc boots the default entry, selects
+desktop, binds framebuffer + ps2-aux and verifies the display, and the kernel it
+booted is `17af2eed...`; the UEFI disc boots through OUR signed stub -- carrier
+walked, GOP handed over, shell rendered and verified -- and the kernel it loaded,
+per the stub's own "kernel image sha256 computed" line, is the same build. The
+integrity and attribution checks ran too: each ISO matches its recorded digest,
+and the `/boot/kernel.elf` extracted from the BIOS disc is the kernel this tree
+built. `dist/nyrqis-live.boot-receipt.json` records `bios: PASS` and `uefi:
+PASS` against `17af2eed...`, and the gate's own boot-claim check confirms that
+receipt covers this build for both legs -- so the claim is checkable against the
+committed artefacts, not just against this prose. The receipt also states the
+UEFI leg's limit: nothing on that disc is a standalone kernel file, so its
+digest is the stub's hash of the bytes it loaded.
