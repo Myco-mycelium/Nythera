@@ -9425,7 +9425,16 @@ instead of the wall clock, fixes the ESP's FAT volume serial with `mformat -N`
 `/debug:none` so the CodeView record is not written -- that record names a PDB
 that is never shipped and carries a GUID lld picks at random per link. Two
 runs over the same kernel now produce identical digests, so a rebuild no longer
-invalidates a committed boot receipt merely by being later. The `grub-mkrescue`
+invalidates a committed boot receipt merely by being later. One input is still
+outside that guarantee: the dev PKI under `uefi/tools/trust/` is gitignored, and
+`make_carrier.sh` re-issues the MOK leaf certificate on every build
+(`openssl ca`, with `notBefore` = now), so a kernel build changes
+`mok-carrier.der` inside the stub -- and therefore the UEFI disc -- even when
+the kernel bytes are identical: one `build.sh` here moved the leaf from
+`notBefore=Dec 2 07:51:40` to `07:53:22` and `mok-carrier.der` from `93bde137…`
+to `782ac6df…`, with the kernel still `17af2eed…`. `tools/live_iso_repro.sh`
+packs the discs twice, two seconds apart, and names the layer that moves.
+ The `grub-mkrescue`
 route cannot be pinned that way (it drives xorriso itself) and says so when it
 is used. `check_live_iso.sh` then reads the section table back out of the
 packaged `/boot/kernel.elf` and fails if it still carries `.debug_*` -- the
