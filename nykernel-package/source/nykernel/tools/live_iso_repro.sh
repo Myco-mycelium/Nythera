@@ -31,7 +31,9 @@
 #
 #   stub .efi  rust-lld stamped the PE header from the clock (or wrote a
 #              CodeView GUID): SOURCE_DATE_EPOCH not honoured, or /debug:none
-#              not reaching the linker. It also drifts after any kernel build:
+#              not reaching the linker, or cargo relinking through an
+#              incremental cache (the packaging build sets CARGO_INCREMENTAL=0
+#              for exactly this reason). It also drifts after any kernel build:
 #              make_carrier.sh re-issues the MOK leaf certificate (gitignored
 #              PKI under uefi/tools/trust) with notBefore = now, so
 #              mok-carrier.der inside the stub changes even when the kernel

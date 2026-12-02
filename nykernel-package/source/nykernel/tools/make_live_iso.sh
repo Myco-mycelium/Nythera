@@ -327,11 +327,17 @@ if [[ "$UEFI" == "1" ]]; then
     fi
 
     echo "==> building the UEFI stub (the BIOS chain uses the same kernel image)"
-    # /debug:none is part of the reproducibility contract, not a size change:
-    # the stub keeps its .debug_* sections and its byte size, and only the
-    # CodeView record -- whose PDB is never shipped and whose GUID lld picks at
-    # random per link -- stops being written.
-    (cd uefi && RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=/debug:none" \
+    # Two flags, both part of the reproducibility contract and neither a size
+    # change to what ships:
+    #
+    #   /debug:none     the CodeView record names a PDB that is never shipped
+    #                   and carries a GUID lld picks at random per link;
+    #   CARGO_INCREMENTAL=0
+    #                   an incremental cache relinks the same sources to
+    #                   different bytes (measured: three relinks gave
+    #                   9906b5d7, 41b8490d, then stable 3/3 with the cache off).
+    (cd uefi && CARGO_INCREMENTAL=0 \
+        RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=/debug:none" \
         RUSTC_BOOTSTRAP=1 cargo build --target x86_64-unknown-uefi)
     STUB_EFI=uefi/target/x86_64-unknown-uefi/debug/nyrqis_uefi_stub.efi
     [[ -s "$STUB_EFI" ]] || { echo "FAIL: stub built but not found at $STUB_EFI" >&2; exit 1; }

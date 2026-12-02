@@ -385,8 +385,28 @@ fi
 : > "$NEGWIN_DB/index"
 echo 2000 > "$NEGWIN_DB/serial"
 echo "==> issuing the MOK LEAF certificate signed by the MOK CA"
+# This leaf is re-issued on EVERY build, so its validity window must not be
+# "now": openssl ca would stamp notBefore from the clock, which changes
+# mok-dev-leaf-cert.der, then mok-carrier.der, then the stub that
+# `include_bytes!`s it, and finally the UEFI disc -- on every kernel build,
+# even when the kernel bytes are identical. Measured 2026-12-02: one build.sh
+# moved notBefore 07:51:40 -> 07:53:22, mok-carrier.der 93bde137 -> 782ac6df,
+# with the kernel unchanged at 17af2eed.
+#
+# So the window is a FIXED literal, not a variable clock: every build issues
+# the same certificate and the carriers stay byte-identical. It is deliberately
+# wide, because a boot clock outside it fails verification ("the leaf's validity
+# window does not include the boot clock", which is exactly how this was caught):
+# 2000-01-01 to 2049-12-31 covers any plausible firmware clock. It cannot be
+# derived from SOURCE_DATE_EPOCH here -- build.sh exports that as 946684800
+# (2000-01-01, chosen for PE timestamps), and a window starting there expired
+# in 2009. UTCTIME caps the end at 2049; a boot clock past that would need a
+# GeneralizedTime end date, so the limit is named rather than left to be found.
+MOK_WINDOW_START=200101000000Z
+MOK_WINDOW_END=491231235959Z
 openssl ca -batch -config "$NEGWIN_CNF" -in "$MOK_LEAF_CSR" \
     -extfile "$NEGWIN_EXT" -extensions ext_leaf -notext \
+    -startdate "$MOK_WINDOW_START" -enddate "$MOK_WINDOW_END" \
     -cert "$MOK_CA_CRT" -keyfile "$MOK_CA_KEY" \
     -out uefi/tools/trust/mok-dev-leaf-cert.crt
 openssl x509 -in uefi/tools/trust/mok-dev-leaf-cert.crt -outform DER \

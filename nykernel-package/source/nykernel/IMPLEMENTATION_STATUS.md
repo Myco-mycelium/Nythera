@@ -9432,8 +9432,14 @@ outside that guarantee: the dev PKI under `uefi/tools/trust/` is gitignored, and
 `mok-carrier.der` inside the stub -- and therefore the UEFI disc -- even when
 the kernel bytes are identical: one `build.sh` here moved the leaf from
 `notBefore=Dec 2 07:51:40` to `07:53:22` and `mok-carrier.der` from `93bde137…`
-to `782ac6df…`, with the kernel still `17af2eed…`. `tools/live_iso_repro.sh`
-packs the discs twice, two seconds apart, and names the layer that moves.
+to `782ac6df…`, with the kernel still `17af2eed…`. That leaf is now issued over a fixed
+2020-2049 window rather than "now" (it is re-issued every build, so a clock
+date made the stub, and the UEFI disc, change on every kernel build), and the
+stub links with `CARGO_INCREMENTAL=0`: an incremental cache relinked the same
+sources to different bytes (three relinks: `9906b5d7…`, then stable across three
+attempts with the cache off), which single fixed inputs are not enough to
+prevent. `tools/live_iso_repro.sh` packs the discs twice, two seconds apart, and
+names the layer that moves.
  The `grub-mkrescue`
 route cannot be pinned that way (it drives xorriso itself) and says so when it
 is used. `check_live_iso.sh` then reads the section table back out of the

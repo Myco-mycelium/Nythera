@@ -1,6 +1,6 @@
 {
   "gate": "check_live_iso.sh",
-  "generated": "2026-12-02T07:59:11Z",
+  "generated": "2026-12-02T08:15:48Z",
   "kernel_sha256": "17af2eed8479da0edc171dc332fa63e9403396db80b1911cf4daa0727379e0ff",
   "kernel_sha256_source": "dist/nyrqis-live.kernel.sha256, the build both discs come from",
   "legs": {
@@ -16,7 +16,7 @@
       "booted_kernel_sha256": "17af2eed8479da0edc171dc332fa63e9403396db80b1911cf4daa0727379e0ff",
       "booted_kernel_source": "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)",
       "iso": "dist/nyrqis-live-uefi.iso",
-      "iso_sha256": "20bf067869f64b32b429f8d2880a5fbf2b9ea0ad6b53272af50dea2ee439d514",
+      "iso_sha256": "18b90d669d42ebf5d18e5ae7a30a47fd430c4761dd6d0d6077e30a9d9ebb05bd",
       "matches_build_digest": true,
       "verdict": "PASS"
     }
