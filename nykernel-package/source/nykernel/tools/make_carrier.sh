@@ -208,10 +208,22 @@ python3 tools/patch_carrier_negatives.py mutate-sid-serial "$CARRIER_OUT" uefi/s
 
 # neg-attrs: signed WITH signingTime attrs -- a carrier shape the
 # stub refuses before it ever reaches a key.
-echo "==> signing the neg-attrs negative carrier (WITH signingTime attrs)"
-openssl cms -sign -binary -md sha256 \
-    -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" \
-    -outform DER -out uefi/src/carrier-neg-attrs.der
+#
+# openssl writes signingTime from the CLOCK here and offers no way to pin it
+# (SOURCE_DATE_EPOCH is ignored -- measured: two signings a second apart gave
+# fe5798a7 and 6daad1b8). This fixture is part of the stub's include_bytes!,
+# so an unpinned signingTime would change the stub, and the UEFI disc, on
+# every build. It signs the kernel, so it is cached against the kernel digest
+# instead: one kernel, one fixture, and a kernel change is what re-issues it.
+NEG_ATTRS_STAMP=uefi/tools/trust/carrier-neg-attrs.kernel
+KERNEL_NOW_SHA="$(sha256sum "$KERNEL" | cut -d' ' -f1)"
+if [[ ! -s uefi/src/carrier-neg-attrs.der || "$(cat "$NEG_ATTRS_STAMP" 2>/dev/null)" != "$KERNEL_NOW_SHA" ]]; then
+    echo "==> signing the neg-attrs negative carrier (WITH signingTime attrs)"
+    openssl cms -sign -binary -md sha256 \
+        -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" \
+        -outform DER -out uefi/src/carrier-neg-attrs.der
+    printf '%s\n' "$KERNEL_NOW_SHA" > "$NEG_ATTRS_STAMP"
+fi
 
 # neg-detached: attached carrier -- the payload rides INSIDE the
 # carrier's eContent, exactly the shape the stub refuses (the stub
@@ -312,8 +324,12 @@ rm -f "$NEGWIN_DB/index"* "$NEGWIN_DB/serial"* "$NEGWIN_DB"/*.pem
 # forced onto the signer's serial: `openssl ca` reads its value for
 # the issuance in progress.
 echo "$LEAF_SERIAL_HEX" > "$NEGWIN_DB/serial"
+# Same fixed window as the MOK leaf: this certificate is re-issued on every
+# build, and a notBefore taken from the clock would change
+# dbx-neg-signer-pair.der -- another include_bytes! input -- per build.
 openssl ca -batch -config "$NEGWIN_CNF" -in "$LEAF_CSR" \
     -extfile "$NEGWIN_EXT" -extensions ext_leaf -notext \
+    -startdate 200101000000Z -enddate 491231235959Z \
     -out uefi/tools/trust/carrier-neg-rekey.crt
 openssl x509 -in uefi/tools/trust/carrier-neg-rekey.crt -outform DER \
     -out uefi/tools/trust/carrier-neg-rekey.der
