@@ -23,6 +23,11 @@
 # Usage:
 #   ./tools/make_live_iso.sh             # build the kernel, then both ISOs
 #   ./tools/make_live_iso.sh --no-build  # package the existing build
+#
+# `--no-build` packages `target/kernel.elf` exactly as it stands, so it is also
+# held to the one property this script's own build guarantees: a kernel that
+# still carries `.debug_*` sections is REFUSED (see the check below), because a
+# disc this script produced never ships one.
 #   ./tools/make_live_iso.sh --bios-only | --uefi-only
 #   ./tools/make_live_iso.sh --out /path/to/name.iso   (renames the BIOS one)
 #
@@ -80,6 +85,37 @@ if [[ "$BUILD" == "1" ]]; then
     NYKERNEL_STRIP_DEBUG=1 ./build.sh
 fi
 [[ -s target/kernel.elf ]] || { echo "FAIL: target/kernel.elf missing -- run ./build.sh or drop --no-build" >&2; exit 1; }
+
+# A `--no-build` run packages whatever `target/kernel.elf` already holds, and a
+# plain `./build.sh` leaves the kernel's `.debug_*` sections in place. Those are
+# the sections the build path above strips for a reason: no loader reads them,
+# and the discs embed this kernel once (GRUB) and TWICE on the UEFI side (the
+# stub's payload plus the attached negative carrier, which contains a copy), so
+# an unstripped kernel ships that weight three times over and puts it under the
+# carrier's signature and the recorded digest. A disc packaged that way is not a
+# disc this script produced -- it is exactly the inconsistency a stale
+# `--no-build` packaging left in `dist/` until the 2026-12-02 rebuild -- so it
+# is refused here, with both ways out named, rather than discovered in an
+# artifact later.
+if command -v readelf >/dev/null 2>&1; then
+    KERNEL_DEBUG_SECTIONS="$(readelf -S -W target/kernel.elf 2>/dev/null \
+        | awk '$3 ~ /^\.debug_/ {print $3}' | sort -u | tr '\n' ' ')"
+    if [[ -n "$KERNEL_DEBUG_SECTIONS" ]]; then
+        cat >&2 <<EOF
+FAIL: target/kernel.elf still carries debug sections (${KERNEL_DEBUG_SECTIONS% }), so
+this disc would ship an unstripped kernel -- and the UEFI disc would embed it
+twice (the stub's payload plus the attached negative carrier), under the
+carrier's signature and the recorded digest.
+    Rebuild it the way this script does, then package it unchanged:
+        NYKERNEL_STRIP_DEBUG=1 ./build.sh && ./tools/make_live_iso.sh --no-build
+    or drop --no-build and let the script build and strip the kernel itself.
+EOF
+        exit 1
+    fi
+else
+    echo "FAIL: readelf is not on PATH, so the packaged kernel's debug sections cannot be checked" >&2
+    exit 1
+fi
 
 KERNEL_SHA="$(sha256sum target/kernel.elf | cut -d' ' -f1)"
 printf '%s\n' "$KERNEL_SHA" > "dist/nyrqis-live.kernel.sha256" 2>/dev/null || {

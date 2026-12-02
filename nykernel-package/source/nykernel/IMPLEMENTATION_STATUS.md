@@ -9408,4 +9408,9 @@ negative carrier `carrier-neg-detached.der`, which by construction contains its
 own copy). The stripped kernel is a property of the BUILD, not of the format: a
 disc packaged from a plain `build.sh` with `--no-build` carries the unstripped
 image instead, as the discs replaced here did -- the digest in `dist/` is what
-settles which one an artifact holds.
+settles which one an artifact holds. `--no-build` is therefore held to the same
+property rather than trusted: the script reads the packaged kernel's section
+table and REFUSES it, naming both ways out
+(`NYKERNEL_STRIP_DEBUG=1 ./build.sh` then package again, or drop `--no-build`),
+if any `.debug_*` section is still there. A host without `readelf` is refused
+too, rather than packaging a kernel whose sections cannot be checked.
