@@ -260,8 +260,20 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "experimental dex-demo: switch and array payloads -- a packed-switch payload (one key from 0, case at pc 4), a sparse-switch payload (one key, case at pc 3) and a fill-array-data payload (one 2-byte element, 0x3412, padded to the 4-byte boundary)" \
         "each decode out of a code_item at the width its header states, and each case target lands on an instruction boundary -- OK" \
         "experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned" \
-        "a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload -- OK" \
-        "experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK -- OK" \
+        "a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload" \
+        "advance's add-int/2addr at pc 12 replaced by move-result-wide v4 refused WideRegisterPairOutOfRange, <init>'s outs_size cut to zero refused OutsSizeExceeded" \
+        "and advance(I)I's ins_size cut from two words to one refused InsSizeMismatch -- OK" \
+        "experimental dex-demo: catch handlers -- a code_item with one try over units 0..5" \
+        "a typed catch on the file's own Object type at unit 3 plus a catch-all at unit 5" \
+        "refused CatchAddressNotAligned (a catch at pc 4), TryItemOutOfBounds (a range past the code)" \
+        "and TypeIndexOutOfBounds (a catch type past the type table) -- OK" \
+        "experimental dex-demo: wide operands -- three items appended past the compiler's own file" \
+        "a nine-register invoke-static/range whose callee is stated the way a compiler states one" \
+        "(nine int words in an appended type_list, and a matching ten-character shorty whose string_ids entry is repointed at it)" \
+        "decodes with all nine registers expanded (the frame walk visits operand position eight without shifting a u8 past its width)" \
+        "sput v8, field@0 at that frame's last register decodes because sput (0x67) is one word where sput-wide (0x68)" \
+        "and shl-long v0, v3, v1 in a four-register frame refused WideRegisterPairOutOfRange for its wide FIRST source -- OK" \
+        "experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK, catch handlers OK, wide operands OK -- OK" \
         "the next 16-byte allocation answered" \
         "-- OK, a real Windows program can allocate and free its own memory through this kernel" \
         "experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true realloc=true cursor=true" \

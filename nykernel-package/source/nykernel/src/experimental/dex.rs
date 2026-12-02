@@ -107,15 +107,19 @@
 //! three inline payload forms (`packed-switch`, `sparse-switch`,
 //! `fill-array-data`) are decoded as the variable-width data they are, and the
 //! stream is then verified structurally -- every branch and switch case lands on
-//! an instruction boundary, every register operand fits the method's frame, and
-//! an `invoke-*`'s register count matches the CALLEE's prototype (parameters
-//! plus a receiver unless static). Those are claims about the file's own bytes;
+//! an instruction boundary, every register operand fits the method's frame
+//! (including the SECOND half of a wide value's register pair), an `invoke-*`'s
+//! register count matches the CALLEE's prototype (parameters plus a receiver
+//! unless static) and fits the item's own `outs_size`, and every `try_item` is
+//! resolved to the catch handler it names, whose addresses must land on
+//! instruction boundaries too. Those are claims about the file's own bytes;
 //! they do not give an opcode a meaning or execute anything.
 //!
 //! Still absent, and named rather than implied: EXECUTION of the decoded
 //! instructions (an interpreter or an AOT compiler -- a different undertaking,
-//! not a table this module forgot), try/catch handler ranges (the `try_item`
-//! array is bounded, not decoded), the MEANING of an annotation (a `VALUE_ENUM`'s field is
+//! not a table this module forgot), the ORDER and overlap of `try_item`s (each
+//! range and its handler are decoded and bounded, but the array's own ordering
+//! and non-overlap rules are not applied), the MEANING of an annotation (a `VALUE_ENUM`'s field is
 //! resolved as a field, not proven to be an enum constant; a parameter
 //! annotation's set count is not compared to a proto's parameter list), the
 //! string *pool* de-duplication rules, and ART's private
@@ -197,8 +201,10 @@ const TYPE_LIST_ENTRY: u32 = 2;
 /// `code_item`'s fixed header: registers_size, ins_size, outs_size,
 /// tries_size, debug_info_off, insns_size -- four `u2` then two `u4`.
 const CODE_ITEM_HEADER: u32 = 16;
-/// One `try_item` (start_addr, insn_count, handler_off), used only to bound the
-/// tries a code_item declares; this module does not decode handlers.
+/// One `try_item`: `start_addr`, `insn_count`, `handler_off` -- one `u4` and two
+/// `u2`. The handler itself lives in the `encoded_catch_handler_list` that
+/// follows the array, and `handler_off` is relative to that list rather than to
+/// the file.
 const TRY_ITEM_SIZE: u32 = 8;
 
 /// `annotations_directory_item`'s fixed header: `class_annotations_off` then
@@ -247,6 +253,9 @@ const VALUE_BOOLEAN: u8 = 0x1f;
 pub const ACC_NATIVE: u32 = 0x0000_0100;
 /// `ACC_ABSTRACT`: a method declared but not implemented, so again no code.
 pub const ACC_ABSTRACT: u32 = 0x0000_0400;
+/// `ACC_STATIC`: the method takes no receiver, which is the difference between
+/// a prototype's parameter words and its `ins_size`.
+pub const ACC_STATIC: u32 = 0x0000_0008;
 
 use alloc::vec::Vec;
 
@@ -534,6 +543,38 @@ pub enum DexError {
     /// against, so this is the rule `code_item` states as `ins_size <=
     /// registers_size` applied one level down, to the code units themselves.
     RegisterOutOfRange,
+    /// A wide (64-bit) operand whose register PAIR leaves the frame. A wide
+    /// value occupies `vX` and `vX + 1`, so a pair starting at the frame's last
+    /// register names a register the method does not have -- a claim the bound
+    /// above cannot see, because the register it reads is itself inside the
+    /// frame. [`wide_operand_mask`] is the opcode table this rule is applied
+    /// through.
+    WideRegisterPairOutOfRange,
+    /// A `code_item` whose `outs_size` is smaller than the register words one of
+    /// its `invoke-*` instructions passes. `outs_size` is the outgoing argument
+    /// space the item declares, so an invoke requiring more names a window the
+    /// method never reserved.
+    OutsSizeExceeded,
+    /// An `encoded_method` whose `code_item.ins_size` disagrees with the words
+    /// its OWN prototype takes: one per parameter (two for `long`/`double`) plus
+    /// the receiver unless the method is static. `ins_size` is the incoming
+    /// argument window at the top of the frame, and the file states both halves
+    /// of the claim -- the prototype in `proto_ids` and the window in the item
+    /// -- so a body that reads arguments it was never passed is refused rather
+    /// than run.
+    InsSizeMismatch,
+    /// A `try_item` whose `start_addr + insn_count` leaves the item's code: the
+    /// range names instructions the method does not have.
+    TryItemOutOfBounds,
+    /// A `try_item.handler_off`, or a handler or catch address it leads to, that
+    /// is outside the item: an offset no `encoded_catch_handler` in the list
+    /// starts at, a list its own counts run past the end of the file, or a catch
+    /// address at/past `insns_size`.
+    CatchHandlerOutOfBounds,
+    /// A catch address inside the code but not on an instruction boundary --
+    /// the rule a branch target is held to, for the same reason: entering a
+    /// handler in the middle of a multi-unit instruction executes half of it.
+    CatchAddressNotAligned,
     /// An `invoke-*` whose encoded register count does not fit the CALLEE's
     /// prototype: one register per parameter, plus the receiver unless the
     /// invoke is static. The target is resolved through `method_ids`, so this
@@ -1591,13 +1632,21 @@ fn class_members(
             // rule arrived: it corrupted the index and the flags together, and
             // the flags check answered first with a different, true-but-less-
             // useful refusal.)
-            method_id(data, index)?;
+            let method = method_id(data, index)?;
             let declared_no_code = access_flags & (ACC_NATIVE | ACC_ABSTRACT) != 0;
             if declared_no_code != (code_off == 0) {
                 return Err(DexError::MethodCodeMismatch);
             }
             if code_off != 0 {
-                code_item(data, code_off)?;
+                let item = code_item(data, code_off)?;
+                // The item's `ins_size` is the incoming argument window, and the
+                // method's OWN prototype says how many words that must be. The
+                // file states both halves -- the signature in `proto_ids` and
+                // the window in the item -- so they are compared rather than
+                // each trusted on its own.
+                if item.ins_size as u32 != incoming_words(data, &method, access_flags)? {
+                    return Err(DexError::InsSizeMismatch);
+                }
             }
             members.push(ClassMember {
                 index,
@@ -1626,6 +1675,37 @@ fn member_uleb(data: &[u8], cursor: &mut usize) -> Result<u32, DexError> {
         return Err(DexError::ClassDataTruncated);
     }
     read_uleb128(data, cursor)
+}
+
+/// The register words a caller passes a method: one per parameter (two for
+/// `long` and `double`) plus the receiver unless the method is static. This is
+/// what `code_item.ins_size` counts, and it is derived from the method's own
+/// prototype rather than from the item, so the two are independent statements
+/// about the same window.
+fn incoming_words(
+    data: &[u8],
+    method: &MethodId,
+    access_flags: u32,
+) -> Result<u32, DexError> {
+    let proto = proto_id(data, method.proto_idx)?;
+    let mut words = 0u32;
+    for parameter in type_list(data, proto.parameters_off)? {
+        words += descriptor_words(type_descriptor(data, parameter)?);
+    }
+    if access_flags & ACC_STATIC == 0 {
+        words += 1;
+    }
+    Ok(words)
+}
+
+/// How many registers a value of this descriptor occupies. `long` and `double`
+/// are the format's two-word types; an object reference and every other
+/// primitive is one word.
+fn descriptor_words(descriptor: &[u8]) -> u32 {
+    match descriptor {
+        b"J" | b"D" => 2,
+        _ => 1,
+    }
 }
 
 /// How many entries [`table_order`] checked in each of the five id tables.
@@ -2011,6 +2091,48 @@ pub struct CodeItem {
     pub tries_size: u16,
     pub debug_info_off: u32,
     pub insns: Vec<u16>,
+    /// The `try_item` array, each range resolved to the handler it names. Empty
+    /// for the common item that declares no tries.
+    pub tries: Vec<TryItem>,
+}
+
+/// One guarded range: the code it covers and the handler it jumps to.
+///
+/// Both the range and the handler's addresses are CODE-UNIT addresses inside
+/// the item's own `insns_size`, not file offsets -- the format states them
+/// relative to the start of the code, which is why they are checked against the
+/// instruction stream rather than against the file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TryItem {
+    pub start_addr: u32,
+    pub insn_count: u16,
+    pub handler: CatchHandler,
+}
+
+/// One entry of a `code_item`'s `encoded_catch_handler_list`, resolved: the
+/// typed catches in the order the file lists them, and the `catch_all` address
+/// when the handler has one.
+///
+/// The format's `size` field is a SIGNED LEB128: positive means "this many
+/// typed catches and no catch-all", while zero or negative means "`abs(size)`
+/// typed catches AND a catch-all". That sign is the whole reason the field is a
+/// SLEB128, so it is decoded as one rather than as a count with a trailing
+/// flag -- a reader that took the byte as a count would read a catch-all
+/// handler's `-1` as 127 catches and run off the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchHandler {
+    pub catches: Vec<Catch>,
+    /// The address everything not matched by a typed catch goes to, or `None`
+    /// when the handler has no catch-all.
+    pub catch_all: Option<u32>,
+}
+
+/// One typed catch: the exception type it names and the address it starts at.
+/// The type index is resolved through `type_ids` before this is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Catch {
+    pub type_idx: u32,
+    pub addr: u32,
 }
 
 /// Reads the `code_item` at `off`, bounding every array it declares against the
@@ -2020,8 +2142,10 @@ pub struct CodeItem {
 /// format's "no code item", and a caller asking for one at zero is asking for
 /// something that does not exist. The try-item array is padded to a 4-byte
 /// boundary when it follows an odd number of code units, which is part of the
-/// layout (and part of the bound) even though this module does not decode
-/// handlers.
+/// layout and part of the bound. Each `try_item` is then resolved to the
+/// `encoded_catch_handler` its `handler_off` names, so a range that leaves the
+/// code, an offset no handler starts at, or a catch address past `insns_size`
+/// is refused here rather than reported as a number.
 pub fn code_item(data: &[u8], off: u32) -> Result<CodeItem, DexError> {
     if off == 0 {
         return Err(DexError::CodeItemOutOfBounds);
@@ -2041,9 +2165,9 @@ pub fn code_item(data: &[u8], off: u32) -> Result<CodeItem, DexError> {
         .checked_add(CODE_ITEM_HEADER as u64)
         .and_then(|v| v.checked_add(insns_size as u64 * 2))
         .ok_or(DexError::CodeItemTruncated)?;
+    let padding = if insns_size % 2 == 1 { 2u64 } else { 0 };
     let mut end = insns_end;
     if tries_size != 0 {
-        let padding = if insns_size % 2 == 1 { 2u64 } else { 0 };
         end = end
             .checked_add(padding)
             .and_then(|v| v.checked_add(tries_size as u64 * TRY_ITEM_SIZE as u64))
@@ -2066,6 +2190,49 @@ pub fn code_item(data: &[u8], off: u32) -> Result<CodeItem, DexError> {
         let at = start + CODE_ITEM_HEADER as usize + i as usize * 2;
         insns.push(read_u16(data, at).ok_or(DexError::CodeItemTruncated)?);
     }
+    // The try array and the handler list are the item's last two parts: the
+    // array is fixed-size and follows the code units at the format's 4-byte
+    // boundary, and the handler list follows the array with NO length field of
+    // its own -- its extent is whatever its own counts say. `end` above already
+    // bounded the array against the file; the list is bounded by
+    // `catch_handler_list`, and a `handler_off` is resolved against the list
+    // rather than dereferenced as a file offset.
+    let mut tries = Vec::with_capacity(tries_size as usize);
+    if tries_size != 0 {
+        let tries_at = (insns_end + padding) as usize;
+        let handlers = catch_handler_list(data, end as usize)?;
+        for index in 0..tries_size as usize {
+            let at = tries_at + index * TRY_ITEM_SIZE as usize;
+            let start_addr = read_u32(data, at).ok_or(DexError::CodeItemTruncated)?;
+            let insn_count = read_u16(data, at + 4).ok_or(DexError::CodeItemTruncated)?;
+            let handler_off = read_u16(data, at + 6).ok_or(DexError::CodeItemTruncated)?;
+            // The range must name code the item has. The end is EXCLUSIVE, so a
+            // range ending exactly at `insns_size` is the last legal one.
+            if start_addr as u64 + insn_count as u64 > insns_size as u64 {
+                return Err(DexError::TryItemOutOfBounds);
+            }
+            let handler = handlers
+                .iter()
+                .find(|(offset, _)| *offset == handler_off as usize)
+                .map(|(_, handler)| handler.clone())
+                .ok_or(DexError::CatchHandlerOutOfBounds)?;
+            for addr in handler
+                .catches
+                .iter()
+                .map(|catch| catch.addr)
+                .chain(handler.catch_all)
+            {
+                if addr as u64 >= insns_size as u64 {
+                    return Err(DexError::CatchHandlerOutOfBounds);
+                }
+            }
+            tries.push(TryItem {
+                start_addr,
+                insn_count,
+                handler,
+            });
+        }
+    }
     Ok(CodeItem {
         registers_size,
         ins_size,
@@ -2073,7 +2240,64 @@ pub fn code_item(data: &[u8], off: u32) -> Result<CodeItem, DexError> {
         tries_size,
         debug_info_off,
         insns,
+        tries,
     })
+}
+
+/// Reads a `code_item`'s `encoded_catch_handler_list` at `at`, returning each
+/// handler with the offset (from the list's first byte) that a `try_item`'s
+/// `handler_off` names.
+///
+/// The list is a ULEB128 count then that many `encoded_catch_handler`s, and each
+/// handler's `size` is a SIGNED LEB128 -- see [`CatchHandler`] for why the sign
+/// is load-bearing. Every catch's type index is resolved through
+/// [`type_descriptor`], because a catch names the exception it catches; whether
+/// that type is a THROWABLE is a class-hierarchy question this module does not
+/// answer, since it reads one file and not a class loader.
+///
+/// A byte that is present but encoded over-long is `BadUleb128` (which is this
+/// module's error for both LEB128 forms, the encoding being wrong), where a list
+/// its own counts run past the end of the file is `CatchHandlerOutOfBounds` (the
+/// item is short).
+fn catch_handler_list(data: &[u8], at: usize) -> Result<Vec<(usize, CatchHandler)>, DexError> {
+    // An item whose `tries_size` is non-zero must carry the list; one that ends
+    // with the try array is short, not badly encoded, so that is answered here
+    // rather than as the `BadUleb128` a missing count byte would otherwise give.
+    if at >= data.len() {
+        return Err(DexError::CatchHandlerOutOfBounds);
+    }
+    let mut cursor = at;
+    let count = read_uleb128(data, &mut cursor)?;
+    // Every handler is at least the one byte its own size occupies.
+    if count as u64 > data.len().saturating_sub(cursor) as u64 {
+        return Err(DexError::CatchHandlerOutOfBounds);
+    }
+    let mut handlers = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        // `cursor` only advances from `at`, and every read it makes is bounded,
+        // so this is the handler's offset from the list's first byte.
+        let offset = cursor - at;
+        let size = read_sleb128(data, &mut cursor)?;
+        let typed = size.unsigned_abs();
+        // Each typed catch is two ULEB128s, so at least two bytes.
+        if typed as u64 * 2 > data.len().saturating_sub(cursor) as u64 {
+            return Err(DexError::CatchHandlerOutOfBounds);
+        }
+        let mut catches = Vec::with_capacity(typed as usize);
+        for _ in 0..typed {
+            let type_idx = read_uleb128(data, &mut cursor)?;
+            type_descriptor(data, type_idx)?;
+            let addr = read_uleb128(data, &mut cursor)?;
+            catches.push(Catch { type_idx, addr });
+        }
+        let catch_all = if size <= 0 {
+            Some(read_uleb128(data, &mut cursor)?)
+        } else {
+            None
+        };
+        handlers.push((offset, CatchHandler { catches, catch_all }));
+    }
+    Ok(handlers)
 }
 
 /// The three payload pseudo-opcodes: a `code_item`'s instruction stream may
@@ -2234,6 +2458,9 @@ pub struct DecodedCode {
     /// How many payload pseudo-instructions the stream carries (each one is
     /// also an `Instruction` entry, so the stream stays addressable by pc).
     pub payloads: u32,
+    /// The item's `try_item` array, each range already resolved to the handler
+    /// it names and each handler address checked against the decoded stream.
+    pub tries: Vec<TryItem>,
 }
 
 /// The operand layout an opcode uses, as the format defines it. The variants are
@@ -2330,12 +2557,15 @@ fn opcode_index_space(opcode: u8) -> IndexSpace {
 ///
 /// Every code unit is assigned to exactly one instruction (the format fixes
 /// each opcode's length), so the returned stream's `pc`/`len` pairs tile
-/// `insns_size` with no gap and no overlap. On that tiling it checks the three
-/// claims the format makes about operands:
+/// `insns_size` with no gap and no overlap. On that tiling it checks the claims
+/// the format makes about operands:
 ///
 /// - **Registers fit the frame.** Every register operand is below
 ///   `registers_size`; a `3rc` range is expanded register by register, so a
-///   range whose last element leaves the frame is refused too.
+///   range whose last element leaves the frame is refused too. A WIDE operand
+///   is held one register further: it occupies `vX` and `vX + 1`, so its index
+///   must leave room for the second half -- a bound the per-register check
+///   cannot see on its own, because the register it reads is inside the frame.
 /// - **Branches land on instruction boundaries.** A relative branch resolves
 ///   against its own `pc`, a switch case is absolute, and every target must be
 ///   a `pc` an instruction (not a payload) starts at. A target inside a
@@ -2347,6 +2577,15 @@ fn opcode_index_space(opcode: u8) -> IndexSpace {
 ///   through `method_ids`, so an arity claim is answered by the file's own
 ///   tables. `filled-new-array` carries a count of elements, not arguments, and
 ///   is not held to this rule.
+/// - **Invokes fit `outs_size`.** The item's `outs_size` is the outgoing
+///   argument window the method reserves, so the widest `invoke-*` in the body
+///   must fit it. (`filled-new-array` is not an invocation -- it allocates and
+///   fills an array in place -- so its register list is not counted here.)
+/// - **Catch addresses are instruction boundaries.** A `try_item`'s handler is
+///   entered by exception dispatch rather than by a branch instruction, but the
+///   rule is the same one: each catch and catch-all address must be an
+///   instruction start INSIDE the code, never a payload and never the middle of
+///   a multi-unit instruction.
 ///
 /// The inline payloads are decoded as typed instructions -- `packed-switch`,
 /// `sparse-switch` and `fill-array-data` -- because their widths are stated by
@@ -2357,14 +2596,15 @@ fn opcode_index_space(opcode: u8) -> IndexSpace {
 ///
 /// What it does NOT do: assign a semantic meaning to an opcode (this is still a
 /// reader and a structural verifier, not an interpreter), prove a method's
-/// result type, or check a `try_item`'s handler addresses -- handlers are not
-/// decoded yet. Those are named in the module doc rather than implied here.
+/// result type, or apply the ordering and non-overlap rules to the try array.
+/// Those are named in the module doc rather than implied here.
 pub fn decode(data: &[u8], off: u32) -> Result<DecodedCode, DexError> {
     let item = code_item(data, off)?;
     let words = &item.insns;
     let mut instructions: Vec<DecodedInstruction> = Vec::new();
     let mut pc = 0usize;
     let mut previous_opcode: Option<u8> = None;
+    let mut outs_used = 0u32;
 
     while pc < words.len() {
         let unit = words[pc];
@@ -2394,19 +2634,35 @@ pub fn decode(data: &[u8], off: u32) -> Result<DecodedCode, DexError> {
             continue;
         }
 
+        let opcode = (unit & 0xff) as u8;
+        // The frame rule is applied by `decode_instruction`, once per
+        // instruction, so it cannot be skipped for a format added later.
         let (instruction, len) = decode_instruction(data, words, pc, item.registers_size)?;
-        for &register in instruction_registers(&instruction) {
-            if register >= item.registers_size {
-                return Err(DexError::RegisterOutOfRange);
-            }
+        // The outgoing argument window is what an `invoke-*` writes its
+        // registers into, so the widest one in the method is what `outs_size`
+        // must cover. This is tracked here rather than in the opcode table
+        // because it is a property of the STREAM (the maximum over its
+        // instructions), not of any one instruction.
+        if let Instruction::Invoke { registers, .. }
+        | Instruction::InvokeCustom { registers, .. }
+        | Instruction::InvokePolymorphic { registers, .. } = &instruction
+        {
+            outs_used = outs_used.max(registers.len() as u32);
         }
-        previous_opcode = Some((unit & 0xff) as u8);
+        previous_opcode = Some(opcode);
         instructions.push(DecodedInstruction {
             pc: pc as u32,
             len: len as u32,
             instruction,
         });
         pc += len;
+    }
+
+    // The widest invoke must fit the window the item declares. Checked before the
+    // boundary walk below, because it is a claim about the FRAME (the item's own
+    // header) rather than about the tiling.
+    if outs_used > item.outs_size as u32 {
+        return Err(DexError::OutsSizeExceeded);
     }
 
     // Boundaries are known only once the whole stream is decoded, so targets are
@@ -2465,6 +2721,25 @@ pub fn decode(data: &[u8], off: u32) -> Result<DecodedCode, DexError> {
         }
     }
 
+    // A handler is entered by the VM's exception dispatch, but the rule it is
+    // held to is a branch's: the address must name an instruction, because
+    // resuming in the middle of a multi-unit instruction executes half of one.
+    // The bound itself is already `code_item`'s (every handler address it
+    // returns is below `insns_size`), so only the boundary is left to ask here.
+    for try_item in &item.tries {
+        for addr in try_item
+            .handler
+            .catches
+            .iter()
+            .map(|catch| catch.addr)
+            .chain(try_item.handler.catch_all)
+        {
+            if starts.binary_search(&addr).is_err() {
+                return Err(DexError::CatchAddressNotAligned);
+            }
+        }
+    }
+
     let payloads = payload_starts.len() as u32;
     Ok(DecodedCode {
         registers_size: item.registers_size,
@@ -2472,6 +2747,7 @@ pub fn decode(data: &[u8], off: u32) -> Result<DecodedCode, DexError> {
         outs_size: item.outs_size,
         instructions,
         payloads,
+        tries: item.tries,
     })
 }
 
@@ -2527,6 +2803,90 @@ fn instruction_registers(instruction: &Instruction) -> &[u16] {
         | Instruction::SparseSwitch(_)
         | Instruction::FillArray(_) => &[],
     }
+}
+
+/// Which of an instruction's register operands hold a 64-bit value, as a bitmask
+/// over the operands in the order the instruction names them (`A`, then `B`,
+/// then `C`).
+///
+/// Width is a property of the OPCODE, not of the format: `12x` is used by both
+/// `move` (two 32-bit registers) and `move-wide` (two 64-bit ones), and the
+/// conversions mix widths inside one instruction (`int-to-long` reads a 32-bit
+/// register and writes a 64-bit pair). This is the format's opcode table reduced
+/// to the one fact the frame check needs: a wide operand occupies `vX` and
+/// `vX + 1`, so its register index must leave room for the second one.
+///
+/// The ranges are written so the exceptions are visible rather than implied:
+/// `shl-long` shifts a long by an INT -- both inputs are pairs, the shift count
+/// is not -- and a `cmp` result is an int while its two inputs are wide.
+fn wide_operand_mask(opcode: u8) -> u8 {
+    match opcode {
+        // move-wide (12x), /from16 (22x) and /16 (32x): both registers.
+        0x04..=0x06 => 0b011,
+        // move-result-wide and return-wide (11x).
+        0x0b | 0x10 => 0b001,
+        // const-wide/16 (21s), /32 (31i), const-wide (51l), /high16 (21h).
+        0x16..=0x19 => 0b001,
+        // cmpl-double, cmpg-double and cmp-long (23x): the two INPUTS are wide,
+        // the int result is not.
+        0x2f..=0x31 => 0b110,
+        // aget-wide and aput-wide (23x): the value, not the array nor the index.
+        0x45 | 0x4c => 0b001,
+        // iget-wide and iput-wide (22c): the value, not the object.
+        0x53 | 0x5a => 0b001,
+        // sget-wide and sput-wide (21c). The pair is the value, never the
+        // index; `sget-short` (0x66) and plain `sput` (0x67) are neighbours in
+        // the same table and are ONE word each.
+        0x61 | 0x68 => 0b001,
+        // neg-long, not-long, neg-double (12x).
+        0x7d | 0x7e | 0x80 => 0b011,
+        // The conversions, wide on exactly the side their name says.
+        0x86 | 0x8b => 0b011,           // long-to-double, double-to-long
+        0x81 | 0x83 | 0x88 | 0x89 => 0b001, // int/float -> long/double
+        0x84 | 0x85 | 0x8a | 0x8c => 0b010, // long/double -> int/float
+        // Long and double arithmetic (23x): result and both inputs.
+        0x9b..=0xa2 | 0xab..=0xaf => 0b111,
+        // shl-long/shr-long/ushr-long (23x): a long result and a long first
+        // source, but an int (`C`) shift count -- the one arithmetic family
+        // whose second source is not a pair.
+        0xa3..=0xa5 => 0b011,
+        // The same split in the two-register (`/2addr`) forms.
+        0xbb..=0xc2 | 0xcb..=0xcf => 0b011,
+        0xc3..=0xc5 => 0b001,
+        _ => 0,
+    }
+}
+
+/// Holds every register operand of `instruction` to the method's frame: each one
+/// below `registers_size`, and the second half of a wide value below it too.
+///
+/// This is the one place the frame rule lives, so no format can forget it and the
+/// wide rule cannot drift from the per-register one.
+fn check_frame(
+    opcode: u8,
+    instruction: &Instruction,
+    registers_size: u16,
+) -> Result<(), DexError> {
+    let wide = wide_operand_mask(opcode);
+    for (position, &register) in instruction_registers(instruction).iter().enumerate() {
+        if register >= registers_size {
+            return Err(DexError::RegisterOutOfRange);
+        }
+        // A `3rc`/`4rcc` range is expanded register by register, so `position`
+        // runs to 255 there: past the three bits the mask has, and past a `u8`'s
+        // shift width (`1u8 << 8` traps in a debug build and wraps to `1` in a
+        // release one, which would call operand eight wide and refuse a legal
+        // range). No range form carries a wide operand -- every one is an
+        // invoke, an invoke-custom or a fill-array, all of them words -- so the
+        // `position < 3` guard costs no rule and keeps the shift in range.
+        if position < 3
+            && wide & (1u8 << position) != 0
+            && register as u32 + 1 >= registers_size as u32
+        {
+            return Err(DexError::WideRegisterPairOutOfRange);
+        }
+    }
+    Ok(())
 }
 
 /// Reads one payload starting at `pc`. The caller has already checked alignment
@@ -2975,11 +3335,7 @@ fn decode_instruction(
 
     // The frame is the one fact every register operand is held to; doing it here
     // means no format can forget it.
-    for &register in instruction_registers(&instruction) {
-        if register >= registers_size {
-            return Err(DexError::RegisterOutOfRange);
-        }
-    }
+    check_frame(opcode, &instruction, registers_size)?;
     Ok((instruction, len))
 }
 

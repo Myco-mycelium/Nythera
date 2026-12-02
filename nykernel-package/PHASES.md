@@ -1406,6 +1406,73 @@ copies of the compiler's file with their targets read out of its header; the
 demo asserts its composed signatures, its 6-position/2-local debug stream and
 d8's own build-record string; and the gate pins the two new sentences.
 
+**2026-12-01: the instruction decoder's frame gaps, and the try array.** The
+decoder added on 2026-11-29 assigned every code unit to an instruction and
+checked branch targets, register bounds and invoke arity -- but three claims the
+format makes were still unanswered, and one whole section was still a number:
+
+- **A wide operand is a register PAIR.** `const-wide/16 v4` in a 5-register
+  frame names `v5`, which does not exist, and `v4 < registers_size` cannot see
+  it. Width is a property of the OPCODE (12x is both `move` and `move-wide`; the
+  conversions read one width and write another; `shl-long` shifts a long by an
+  int, so both of its inputs are pairs and its shift count is not), so the rule
+  is applied through an opcode mask written as ranges with
+  the exceptions spelled out, and one helper (`check_frame`) holds every operand
+  to both bounds so the two rules cannot drift apart.
+- **`outs_size` bounds the invokes.** It was parsed, copied into `CodeItem` and
+  compared with nothing. The widest `invoke-*` in the stream must fit the window
+  the item declares; `filled-new-array` is deliberately not counted, because it
+  fills an array in place rather than calling a method.
+- **`ins_size` is answered by the METHOD.** The item was held to
+  `ins_size <= registers_size` and to nothing else, so a body could declare an
+  argument window its own prototype contradicts. The check cannot live in
+  `code_item` -- a code_item does not know which method it belongs to -- so it
+  went into `class_members`, where the `method_id` and its proto are already
+  resolved: one word per parameter, TWO for `long`/`double`, plus the receiver
+  unless static. The compiler's own file is why the WORD count matters: d8 emits
+  `<init>(J)V` with `ins_size == 3` (the long's two words plus `this`), which a
+  reader counting parameters would refuse on a file that is correct.
+
+Then `code_item` stopped treating its try array as a bound. It reads the
+`try_item` array at the format's 4-byte boundary, bounds each range by
+`insns_size`, and resolves `handler_off` against the `encoded_catch_handler_list`
+that follows -- the offset is relative to that LIST, not to the file. A
+handler's size is a SIGNED LEB128: positive is "this many typed catches, no
+catch-all", zero or negative is "`abs(size)` typed catches AND a catch-all", so
+the sign decides whether one more ULEB128 follows. Every catch type resolves
+through `type_ids`; every address is bounded by `insns_size` there and held to an
+INSTRUCTION BOUNDARY by `decode`, where the tiling is known -- a handler entered
+in the middle of a multi-unit instruction executes half of one, the same error a
+branch into an operand is. `DecodedCode` carries the resolved `tries`.
+
+Three controls run on copies of the compiler's file (`move-result-wide v4` over
+advance()'s `add-int/2addr` at pc 12 -> `WideRegisterPairOutOfRange`; `<init>`'s
+`outs_size` cut to zero -> `OutsSizeExceeded`; advance(I)I's `ins_size` cut from
+two to one, which still fits the frame, so only the proto can answer it ->
+`InsSizeMismatch`). The first version of the wide control patched pc 16, which is
+the second unit of the `iget` at pc 15: the gate said so by decoding the file
+cleanly, which is what a permanent control is for. The try/catch proofs cannot
+come from that file -- `Beacon.java` has no `try` and all four code items declare
+`tries_size == 0` -- so a six-unit item with one try, a typed catch and a
+catch-all is appended PAST the file's last byte, and five controls require
+`CatchAddressNotAligned`, `TryItemOutOfBounds`, `CatchHandlerOutOfBounds` (twice)
+and `TypeIndexOutOfBounds`. Still absent and named: the try array's ordering and
+non-overlap rules, and whether a catch type is a Throwable.
+
+Reviewing that width table found three of its own claims wrong: `sput` (0x67) is
+one word where `sput-wide` (0x68) is the pair beside it, `shl-long`'s first
+source is a pair (only its shift count is not), and the mask was tested with a
+`u8` shift at an operand position a `3rc` range can push to 255 -- a trap in a
+debug build, a wrap to bit 0 in a release one that would have called operand
+eight wide. The walk is bounded to the mask's three bits, the two opcode entries
+are the format's, and the frame rule is applied once, in `decode_instruction`,
+where every format passes through; a `wide operands` control proves a
+nine-register `invoke-static/range` (its callee lengthened to nine int words the
+way a compiler states one -- a repointed `parameters_off` and a matching
+shorty -- so the arity check passes and the frame walk is what sees all nine
+registers), a
+one-word `sput` at a frame's last register and `shl-long`'s wide first source.
+
 ## Phase 7 -- GPU / graphics kernel path ⬜
 
 NPS-001 §3 names the GPU command submission path as the one deliberate

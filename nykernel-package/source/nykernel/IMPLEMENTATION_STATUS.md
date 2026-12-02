@@ -2994,11 +2994,15 @@ The pre-existing list continues unchanged:
   resolves every stored index against the table it names, and now DECODES
   each method's `code_item` into typed instructions, verifying that every
   branch and switch target lands on an instruction boundary, every register
-  operand fits the frame and every `invoke-*`'s register count matches its
-  callee's prototype. It still does not INTERPRET or AOT-compile those
-  instructions (no ART/Dalvik execution semantics), decode try/catch
-  handlers, or unwrap an APK (ZIP) container -- this parser handles a
-  standalone `.dex` file, not one extracted from a real `.apk`
+  operand fits the frame (a wide value's second register too), every
+  `invoke-*`'s register count matches its callee's prototype and fits the
+  item's `outs_size`, the item's `ins_size` matches the method's own
+  prototype, and every `try_item` is resolved to its catch handler with each
+  catch address on an instruction boundary. It still does not INTERPRET or
+  AOT-compile those instructions (no ART/Dalvik execution semantics), apply
+  the try array's ordering/non-overlap rules, or unwrap an APK (ZIP)
+  container -- this parser handles a standalone `.dex` file, not one
+  extracted from a real `.apk`
 - Preemptive (timer-driven) ring-3 task switching -- once listed here
   as an open gap ("the round-robin now handles three tasks (E, F, G),
   but is still cooperative-only: a ring-3 task must itself `int 0x81`
@@ -9245,6 +9249,93 @@ Two of those are the same reason stated twice: the container checks are about
 the SHAPE of tables, and a file can hold every table in order while an entry in
 one names the wrong KIND of thing in another.
 
+**The decoder's own frame gaps, and its try array.** `decode` checked each
+register operand against `registers_size` and stopped there, which left three
+claims the format makes unanswered:
+
+- **A wide operand is a PAIR.** A 64-bit value occupies `vX` and `vX + 1`, so
+  `const-wide/16 v4` in a 5-register frame names `v5`, which does not exist --
+  and a check that only asks `v4 < 5` cannot see it. Width is a property of the
+  OPCODE rather than of the format (`12x` is `move` and also `move-wide`; the
+  conversions read one width and write another; `shl-long` takes a long and an
+  int), so the rule is applied through an opcode mask written as ranges with the
+  exceptions spelled out. One helper (`check_frame`) now holds every register
+  operand to both bounds, which is also what keeps the two rules from drifting.
+- **`outs_size` bounds the invokes.** The item's `outs_size` is the outgoing
+  argument window, and it was parsed, copied into `CodeItem` and compared with
+  nothing. The widest `invoke-*` in the stream must fit it. `filled-new-array`
+  is deliberately not counted: it allocates and fills an array in place rather
+  than calling a method, so it uses no outgoing window.
+- **`ins_size` is answered by the METHOD, not the item.** `ins_size` was held to
+  `registers_size` and to nothing else, so a body could declare an argument
+  window its own prototype contradicts. The check cannot live in `code_item` --
+  a code_item does not know which method it belongs to -- so it sits in
+  `class_members`, where the `method_id` (and through it the proto) is already
+  resolved: one word per parameter, TWO for `long` and `double`, plus the
+  receiver unless static. The compiler's own file is the reason the word count
+  matters rather than the parameter count: d8 emits `<init>(J)V` with
+  `ins_size == 3` (the long's two words plus `this`), which a reader counting
+  parameters would refuse on a file that is correct.
+
+Then the try array stopped being a number. `code_item` reads the `try_item`
+array at the format's 4-byte boundary, bounds each range by `insns_size`, and
+resolves the `handler_off` that follows -- against the
+`encoded_catch_handler_list`, because the offset is relative to that list and
+NOT to the file. A handler's size is a SIGNED LEB128: positive is "this many
+typed catches, no catch-all", zero or negative is "`abs(size)` typed catches AND
+a catch-all", so the sign decides whether one more ULEB128 follows. Every catch
+type is resolved through `type_ids`, and every catch and catch-all address is
+bounded by `insns_size` there and then held to an INSTRUCTION BOUNDARY by
+`decode`, where the tiling is known: a handler entered in the middle of a
+multi-unit instruction would execute half of one, which is the same error a
+branch into an operand is. `DecodedCode` carries the resolved `tries` so a
+caller gets the handlers rather than a count.
+
+**The controls, and one honest limit.** Three run on copies of the compiler's
+own file -- `move-result-wide v4` written over advance()'s `add-int/2addr` at
+pc 12, a 1-unit instruction replaced by a 1-unit instruction so the tiling is
+unchanged and only the pair is new (`WideRegisterPairOutOfRange`); the first
+version of this control patched pc 16, which is the second unit of the `iget`
+at pc 15, and the boot said so by decoding cleanly -- `<init>`'s `outs_size` cut
+from its one word to
+zero (`OutsSizeExceeded`), and advance(I)I's `ins_size` cut from two to one,
+which still fits its 5-register frame and so can only be refused by the proto
+(`InsSizeMismatch`). The try/catch proofs cannot come from that file: its source
+(`tools/dex-origin/Beacon.java`) has no `try`, and all four of its code items
+declare `tries_size == 0`. A six-unit item is therefore built and appended PAST
+the file's last byte -- one try over units 0..5, a typed catch on the file's own
+`Ljava/lang/Object;` entry at unit 3, a catch-all at unit 5, and a 2-unit
+`const/16` at pc 3 so pc 4 is a unit no instruction starts at. Five controls
+require `CatchAddressNotAligned` (a catch at pc 4), `TryItemOutOfBounds` (a
+range past the code), `CatchHandlerOutOfBounds` (a `handler_off` no handler
+starts at, and a catch address one past the last unit) and
+`TypeIndexOutOfBounds` (a catch type past the type table).
+
+**What a review of that table changed.** Three things, all in how the frame rule
+was applied: `sput` (0x67) is ONE word -- `sput-wide` (0x68) is the pair beside
+it, and the mask had marked the wrong neighbour, so a legal one-word store at a
+frame's last register was refused; `shl-long`'s FIRST source is a pair (only its
+shift count is not); and the frame walk visits one operand position per register,
+so a `3rc` range of nine asked a `u8` for bit 8 -- a trap in a debug build, a
+wrap to bit 0 in a release one, which would have called operand eight wide and
+refused a range that is legal. The walk is now bounded to the three bits the
+table has, the `sput`/`sput-wide` and `shl-long` entries are the format's, and
+the frame rule is applied ONCE, in `decode_instruction`, where every format
+passes through. One more control, `wide operands`, pins all three on items
+appended past the compiler's file: a nine-register `invoke-static/range` -- whose
+callee is given nine int words the way a compiler states one (a real proto's
+`parameters_off` repointed at an appended `type_list`, and its shorty's
+`string_ids` entry at a ten-character shorty, since `proto_id` holds the two to
+each other), so the arity check passes and the FRAME walk is what sees all nine
+registers -- decodes with all nine expanded, `sput v8, field@0` at
+that frame's last register decodes, and `shl-long v0, v3, v1` in a four-register
+frame is refused `WideRegisterPairOutOfRange` for its wide FIRST source.
+
+Still absent and named: the try array's ordering and non-overlap rules (each
+range and handler is decoded and bounded, but the array's own order is not
+applied), and whether a catch type is a THROWABLE -- a class-hierarchy question
+one file cannot answer.
+
 Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
 
 ```
@@ -9252,8 +9343,10 @@ Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
   experimental dex-demo: resolution refusals -- on the compiler's own file, a superclass naming type 0 (the int) refused SuperclassNotAClass, an interface list pointing at the int parameter list refused InterfaceNotAClass, advance(I)I's parameter turned into void while its shorty still reads II refused ProtoParameterNotAType, the virtual method count cut to one so stamp() is named but undeclared refused MethodNotDeclaredByItsClass, the last type_ids entry pointed at string 21 past the pool refused StringIndexOutOfBounds, and the I string rewritten to H (one unit, still sorted, no longer a type) refused TypeNotAType -- OK
   experimental dex-demo: instruction decoding -- the compiler's file's 4 code_item(s) decode to 20 typed instruction(s) over 32 code unit(s); advance(I)I's 18 units tile into 12 instructions with if-ge at pc 2 branching to pc 10 and goto at pc 9 branching to pc 2, every register operand inside its 5-register frame and both invoke sites matching their callees' prototypes -- OK
   experimental dex-demo: switch and array payloads -- a packed-switch payload (one key from 0, case at pc 4), a sparse-switch payload (one key, case at pc 3) and a fill-array-data payload (one 2-byte element, 0x3412, padded to the 4-byte boundary) each decode out of a code_item at the width its header states, and each case target lands on an instruction boundary -- OK
-  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload -- OK
-  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK -- OK
+  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload, advance's add-int/2addr at pc 12 replaced by move-result-wide v4 refused WideRegisterPairOutOfRange, <init>'s outs_size cut to zero refused OutsSizeExceeded, and advance(I)I's ins_size cut from two words to one refused InsSizeMismatch -- OK
+  experimental dex-demo: catch handlers -- a code_item with one try over units 0..5 (a 2-unit const/16 at pc 3, so pc 4 is no boundary) decodes to a typed catch on the file's own Object type at unit 3 plus a catch-all at unit 5, and the five broken shapes refused CatchAddressNotAligned (a catch at pc 4), TryItemOutOfBounds (a range past the code), CatchHandlerOutOfBounds (a handler_off no handler starts at, and a catch address one past the last unit) and TypeIndexOutOfBounds (a catch type past the type table) -- OK
+  experimental dex-demo: wide operands -- three items appended past the compiler's own file: a nine-register invoke-static/range whose callee is stated the way a compiler states one (nine int words in an appended type_list, and a matching ten-character shorty whose string_ids entry is repointed at it) decodes with all nine registers expanded (the frame walk visits operand position eight without shifting a u8 past its width), sput v8, field@0 at that frame's last register decodes because sput (0x67) is one word where sput-wide (0x68) beside it is a pair, and shl-long v0, v3, v1 in a four-register frame refused WideRegisterPairOutOfRange for its wide FIRST source -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK, catch handlers OK, wide operands OK -- OK
 ```
 
 **A release check that measured its own clock.** The live-ISO gate boots a

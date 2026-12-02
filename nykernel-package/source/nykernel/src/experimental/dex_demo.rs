@@ -243,6 +243,7 @@ const D8_HEADER_TYPE_IDS_SIZE: usize = 64;
 const D8_HEADER_TYPE_IDS_OFF: usize = 68;
 const D8_HEADER_PROTO_IDS_COUNT: usize = 72;
 const D8_HEADER_PROTO_IDS_OFF: usize = 76;
+const D8_HEADER_METHOD_IDS_COUNT: usize = 88;
 const D8_HEADER_METHOD_IDS_OFF: usize = 92;
 const D8_HEADER_CLASS_DEFS_OFF: usize = 100;
 const D8_CLASS_DEF_CLASS_IDX: usize = 0;
@@ -287,6 +288,12 @@ const D8_MARKER_STRING: u32 = 20;
 /// would be a claim about one d8 release's layout.
 fn d8_u32_at(data: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+/// One `u2` table field (`method_id`'s `proto_idx`, for the one control that
+/// searches for a method by the prototype it names).
+fn d8_u16_at(data: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([data[off], data[off + 1]])
 }
 
 fn d8_u32_patched(data: &[u8], off: usize, value: u32) -> Vec<u8> {
@@ -367,9 +374,11 @@ pub fn run() -> bool {
     let instructions_ok = run_dex_instructions();
     let payloads_ok = run_dex_payloads();
     let instruction_refusals_ok = run_negative_instruction_refusals();
+    let catch_handlers_ok = run_dex_catch_handlers();
+    let wide_operands_ok = run_dex_wide_operands();
 
     serial_println!(
-        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {}, resolution pass {}, resolution refusals {}, instruction decoding {}, payload decoding {}, instruction refusals {} -- {}",
+        "  experimental dex-demo self-test: crypto known-answer {}, valid parse+integrity {}, bad-magic rejection {}, map-self-reference rejection {}, checksum rejection {}, class tables {}, table refusals {}, table order {}, order refusals {}, method tables {}, method refusals {}, field and code tables {}, member refusals {}, annotation tables {}, annotation refusals {}, map sections {}, map refusals {}, third-party DEX {}, third-party refusals {}, resolution pass {}, resolution refusals {}, instruction decoding {}, payload decoding {}, instruction refusals {}, catch handlers {}, wide operands {} -- {}",
         verdict(kats_ok),
         verdict(positive_ok),
         verdict(magic_check_ok),
@@ -394,6 +403,8 @@ pub fn run() -> bool {
         verdict(instructions_ok),
         verdict(payloads_ok),
         verdict(instruction_refusals_ok),
+        verdict(catch_handlers_ok),
+        verdict(wide_operands_ok),
         verdict(kats_ok && positive_ok && magic_check_ok && map_check_ok && checksum_check_ok && tables_ok && refusals_ok && order_ok && order_refusals_ok && methods_ok && method_refusals_ok && members_ok && member_refusals_ok && annotations_ok && annotation_refusals_ok && map_sections_ok && map_refusals_ok && third_party_ok && third_party_refusals_ok && resolution_ok && resolution_refusals_ok && instructions_ok && payloads_ok && instruction_refusals_ok)
     );
 
@@ -421,6 +432,7 @@ pub fn run() -> bool {
         && instructions_ok
         && payloads_ok
         && instruction_refusals_ok
+        && catch_handlers_ok
 }
 
 /// The fixture with the four bytes at `off` replaced by `value`, for the
@@ -1659,6 +1671,55 @@ fn d8_with_insns(code_off: usize, units: &[u16]) -> Vec<u8> {
     corrupted
 }
 
+/// A copy of the compiler's file with a `code_item` appended PAST its last byte:
+/// the header for `registers`/`ins`/`outs`/`tries` and then `units`. The offset
+/// returned is where the item starts, which is also where `decode` is asked to
+/// read it.
+///
+/// The controls that need a shape the compiler never emitted -- a try array, a
+/// nine-register range, a `sput` -- write it here rather than patching a real
+/// item, so the parser reads it by exactly the path the file's own methods take.
+/// A caller that needs a try array appends it (and the handler list) to the
+/// returned file, because those are the item's last two parts.
+fn d8_with_appended_code_item(
+    registers: u16,
+    ins: u16,
+    outs: u16,
+    tries: u16,
+    units: &[u16],
+) -> (Vec<u8>, u32) {
+    let mut file = D8_DEX.to_vec();
+    let off = append_code_item(&mut file, registers, ins, outs, tries, units);
+    (file, off)
+}
+
+/// Writes a `code_item` (header then `units`) at the end of `file` and answers
+/// where it starts. Separate from the copy above so a control that has already
+/// edited the file -- the wide-range invoke, whose callee's prototype it
+/// lengthens -- can append its item to THAT file rather than to a fresh copy.
+fn append_code_item(
+    file: &mut Vec<u8>,
+    registers: u16,
+    ins: u16,
+    outs: u16,
+    tries: u16,
+    units: &[u16],
+) -> u32 {
+    let mut item = Vec::new();
+    item.extend_from_slice(&registers.to_le_bytes());
+    item.extend_from_slice(&ins.to_le_bytes());
+    item.extend_from_slice(&outs.to_le_bytes());
+    item.extend_from_slice(&tries.to_le_bytes());
+    item.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+    item.extend_from_slice(&(units.len() as u32).to_le_bytes());
+    for unit in units {
+        item.extend_from_slice(&unit.to_le_bytes());
+    }
+    let off = file.len() as u32;
+    file.extend_from_slice(&item);
+    off
+}
+
 /// The compiler's four code items, decoded and structurally verified: every
 /// code unit assigned to one instruction at its format's width, every branch
 /// and switch target on a boundary, every register inside the frame, and every
@@ -1846,9 +1907,13 @@ fn run_dex_payloads() -> bool {
     ok
 }
 
-/// Ten refusals on copies of the compiler's own file, each breaking one claim
-/// the decoder makes and each on a byte whose position is found through the
-/// file's class_data rather than written down.
+/// Thirteen refusals on copies of the compiler's own file, each breaking one
+/// claim the decoder makes and each on a byte whose position is found through
+/// the file's class_data rather than written down.
+///
+/// The last three close the frame gaps the earlier ten left: a wide operand's
+/// second register, the outgoing-argument window an invoke writes into, and the
+/// incoming-argument window the method's own prototype determines.
 fn run_negative_instruction_refusals() -> bool {
     let advance_off = match d8_method_code_off(D8_ADVANCE_METHOD) {
         Some(off) => off,
@@ -1975,6 +2040,36 @@ fn run_negative_instruction_refusals() -> bool {
         Err(DexError::BadFillArrayPayload)
     );
 
+    // advance()'s add-int/2addr at pc 12 becomes move-result-wide v4: a 1-unit
+    // instruction either way, so the tiling is untouched and the ONLY thing
+    // that changed is that the value is the pair v4+v5 in a frame that ends at
+    // v4. (pc 12 is a boundary; pc 16, the operand of the iget at pc 15, is not
+    // -- the first version of this control patched it and decoded cleanly,
+    // which is what the boot said.)
+    let wide_pair = matches!(
+        dex::decode(
+            &d8_u16_patched(D8_DEX, unit(12), 0x040b),
+            advance_off as u32
+        ),
+        Err(DexError::WideRegisterPairOutOfRange)
+    );
+    // <init>'s outs_size is the one word its invoke-direct {v0} writes into
+    // Object.<init>; cutting it to zero leaves the invoke nowhere to put it.
+    let outs_exceeded = matches!(
+        dex::decode(
+            &d8_u16_patched(D8_DEX, init_off + 4, 0),
+            init_off as u32
+        ),
+        Err(DexError::OutsSizeExceeded)
+    );
+    // advance(I)I's ins_size is two words (the int plus `this`); cut to one it
+    // still fits the 5-register frame, so only the method's own prototype
+    // answers it -- and the check lives where the method is resolved.
+    let ins_mismatch = matches!(
+        dex::class_data(&d8_u16_patched(D8_DEX, advance_off + 2, 1), 0),
+        Err(DexError::InsSizeMismatch)
+    );
+
     let ok = branch_not_aligned
         && branch_out_of_bounds
         && register_out_of_range
@@ -1984,9 +2079,239 @@ fn run_negative_instruction_refusals() -> bool {
         && switch_overrun
         && payload_misaligned
         && payload_unguarded
-        && fill_width;
+        && fill_width
+        && wide_pair
+        && outs_exceeded
+        && ins_mismatch;
     serial_println!(
-        "  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload -- {}",
+        "  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload, advance's add-int/2addr at pc 12 replaced by move-result-wide v4 refused WideRegisterPairOutOfRange, <init>'s outs_size cut to zero refused OutsSizeExceeded, and advance(I)I's ins_size cut from two words to one refused InsSizeMismatch -- {}",
+        verdict(ok)
+    );
+    ok
+}
+
+/// A `code_item` that carries a try/catch, decoded out of an item appended past
+/// the compiler's own file.
+///
+/// `classes_d8.dex`'s source (`tools/dex-origin/Beacon.java`) has no `try`, so
+/// d8 emits no `try_item` anywhere in it: every one of the four code items
+/// declares `tries_size == 0`. The item below is therefore built here -- six
+/// code units, one try over units 0..5, a typed catch at unit 3 and a catch-all
+/// at unit 5 -- and appended past the file's last byte, where `code_item` bounds
+/// it by the slice it is handed. Its catch type is the file's OWN
+/// `Ljava/lang/Object;` entry, resolved through the same `type_ids` table the
+/// real methods use, so the handler is checked against real bytes rather than
+/// against a number written for the test.
+///
+/// Unit 3 is a 2-unit `const/16`, which is what makes the alignment control a
+/// real one: pc 4 is a code unit that no instruction starts at, so a catch
+/// pointing there is the same error a branch into an operand is.
+fn run_dex_catch_handlers() -> bool {
+    let type_idx = match d8_type_index(D8_DEX, b"Ljava/lang/Object;") {
+        Some(index) => index,
+        None => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to find Object's type index for the catch control"
+            );
+            return false;
+        }
+    };
+    // The handler bytes below write the type index as ONE ULEB128 byte, which
+    // holds for every index this file has; refuse rather than write a wrong
+    // encoding if a rebuild of the fixture ever moves it past 127.
+    if type_idx >= 0x80 {
+        serial_println!(
+            "  experimental dex-demo: FAILED: Object's type index {} needs a multi-byte ULEB128",
+            type_idx
+        );
+        return false;
+    }
+
+    // nop, nop, return-void, const/16 v0 (#0) over units 3 and 4, return-void.
+    let units: [u16; 6] = [0x0000, 0x0000, 0x000e, 0x0013, 0x0000, 0x000e];
+    // The whole item is built per control: the shared builder writes the header
+    // and the six units with `tries_size == 1`, and the try array and handler
+    // list are appended here. `handler_off` is relative to the LIST (not the
+    // file), so the only handler in a one-handler list sits at 1 -- the byte
+    // after the list's own count.
+    let build = |try_start: u32,
+                 try_count: u16,
+                 handler_off: u16,
+                 catch_type: u8,
+                 catch_addr: u8,
+                 catch_all: u8|
+     -> (Vec<u8>, u32) {
+        let (mut file, off) = d8_with_appended_code_item(2, 0, 0, 1, &units);
+        file.extend_from_slice(&try_start.to_le_bytes());
+        file.extend_from_slice(&try_count.to_le_bytes());
+        file.extend_from_slice(&handler_off.to_le_bytes());
+        // encoded_catch_handler_list: one handler; the handler's size is the
+        // SLEB128 -1, meaning one typed catch AND a catch-all.
+        file.extend_from_slice(&[0x01, 0x7f, catch_type, catch_addr, catch_all]);
+        (file, off)
+    };
+
+    let (file, off) = build(0, 5, 1, type_idx as u8, 3, 5);
+    let decoded = match dex::decode(&file, off) {
+        Ok(decoded) => decoded,
+        Err(e) => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to decode the try/catch item: {:?}",
+                e
+            );
+            return false;
+        }
+    };
+    let positive_ok = decoded.tries.len() == 1
+        && decoded.tries[0].start_addr == 0
+        && decoded.tries[0].insn_count == 5
+        && decoded.tries[0].handler.catches == [dex::Catch { type_idx, addr: 3 }]
+        && decoded.tries[0].handler.catch_all == Some(5)
+        && decoded.instructions.len() == 5;
+
+    // A catch at pc 4, the second unit of the const/16: inside the code, on no
+    // instruction boundary.
+    let misaligned = matches!(
+        dex::decode(&build(0, 5, 1, type_idx as u8, 4, 5).0, off),
+        Err(DexError::CatchAddressNotAligned)
+    );
+    // A try covering units 0..7 of a 6-unit item.
+    let range_past_code = matches!(
+        dex::decode(&build(0, 7, 1, type_idx as u8, 3, 5).0, off),
+        Err(DexError::TryItemOutOfBounds)
+    );
+    // A handler_off no handler starts at (the list holds exactly one, at 1).
+    let handler_missing = matches!(
+        dex::decode(&build(0, 5, 99, type_idx as u8, 3, 5).0, off),
+        Err(DexError::CatchHandlerOutOfBounds)
+    );
+    // A catch address at insns_size: one past the last unit.
+    let catch_past_code = matches!(
+        dex::decode(&build(0, 5, 1, type_idx as u8, 6, 5).0, off),
+        Err(DexError::CatchHandlerOutOfBounds)
+    );
+    // A catch type the file's six-entry type table cannot answer.
+    let unknown_catch_type = matches!(
+        dex::decode(&build(0, 5, 1, 90, 3, 5).0, off),
+        Err(DexError::TypeIndexOutOfBounds)
+    );
+
+    let ok = positive_ok
+        && misaligned
+        && range_past_code
+        && handler_missing
+        && catch_past_code
+        && unknown_catch_type;
+    serial_println!(
+        "  experimental dex-demo: catch handlers -- a code_item with one try over units 0..5 (a 2-unit const/16 at pc 3, so pc 4 is no boundary) decodes to a typed catch on the file's own Object type at unit 3 plus a catch-all at unit 5, and the five broken shapes refused CatchAddressNotAligned (a catch at pc 4), TryItemOutOfBounds (a range past the code), CatchHandlerOutOfBounds (a handler_off no handler starts at, and a catch address one past the last unit) and TypeIndexOutOfBounds (a catch type past the type table) -- {}",
+        verdict(ok)
+    );
+    ok
+}
+
+/// The frame's other half: operands that are WIDE, proved on items appended
+/// past the compiler's own file.
+///
+/// `classes_d8.dex` names no wide range, no `sput` and no `shl-long`, so the
+/// three shapes below are written here and read through the same `decode` its
+/// own methods go through. Each is a different way a per-opcode width table can
+/// be wrong: a range longer than a `u8` has bits (the frame walk visits one
+/// operand position per register and must not shift by more than three), a
+/// one-word store standing next to the WIDE opcode it shares a table range with
+/// (`sput` 0x67, `sput-wide` 0x68), and a wide FIRST source in a
+/// three-register form (`shl-long`'s `vBB`), which a table that marked only the
+/// destination would let through.
+fn run_dex_wide_operands() -> bool {
+    // invoke-static/range (0x77) {v0 .. v8}, a NINE-register range invoke in a
+    // nine-register frame -- the shape that walked operand position eight and
+    // asked a `u8` for bit 8. Reaching the frame walk takes a callee that really
+    // does take nine words, stated the way a compiler states one: a nine-int
+    // `type_list` AND a shorty with one character per value (nine parameters plus
+    // the return), both appended past the file. The file's first proto with a
+    // parameter list keeps its place in the table and has its `parameters_off`
+    // repointed at that list and its shorty's `string_ids` entry at that shorty
+    // -- `proto_id` holds the two to each other, which is what makes this a real
+    // prototype rather than a number. A method naming that proto is the invoke
+    // target, and `invoke-static` adds no receiver.
+    let proto_count = d8_u32_at(D8_DEX, D8_HEADER_PROTO_IDS_COUNT) as usize;
+    let proto_table = d8_u32_at(D8_DEX, D8_HEADER_PROTO_IDS_OFF) as usize;
+    let method_count = d8_u32_at(D8_DEX, D8_HEADER_METHOD_IDS_COUNT) as usize;
+    let method_table = d8_u32_at(D8_DEX, D8_HEADER_METHOD_IDS_OFF) as usize;
+    let mut wide_file = D8_DEX.to_vec();
+    let type_list_off = wide_file.len() as u32;
+    wide_file.extend_from_slice(&9u32.to_le_bytes());
+    for _ in 0..9 {
+        wide_file.extend_from_slice(&0u16.to_le_bytes()); // type 0 is `I`
+    }
+    // Ten characters: the return value then the nine parameters.
+    let shorty_off = wide_file.len() as u32;
+    wide_file.push(10); // the string_data_item's ULEB128 utf16_size
+    wide_file.extend_from_slice(b"IIIIIIIIII");
+    wide_file.push(0); // its terminator
+    // The proto to lengthen and the method that names it, both found by walking
+    // the file's own tables rather than by assuming a d8 release's ordering.
+    let target = (0..proto_count).find_map(|proto| {
+        let at = proto_table + proto * 12 + D8_PROTO_ID_PARAMETERS_OFF;
+        if d8_u32_at(D8_DEX, at) == 0 {
+            return None;
+        }
+        let method = (0..method_count).find(|&method| {
+            d8_u16_at(D8_DEX, method_table + method * 8 + D8_METHOD_ID_PROTO_IDX) as usize == proto
+        })?;
+        Some((proto, method))
+    });
+    let (proto_index, method_index) = match target {
+        Some(found) => found,
+        None => {
+            serial_println!(
+                "  experimental dex-demo: FAILED to find a proto and method for the wide range control"
+            );
+            return false;
+        }
+    };
+    let proto_at = proto_table + proto_index * 12 + D8_PROTO_ID_PARAMETERS_OFF;
+    wide_file[proto_at..proto_at + 4].copy_from_slice(&type_list_off.to_le_bytes());
+    let shorty_idx = d8_u32_at(D8_DEX, proto_at - D8_PROTO_ID_PARAMETERS_OFF) as usize;
+    let string_ids_off = d8_u32_at(D8_DEX, D8_HEADER_STRING_IDS_OFF) as usize;
+    let shorty_entry = string_ids_off + shorty_idx * D8_STRING_ID_ENTRY;
+    wide_file[shorty_entry..shorty_entry + 4].copy_from_slice(&shorty_off.to_le_bytes());
+    let wide_off = append_code_item(
+        &mut wide_file,
+        9,
+        0,
+        9, // outs_size: the invoke passes nine words
+        0,
+        &[0x0977, method_index as u16, 0, 0x000e],
+    );
+    let range = match dex::decode(&wide_file, wide_off) {
+        Ok(decoded) => match decoded.instructions.first().map(|first| &first.instruction) {
+            Some(dex::Instruction::Invoke {
+                opcode: 0x77,
+                registers,
+                ..
+            }) => registers.clone(),
+            _ => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    let long_range = range == (0..9).collect::<Vec<u16>>();
+
+    // sput (0x67) v8, field@0 in the same nine-register frame: one word, so the
+    // frame's last register is a legal operand.
+    let (store_file, store_off) = d8_with_appended_code_item(9, 0, 0, 0, &[0x0867, 0, 0x000e]);
+    let one_word_store = matches!(dex::decode(&store_file, store_off), Ok(_));
+
+    // shl-long (0xa3) v0, v3, v1 in a four-register frame: vBB is a pair, so v3
+    // needs a v4 the frame does not have, even though v3 itself fits.
+    let (shift_file, shift_off) = d8_with_appended_code_item(4, 0, 0, 0, &[0x00a3, 0x0103, 0x000e]);
+    let wide_source = matches!(
+        dex::decode(&shift_file, shift_off),
+        Err(DexError::WideRegisterPairOutOfRange)
+    );
+
+    let ok = long_range && one_word_store && wide_source;
+    serial_println!(
+        "  experimental dex-demo: wide operands -- three items appended past the compiler's own file: a nine-register invoke-static/range whose callee is stated the way a compiler states one (nine int words in an appended type_list, and a matching ten-character shorty whose string_ids entry is repointed at it) decodes with all nine registers expanded (the frame walk visits operand position eight without shifting a u8 past its width), sput v8, field@0 at that frame's last register decodes because sput (0x67) is one word where sput-wide (0x68) beside it is a pair, and shl-long v0, v3, v1 in a four-register frame refused WideRegisterPairOutOfRange for its wide FIRST source -- {}",
         verdict(ok)
     );
     ok
