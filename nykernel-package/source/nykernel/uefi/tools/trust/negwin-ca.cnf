@@ -1,0 +1,15 @@
+[ca]
+default_ca = CA_default
+[CA_default]
+certificate = C:/Users/sxint/.freebuff/worktrees/ae14cc5a/65be4453d2572104fe7673dd15833f2611f3f24f55f93c1f/nykernel-package/source/nykernel/uefi/tools/trust/carrier-dev-cert.pem
+private_key = C:/Users/sxint/.freebuff/worktrees/ae14cc5a/65be4453d2572104fe7673dd15833f2611f3f24f55f93c1f/nykernel-package/source/nykernel/uefi/tools/trust/carrier-dev-key.pem
+new_certs_dir = C:/Users/sxint/.freebuff/worktrees/ae14cc5a/65be4453d2572104fe7673dd15833f2611f3f24f55f93c1f/nykernel-package/source/nykernel/uefi/tools/trust/negwin-db
+database = C:/Users/sxint/.freebuff/worktrees/ae14cc5a/65be4453d2572104fe7673dd15833f2611f3f24f55f93c1f/nykernel-package/source/nykernel/uefi/tools/trust/negwin-db/index
+serial = C:/Users/sxint/.freebuff/worktrees/ae14cc5a/65be4453d2572104fe7673dd15833f2611f3f24f55f93c1f/nykernel-package/source/nykernel/uefi/tools/trust/negwin-db/serial
+default_md = sha256
+default_days = 3650
+policy = policy_any
+unique_subject = no
+copy_extensions = none
+[policy_any]
+commonName = supplied
