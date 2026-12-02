@@ -418,11 +418,9 @@ echo "==> issuing the MOK LEAF certificate signed by the MOK CA"
 # (2000-01-01, chosen for PE timestamps), and a window starting there expired
 # in 2009. UTCTIME caps the end at 2049; a boot clock past that would need a
 # GeneralizedTime end date, so the limit is named rather than left to be found.
-MOK_WINDOW_START=200101000000Z
-MOK_WINDOW_END=491231235959Z
 openssl ca -batch -config "$NEGWIN_CNF" -in "$MOK_LEAF_CSR" \
     -extfile "$NEGWIN_EXT" -extensions ext_leaf -notext \
-    -startdate "$MOK_WINDOW_START" -enddate "$MOK_WINDOW_END" \
+    -startdate 200101000000Z -enddate 491231235959Z \
     -cert "$MOK_CA_CRT" -keyfile "$MOK_CA_KEY" \
     -out uefi/tools/trust/mok-dev-leaf-cert.crt
 openssl x509 -in uefi/tools/trust/mok-dev-leaf-cert.crt -outform DER \

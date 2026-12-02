@@ -82,31 +82,23 @@ BIOS=dist/nyrqis-live.iso
 UEFI=dist/nyrqis-live-uefi.iso
 WORK=target/live-repro
 
-# The layers compared, in pipeline order: each one feeds the next, so a
-# difference is blamed on the first layer that moved.
+# The layers compared, in pipeline order: each feeds the next, so a difference
+# is blamed on the first that moved. One table, so adding a layer cannot leave a
+# path and a cause out of step.
 LAYERS="kernel carrier mok-carrier stub esp bios uefi"
-layer_path() {
-    case "$1" in
-        kernel) echo "$KERNEL" ;;
-        carrier) echo uefi/src/carrier.der ;;
-        mok-carrier) echo uefi/src/mok-carrier.der ;;
-        stub) echo "$STUB" ;;
-        esp) echo "$ESP" ;;
-        bios) echo "$BIOS" ;;
-        uefi) echo "$UEFI" ;;
-    esac
-}
-layer_cause() {
-    case "$1" in
-        kernel) echo "the same sources built to a different kernel image -- the kernel build itself is not reproducible" ;;
-        carrier) echo "the good carrier's bytes moved between builds: its leaf certificate is being dated from the clock again" ;;
-        mok-carrier) echo "the MOK carrier moved between builds: make_carrier.sh is re-issuing the MOK leaf with notBefore = now (it pins a fixed 2020-2049 window)" ;;
-        stub) echo "rust-lld stamped the PE header from the clock or wrote a random CodeView GUID (SOURCE_DATE_EPOCH, /debug:none), or cargo relinked through an incremental cache (CARGO_INCREMENTAL=0)" ;;
-        esp) echo "mtools stamped entries from the clock or drew the FAT volume serial at random (needs SOURCE_DATE_EPOCH from mtools 4.0.24 and mformat -N)" ;;
-        bios) echo "xorriso dated the volume from the clock: --modification-date / --set_all_file_dates are not being applied" ;;
-        uefi) echo "xorriso dated the volume from the clock: --modification-date / --set_all_file_dates are not being applied" ;;
-    esac
-}
+XORRISO_CAUSE="xorriso dated the volume from the clock (--modification-date / --set_all_file_dates not applied)"
+declare -A LAYER_PATH=(
+    [kernel]="$KERNEL" [carrier]=uefi/src/carrier.der [mok-carrier]=uefi/src/mok-carrier.der
+    [stub]="$STUB" [esp]="$ESP" [bios]="$BIOS" [uefi]="$UEFI"
+)
+declare -A LAYER_CAUSE=(
+    [kernel]="the same sources built a different kernel image -- the kernel build is not reproducible"
+    [carrier]="the good carrier moved: its leaf certificate is dated from the clock again"
+    [mok-carrier]="the MOK leaf is re-issued with notBefore = now (make_carrier.sh pins a fixed 2020-2049 window)"
+    [stub]="rust-lld used the clock for the PE timestamp or a random CodeView GUID (SOURCE_DATE_EPOCH + /debug:none), or cargo relinked incrementally (CARGO_INCREMENTAL=0)"
+    [esp]="mtools used the clock or a random FAT serial (SOURCE_DATE_EPOCH, mtools 4.0.24, mformat -N)"
+    [bios]="$XORRISO_CAUSE" [uefi]="$XORRISO_CAUSE"
+)
 
 FAILS=0
 ok()  { echo "  OK: $*"; }
@@ -123,7 +115,7 @@ snapshot() {
     local out="$1" layer
     : > "$out"
     for layer in $LAYERS; do
-        printf '%s %s\n' "$layer" "$(sha_of "$(layer_path "$layer")")" >> "$out"
+        printf '%s %s\n' "$layer" "$(sha_of "${LAYER_PATH[$layer]}")" >> "$out"
     done
 }
 snap_field() { awk -v k="$1" '$1 == k {print $2}' "$2"; }
@@ -138,13 +130,16 @@ done
 mkdir -p "$WORK"
 
 # ---- back up dist/ BEFORE the first pack ---------------------------------
-for f in "$BIOS" "$BIOS.sha256" "$UEFI" "$UEFI.sha256" dist/nyrqis-live.kernel.sha256 dist/nyrqis-live.boot-receipt.json; do
+# Everything a pack writes over, listed once: the setup, the backup and the
+# restore below all walk the same list.
+ARTIFACTS=("$BIOS" "$BIOS.sha256" "$UEFI" "$UEFI.sha256" dist/nyrqis-live.kernel.sha256 dist/nyrqis-live.boot-receipt.json)
+for f in "${ARTIFACTS[@]}"; do
     [[ -s "$f" ]] || refuse "$f is missing or empty -- run ./tools/make_live_iso.sh once so there is something to restore"
 done
 BK="$WORK/backup"
 rm -rf "$BK"
 mkdir -p "$BK"
-for f in "$BIOS" "$BIOS.sha256" "$UEFI" "$UEFI.sha256" dist/nyrqis-live.kernel.sha256 dist/nyrqis-live.boot-receipt.json; do
+for f in "${ARTIFACTS[@]}"; do
     cp "$f" "$BK/$(basename "$f")" || refuse "could not back up $f into $BK"
 done
 BEFORE_BIOS="$(sha_of "$BIOS")"
@@ -157,7 +152,7 @@ RESTORED=0
 restore_dist() {
     [[ "$RESTORED" -eq 1 ]] && return 0
     local f rc=0
-    for f in "$BIOS" "$BIOS.sha256" "$UEFI" "$UEFI.sha256" dist/nyrqis-live.kernel.sha256 dist/nyrqis-live.boot-receipt.json; do
+    for f in "${ARTIFACTS[@]}"; do
         cp "$BK/$(basename "$f")" "$f" || rc=1
     done
     RESTORED=1
@@ -213,7 +208,7 @@ for layer in $LAYERS; do
         continue
     fi
     LAYER_FAILS=$((LAYER_FAILS + 1))
-    bad "$layer differs (${a:-none} -> ${b:-none}): $(layer_cause "$layer")"
+    bad "$layer differs (${a:-none} -> ${b:-none}): ${LAYER_CAUSE[$layer]}"
 done
 if [[ "$LAYER_FAILS" -eq 0 ]]; then
     ok "every layer matched, so the disc bytes came from pinned inputs rather than from the clock"
@@ -222,28 +217,19 @@ if [[ "$(snap_field bios "$WORK/run1.hashes")" == "$BEFORE_BIOS" \
    && "$(snap_field uefi "$WORK/run1.hashes")" == "$BEFORE_UEFI" ]]; then
     ok "and pack 1 reproduced the committed discs: this tree is at the packaging fixed point"
 else
-    echo "  note: the two packs agree with each other but not with the discs that were in dist/"
-    echo "        (dist/ predates these pins, or was packed from a different kernel) --"
-    echo "        re-cut and re-earn the receipt before committing"
+    echo "  note: the packs agree with each other but not with dist/ (it predates these"
+    echo "        pins, or was packed from another kernel) -- re-cut and re-earn the receipt"
 fi
 
 # ---- restore, and PROVE the restore -------------------------------------
 echo
 echo "==> restore dist/"
 restore_dist || bad "the restore reported a failure"
-for f in "$BIOS" "$UEFI"; do
-    base="$(basename "$f")"
-    if cmp -s "$BK/$base" "$f"; then
-        ok "$base is byte-for-byte what it was before this run"
-    else
-        bad "$base does not match its backup after the restore"
-    fi
+for f in "${ARTIFACTS[@]}"; do
+    cmp -s "$BK/$(basename "$f")" "$f" || bad "$(basename "$f") does not match its backup after the restore"
 done
-if ( cd dist && sha256sum -c nyrqis-live.iso.sha256 >/dev/null 2>&1 \
-        && sha256sum -c nyrqis-live-uefi.iso.sha256 >/dev/null 2>&1 ); then
-    ok "and both discs match their recorded digests again ($BEFORE_BIOS / $BEFORE_UEFI)"
-else
-    bad "a restored disc does not match its recorded digest"
+if [[ "$(sha_of "$BIOS")" == "$BEFORE_BIOS" && "$(sha_of "$UEFI")" == "$BEFORE_UEFI" ]]; then
+    ok "dist/ is byte-for-byte what it was before this run ($BEFORE_BIOS / $BEFORE_UEFI)"
 fi
 
 echo
