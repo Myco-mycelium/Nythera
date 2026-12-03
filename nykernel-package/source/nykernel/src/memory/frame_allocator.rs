@@ -23,6 +23,7 @@
 //! PHASES.md).
 
 use alloc::vec::Vec;
+use crate::identity_window::IDENTITY_WINDOW_BYTES;
 use crate::multiboot::{MemoryRegionType, MultibootInfo};
 
 /// How many ACPI-reclaimable ranges we track. Fixed-size and
@@ -43,15 +44,15 @@ extern "C" {
 
 const LOW_MEMORY_RESERVED: u64 = 0x100000; // below 1MiB: legacy BIOS area
 
-/// The top of the identity map boot.s builds (and the UEFI stub builds),
-/// exclusive: 4GiB. A frame at or above this address is NOT addressable
-/// by the kernel, so handing it out is a write to an unmapped page --
-/// which is exactly what happened on any machine with more than 1GiB of
-/// RAM before this bound existed: the bump pointer walked past the 1GiB
-/// mapping and the kernel triple-faulted early in bring-up. Refusing is
-/// the honest Phase-1 posture: the kernel uses the RAM it can address
-/// and leaves the rest alone.
-const IDENTITY_WINDOW: u64 = 0x1_0000_0000;
+// The window's top is `crate::identity_window::IDENTITY_WINDOW_BYTES` --
+// one definition shared with boot.s, the UEFI stub and the framebuffer
+// driver. A frame at or above it is NOT addressable by the kernel, so
+// handing one out is a write to an unmapped page: exactly what happened
+// on any machine with more than 1GiB of RAM before the bound was
+// enforced, when the bump pointer walked past the then-1GiB mapping and
+// the kernel triple-faulted early in bring-up. Refusing is the honest
+// Phase-1 posture: the kernel uses the RAM it can address and leaves the
+// rest alone.
 
 pub struct BumpFrameAllocator {
     multiboot: MultibootInfo,
@@ -190,7 +191,7 @@ impl BumpFrameAllocator {
             return false; // overlaps the running kernel image
         }
         let frame_addr = frame_number * 4096;
-        if frame_addr >= IDENTITY_WINDOW {
+        if frame_addr >= IDENTITY_WINDOW_BYTES {
             return false; // above the identity map: not addressable at all
         }
         if self.acpi_reclaimable[..self.acpi_reclaimable_count]

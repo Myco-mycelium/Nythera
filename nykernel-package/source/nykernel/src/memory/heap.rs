@@ -15,7 +15,8 @@ use x86_64::VirtAddr;
 use crate::memory::frame_allocator::BumpFrameAllocator;
 use crate::memory::paging;
 
-/// Arbitrary, well outside the identity window (0x0..0x1_0000_0000) that
+/// Arbitrary, well outside the identity window (0x0..`IDENTITY_WINDOW_BYTES`,
+/// one definition in `crate::identity_window`) that
 /// boot.s statically identity-mapped -- see the module doc above for
 /// why that's a deliberate choice, not an arbitrary one.
 pub const HEAP_START: u64 = 0x_1000_0000_000;

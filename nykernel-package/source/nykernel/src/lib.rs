@@ -70,6 +70,7 @@ pub mod devices;
 pub mod experimental;
 pub mod gdt;
 pub mod idt;
+pub mod identity_window;
 pub mod keyboard;
 pub mod memory;
 pub mod multiboot;

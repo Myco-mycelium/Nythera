@@ -375,8 +375,23 @@ echo "==> svc84 ledger GATE: the surface's call numbers stay out of the release'
 python3 tools/check_svc84_ledger.py || exit 1
 
 echo "==> assembling boot/boot.s"
-as --64 boot/boot.s -o target/boot.o --gdwarf-2 2>/dev/null || {
-    as --64 boot/boot.s -o target/boot.o
+# boot.s's static page tables are sized from the identity window, whose ONE
+# definition is src/identity_window.rs (the same file the kernel and the UEFI
+# stub compile). The assembler cannot read a Rust constant, so read it here
+# and pass it as --defsym; boot.s `.error`s if the symbol is missing, so a
+# reformat of the constant fails this build instead of silently assembling a
+# window nothing else agrees with.
+IDENTITY_WINDOW_BYTES="$(
+    sed -n 's/^pub const IDENTITY_WINDOW_BYTES: u64 = \(0x[0-9A-Fa-f_]*\);$/\1/p' \
+        src/identity_window.rs | tr -d '_'
+)"
+if [[ -z "$IDENTITY_WINDOW_BYTES" ]]; then
+    echo "FAIL: could not read IDENTITY_WINDOW_BYTES from src/identity_window.rs" >&2
+    exit 1
+fi
+as --64 --defsym IDENTITY_WINDOW_BYTES="$IDENTITY_WINDOW_BYTES" boot/boot.s \
+    -o target/boot.o --gdwarf-2 2>/dev/null || {
+    as --64 --defsym IDENTITY_WINDOW_BYTES="$IDENTITY_WINDOW_BYTES" boot/boot.s -o target/boot.o
 }
 
 echo "==> building nykernel staticlib (${PROFILE})"

@@ -25,6 +25,7 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use crate::identity_window::IDENTITY_WINDOW_BYTES;
 use crate::memory::frame_allocator::BumpFrameAllocator;
 use crate::multiboot::FramebufferInfo;
 
@@ -35,14 +36,7 @@ pub enum FbError {
     MapFailed,
 }
 
-/// Top of the identity map both boot paths build (boot.s on BIOS, the
-/// stub's synthesized tables on UEFI): 4GiB. A framebuffer below this
-/// is already addressable through those 2MiB pages, so it needs no new
-/// mapping; only a surface outside the window is mapped 4K page by
-/// page. (The old rule refused anything below 1GiB because remapping
-/// inside the huge pages fails -- which also refused every real
-/// machine whose LFB sits low, and made the disc draw nothing.)
-const IDENTITY_TOP: u64 = 0x1_0000_0000;
+
 
 /// The bound display mode, published for the `0x84` gfx call: `(w << 32) |
 /// h` semantics without either field needing a lock. Zero means no
@@ -134,7 +128,10 @@ pub unsafe fn init(
     // 2MiB huge pages), and mapping 4K pages over a huge entry fails, so
     // there is nothing to do but hand back a handle onto it. Outside the
     // window -- e.g. a BAR above 4GiB -- the kernel maps it itself.
-    let inside_window = info.addr.checked_add(bytes).is_some_and(|end| end <= IDENTITY_TOP);
+    let inside_window = info
+        .addr
+        .checked_add(bytes)
+        .is_some_and(|end| end <= IDENTITY_WINDOW_BYTES);
     if !inside_window {
         let pages = (bytes + 4095) / 4096;
         let flags = PageTableFlags::PRESENT

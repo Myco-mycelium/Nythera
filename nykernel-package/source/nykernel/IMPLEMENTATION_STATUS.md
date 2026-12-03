@@ -4928,15 +4928,34 @@ for the Linux backend):
    any page the firmware placed above 1GiB, which on a 2GiB machine is
    the whole free pool, so it printed `FAILED -- allocation outside the
    1GiB identity window` and stopped. Fixed by making the window
-   explicit and symmetric: both paths identity-map 4GiB (boot.s with
-   four 2MiB-page directories, the stub with the same four), the frame
-   allocator refuses frames at or above `IDENTITY_WINDOW`, and the
+   explicit and symmetric, and its size now has ONE definition
+   (`src/identity_window.rs`, read by boot.s through build.sh's --defsym,
+   by the frame allocator, by the framebuffer driver and by the stub):
+   both paths identity-map 4GiB (boot.s with four 2MiB-page directories,
+   the stub with the same four), the frame allocator refuses frames at
+   or above `IDENTITY_WINDOW_BYTES`, and the
    framebuffer driver uses the identity mapping for a surface inside
    the window rather than refusing it (it used to refuse every LFB
    below 1GiB, which is a black screen on hardware whose BAR sits low).
    The boot gate now runs at `-m 2048` on both paths so this cannot
    come back silently.
 
+
+10. **The UEFI stub could run outside its own identity window.** At
+    `-m 8192` OVMF loaded the stub at its preferred `0x1_4000_0000`
+    (5GiB) ImageBase -- a placement impossible below 4GiB of RAM, which
+    is why the `-m 2048` gate never saw it. The stub then switched CR3
+    to its 4GiB identity tables, which do not map 5GiB, and the next
+    instruction fetch faulted (`#PF`, `CR2 == RIP == 0x14000E1D9`,
+    `CR3` = the new tables) before `[s] cr3 switched` could print. The
+    BIOS disc never had this failure: GRUB loads the kernel at 1MiB.
+    Fixed by asking firmware, through `EFI_LOADED_IMAGE_PROTOCOL`,
+    where it actually put this image and mapping that range with 2MiB
+    pages in the same tables before the switch, with two spare
+    page-directory pages for the GiB spans above the window and a named
+    refusal if an image would need more. The final switch/COM1/jump is
+    one `nostack` asm block, so nothing after CR3 depends on the
+    firmware stack. Proved at `-m 8192` on both discs.
 
 ## Parity-gate catalogue update (2026-11-03): the host's OVMF/GOP grew p
 ast the 2026-10-23 allowlist, so the two boot paths' ENVIRONMENT now tell

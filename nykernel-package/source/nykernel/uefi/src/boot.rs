@@ -6,7 +6,11 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 
 use crate::efi::*;
-use crate::{IDENTITY_LIMIT, IMAGE_HANDLE, SYSTEM_TABLE};
+use crate::identity_window::{
+    IDENTITY_PAGE_BYTES, IDENTITY_PD_COUNT, IDENTITY_PT_ENTRIES, IDENTITY_TABLE_PAGES,
+    IDENTITY_WINDOW_BYTES,
+};
+use crate::{IMAGE_HANDLE, SYSTEM_TABLE};
 
 // ---- display ----
 
@@ -502,10 +506,36 @@ pub fn alloc_identity_pages(pages: usize, _label: &str) -> u64 {
         die("allocation refused (firmware status != success)");
     }
     check!(
-        base + (pages as u64) * 4096 <= IDENTITY_LIMIT,
-        "allocation outside the 4GiB identity window"
+        base + (pages as u64) * 4096 <= IDENTITY_WINDOW_BYTES,
+        "allocation outside the boot identity window"
     );
     base
+}
+
+/// Where firmware actually loaded THIS stub, from
+/// EFI_LOADED_IMAGE_PROTOCOL. The last instructions before the kernel run
+/// from this image, so the identity tables must cover it: firmware may
+/// use the stub's 0x1_4000_0000 (5GiB) preferred ImageBase on a machine
+/// with more than 4GiB of RAM, a placement that is impossible below 4GiB
+/// and therefore invisible to the 2GiB gate.
+pub fn stub_image_range() -> (u64, u64) {
+    let st = unsafe { &*SYSTEM_TABLE };
+    let bs = unsafe { &*st.boot_services };
+    let handle_protocol: unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status =
+        unsafe { core::mem::transmute(bs.handle_protocol) };
+    let mut iface: *mut c_void = core::ptr::null_mut();
+    let status = unsafe { handle_protocol(IMAGE_HANDLE, &LOADED_IMAGE_GUID, &mut iface) };
+    check!(
+        status == EFI_SUCCESS && !iface.is_null(),
+        "LoadedImage protocol unavailable -- cannot learn where the stub itself was loaded"
+    );
+    let li = iface as *const LoadedImage;
+    let (base, size) = unsafe { ((*li).image_base, (*li).image_size) };
+    check!(
+        base != 0 && size != 0,
+        "LoadedImage reports a zero image base or size"
+    );
+    (base, size)
 }
 
 /// Direct COM1 writes for post-ExitBootServices diagnostics: the
@@ -646,7 +676,7 @@ pub fn acquire_memory_map() -> MemoryMap {
         let s = unsafe { ((*bs).allocate_pages)(ALLOC_ANY, MT_LOADER_DATA, alloc_bytes / 4096, &mut buf) };
         check!(s == EFI_SUCCESS, "memory-map buffer allocation refused");
         check!(
-            buf + (size as u64) <= IDENTITY_LIMIT,
+            buf + (size as u64) <= IDENTITY_WINDOW_BYTES,
             "memory-map buffer outside the identity window"
         );
         buf
@@ -795,26 +825,84 @@ pub fn find_acpi_rsdp() -> Option<(&'static [u8], u8)> {
 
 // ---- identity page tables ----
 
+/// Extra page directories the identity tables may spend mapping the stub's
+/// own image above the window. A stub image is a few MiB, so it crosses at
+/// most two 1GiB spans; a larger image is refused by name rather than
+/// silently left unmapped.
+pub const STUB_IMAGE_PD_PAGES: usize = 2;
+
 /// Builds the identity mapping the kernel expects on the legacy path:
-/// one PML4E, four PDPTE entries, and 2048 2MiB pages covering the
-/// first 4GiB (present + writable, huge) -- the same window boot.s
-/// builds on the BIOS path. The pages were allocated contiguously by
-/// `alloc_identity_pages`, `crate::IDENTITY_TABLE_PAGES` of them.
-pub fn build_identity_tables(pg_phys: u64) {
+/// one PML4E, `IDENTITY_PD_COUNT` PDPTE entries, and one 2MiB page per
+/// page-directory entry covering `IDENTITY_WINDOW_BYTES` (present +
+/// writable, huge) -- the same window boot.s builds on the BIOS path,
+/// from the one definition in `crate::identity_window`. The pages were
+/// allocated contiguously by `alloc_identity_pages`,
+/// `IDENTITY_TABLE_PAGES + STUB_IMAGE_PD_PAGES` of them.
+///
+/// The stub's OWN image is mapped too when firmware placed it above the
+/// window: the last instructions before the kernel execute from this
+/// image after CR3 is switched to these tables. On a machine with more
+/// than 4GiB of RAM firmware is free to use the stub's preferred
+/// 0x1_4000_0000 (5GiB) ImageBase; without this mapping the first
+/// instruction fetch after the switch page-faults (`CR2 == RIP`) and the
+/// kernel never starts.
+pub fn build_identity_tables(pg_phys: u64, image_base: u64, image_size: u64) {
     let pml4 = pg_phys as *mut u64;
     let pdpt = (pg_phys + 0x1000) as *mut u64;
     unsafe {
         // PML4[0] -> PDPT.
         *pml4 = (pdpt as u64) | 0b11;
-        // PDPT[0..4] -> four consecutive PDs; PD entries cover 4GiB.
-        for dir in 0..4usize {
+        // PDPT[0..IDENTITY_PD_COUNT] -> that many consecutive PDs.
+        for dir in 0..IDENTITY_PD_COUNT {
             let pd = (pg_phys + 0x2000 + (dir as u64) * 0x1000) as *mut u64;
             *pdpt.add(dir) = (pd as u64) | 0b11;
-            for i in 0..512usize {
-                let page = (dir * 512 + i) as u64 * 0x20_0000;
+            for i in 0..IDENTITY_PT_ENTRIES {
+                let page = (dir * IDENTITY_PT_ENTRIES + i) as u64 * IDENTITY_PAGE_BYTES;
                 *pd.add(i) = page | 0b1000_0011;
             }
         }
+        map_stub_image(pg_phys, pdpt, image_base, image_size);
+    }
+}
+
+/// Maps `[image_base, image_base + image_size)` with 2MiB pages in the
+/// identity tables, taking a page directory per 1GiB span above the window
+/// from the spare pages the allocation reserved. Addresses below the
+/// window are already covered by the window's own tables.
+///
+/// # Safety
+/// `pdpt` must be the PDPT of the tables being built, and the spare page
+/// directories must be the zeroed pages allocated immediately after
+/// `IDENTITY_TABLE_PAGES` -- never handed to anything else.
+unsafe fn map_stub_image(pg_phys: u64, pdpt: *mut u64, image_base: u64, image_size: u64) {
+    let mut next_pd = pg_phys + (IDENTITY_TABLE_PAGES as u64) * 4096;
+    let spare_end = next_pd + (STUB_IMAGE_PD_PAGES as u64) * 4096;
+    let first =
+        (image_base & !(IDENTITY_PAGE_BYTES - 1)).max(IDENTITY_WINDOW_BYTES);
+    let end = (image_base + image_size + IDENTITY_PAGE_BYTES - 1) & !(IDENTITY_PAGE_BYTES - 1);
+    let mut addr = first;
+    let mut current_gib = u64::MAX;
+    while addr < end {
+        let gib = addr >> 30;
+        if gib != current_gib {
+            check!(
+                gib < IDENTITY_PT_ENTRIES as u64,
+                "the stub image lies above the 512GiB one PDPT page can map"
+            );
+            if gib >= IDENTITY_PD_COUNT as u64 {
+                check!(
+                    next_pd + 4096 <= spare_end,
+                    "the stub image needs more 1GiB page directories than STUB_IMAGE_PD_PAGES reserves"
+                );
+                let pd = next_pd as *mut u64;
+                next_pd += 4096;
+                *pdpt.add(gib as usize) = (pd as u64) | 0b11;
+            }
+            current_gib = gib;
+        }
+        let pd = (*pdpt.add(gib as usize) & !0xfff) as *mut u64;
+        *pd.add(((addr >> 21) & (IDENTITY_PT_ENTRIES as u64 - 1)) as usize) = addr | 0b1000_0011;
+        addr += IDENTITY_PAGE_BYTES;
     }
 }
 

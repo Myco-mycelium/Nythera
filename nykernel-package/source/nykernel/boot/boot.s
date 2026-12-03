@@ -22,6 +22,38 @@
 .set MB2_HEADER_LEN,   (multiboot_header_end - multiboot_header)
 .set MB2_CHECKSUM,     -(MB2_MAGIC + MB2_ARCH_I386 + MB2_HEADER_LEN)
 
+/* The identity window's SIZE is not defined here. It is
+ * src/identity_window.rs's IDENTITY_WINDOW_BYTES -- the value the kernel's
+ * frame allocator, the framebuffer driver and the UEFI stub all read --
+ * and build.sh passes it to `as` as --defsym, since a Rust constant is not
+ * readable from assembly. Failing loudly when it is absent is deliberate:
+ * assembling a window nothing else agrees with is the bug this handoff
+ * exists to prevent.
+ *
+ * The shifts are division by 2MiB and by 512 (one page table page's
+ * entries) because this assembler treats `/` as a line comment, so a
+ * written-out division would silently vanish. The `.if`s below re-derive
+ * both counts, so a partial page or page directory fails the build.
+ */
+.ifndef IDENTITY_WINDOW_BYTES
+.error "IDENTITY_WINDOW_BYTES is undefined -- assemble via build.sh (it passes src/identity_window.rs's value as --defsym)"
+.endif
+.set IDENTITY_PAGE_BYTES, 0x200000
+.set IDENTITY_PD_ENTRIES, IDENTITY_WINDOW_BYTES >> 21
+.set IDENTITY_PD_COUNT, IDENTITY_PD_ENTRIES >> 9
+/* This fill addresses each 2MiB page through 32-bit %eax, so the window
+ * cannot exceed 4GiB without rewriting it (a 4GiB window's last page base
+ * is 0xFFE00000, the largest such base %eax can hold). */
+.if IDENTITY_WINDOW_BYTES > 0x100000000
+.error "boot.s's 32-bit page-table fill covers at most 4GiB -- widen the fill before widening IDENTITY_WINDOW_BYTES"
+.endif
+.if (IDENTITY_PD_ENTRIES << 21) != IDENTITY_WINDOW_BYTES
+.error "IDENTITY_WINDOW_BYTES is not a whole number of 2MiB pages"
+.endif
+.if (IDENTITY_PD_COUNT << 9) != IDENTITY_PD_ENTRIES
+.error "IDENTITY_WINDOW_BYTES is not a whole number of 1GiB page-directory spans"
+.endif
+
 .section .multiboot_header, "a"
 .align 8
 multiboot_header:
@@ -50,21 +82,21 @@ multiboot_header_end:
 .section .bss
 .align 4096
 # The top-level paging structures, built by hand below: one PML4 entry,
-# four PDPT entries and 2048 PD entries using 2MiB pages -- this
-# identity-maps the first 4GiB of physical memory. The window is not the
+# IDENTITY_PD_COUNT PDPT entries and one page directory per 1GiB span,
+# filled with IDENTITY_PD_ENTRIES 2MiB pages. All three counts come from
+# IDENTITY_WINDOW_BYTES in src/identity_window.rs -- the one definition
+# the frame allocator, the framebuffer driver and the UEFI stub also read
+# -- rather than from numbers repeated here. The window is not the
 # kernel's whole address space (the heap lives at 0x10000000000 on the
 # kernel's own tables); it is the range this early mapping makes
-# addressable, so the frame allocator refuses to hand out a frame above
-# it (memory::frame_allocator::IDENTITY_WINDOW) and the UEFI stub maps
-# the same 4GiB. 1GiB was enough on small machines and silently wrong on
-# any machine with more RAM than that: the bump allocator walked past
-# the mapping and the first write above 1GiB triple-faulted.
+# addressable, and the frame allocator refuses to hand out a frame above
+# it.
 p4_table:
     .skip 4096
 p3_table:
     .skip 4096
 p2_table:
-    .skip 16384   # four page directories: 2048 * 2MiB = 4GiB
+    .skip IDENTITY_PD_COUNT * 4096   # one page directory per 1GiB span
 .align 16
 stack_bottom:
     .skip 65536   # 64KiB early boot stack -- generous for pre-Rust setup
@@ -164,7 +196,8 @@ setup_page_tables:
     or $0b11, %eax
     mov %eax, (p4_table)
 
-    # PDPT[0..4] -> four consecutive PDs (present, writable)
+    # PDPT[0..IDENTITY_PD_COUNT] -> that many consecutive PDs (present,
+    # writable)
     mov $0, %ecx
 .map_p3_table:
     mov $4096, %eax
@@ -173,11 +206,11 @@ setup_page_tables:
     or $0b11, %eax
     mov %eax, p3_table(,%ecx,8)
     inc %ecx
-    cmp $4, %ecx
+    cmp $IDENTITY_PD_COUNT, %ecx
     jne .map_p3_table
 
-    # PD entries [0..2048] -> 2MiB pages covering 0..4GiB (present,
-    # writable, huge)
+    # PD entries [0..IDENTITY_PD_ENTRIES] -> 2MiB pages covering
+    # 0..IDENTITY_WINDOW_BYTES (present, writable, huge)
     mov $0, %ecx
 .map_p2_table:
     mov $0x200000, %eax
@@ -185,7 +218,7 @@ setup_page_tables:
     or $0b10000011, %eax    # present + writable + huge(2MiB)
     mov %eax, p2_table(,%ecx,8)
     inc %ecx
-    cmp $2048, %ecx
+    cmp $IDENTITY_PD_ENTRIES, %ecx
     jne .map_p2_table
     ret
 
