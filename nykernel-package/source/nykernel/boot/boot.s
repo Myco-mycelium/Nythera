@@ -49,19 +49,22 @@ multiboot_header_end:
 
 .section .bss
 .align 4096
-# Four top-level paging structures, built by hand below: one PML4
-# entry, one PDPT entry, and 512 PD entries using 2MiB pages -- this
-# identity-maps the first 1GiB of physical memory, which is enough to
-# cover the kernel image itself, the boot info, and early scratch
-# memory. A proper physical frame allocator + higher-half remap is
-# Phase 2 work (see IMPLEMENTATION_STATUS.md); this is intentionally
-# the smallest paging setup that gets long mode enabled at all.
+# The top-level paging structures, built by hand below: one PML4 entry,
+# four PDPT entries and 2048 PD entries using 2MiB pages -- this
+# identity-maps the first 4GiB of physical memory. The window is not the
+# kernel's whole address space (the heap lives at 0x10000000000 on the
+# kernel's own tables); it is the range this early mapping makes
+# addressable, so the frame allocator refuses to hand out a frame above
+# it (memory::frame_allocator::IDENTITY_WINDOW) and the UEFI stub maps
+# the same 4GiB. 1GiB was enough on small machines and silently wrong on
+# any machine with more RAM than that: the bump allocator walked past
+# the mapping and the first write above 1GiB triple-faulted.
 p4_table:
     .skip 4096
 p3_table:
     .skip 4096
 p2_table:
-    .skip 4096
+    .skip 16384   # four page directories: 2048 * 2MiB = 4GiB
 .align 16
 stack_bottom:
     .skip 65536   # 64KiB early boot stack -- generous for pre-Rust setup
@@ -161,12 +164,20 @@ setup_page_tables:
     or $0b11, %eax
     mov %eax, (p4_table)
 
-    # PDPT[0] -> PD (present, writable)
-    mov $p2_table, %eax
+    # PDPT[0..4] -> four consecutive PDs (present, writable)
+    mov $0, %ecx
+.map_p3_table:
+    mov $4096, %eax
+    mul %ecx
+    add $p2_table, %eax
     or $0b11, %eax
-    mov %eax, (p3_table)
+    mov %eax, p3_table(,%ecx,8)
+    inc %ecx
+    cmp $4, %ecx
+    jne .map_p3_table
 
-    # PD[0..512] -> 2MiB pages covering 0..1GiB (present, writable, huge)
+    # PD entries [0..2048] -> 2MiB pages covering 0..4GiB (present,
+    # writable, huge)
     mov $0, %ecx
 .map_p2_table:
     mov $0x200000, %eax
@@ -174,7 +185,7 @@ setup_page_tables:
     or $0b10000011, %eax    # present + writable + huge(2MiB)
     mov %eax, p2_table(,%ecx,8)
     inc %ecx
-    cmp $512, %ecx
+    cmp $2048, %ecx
     jne .map_p2_table
     ret
 

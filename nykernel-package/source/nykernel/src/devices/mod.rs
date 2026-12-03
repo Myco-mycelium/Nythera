@@ -208,10 +208,6 @@ pub fn autoload(
                 framebuffer = Some(fb);
                 (Bind::Bound, "linear framebuffer mapped uncached, non-executable")
             }
-            Err(framebuffer::FbError::AddressTooLow) => (
-                Bind::Refused,
-                "framebuffer address is inside the kernel's static identity map",
-            ),
             Err(_) => (Bind::Refused, "framebuffer mapping failed"),
         },
     };

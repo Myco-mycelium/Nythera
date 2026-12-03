@@ -1,7 +1,7 @@
 //! Kernel heap.
 //!
 //! Maps a fixed virtual region -- deliberately chosen well outside
-//! Phase 1's static identity-mapped first 1GiB, so successfully
+//! the boot paths' static identity-mapped first 4GiB, so successfully
 //! reading/writing through it is real evidence that dynamic paging
 //! (paging.rs) works, not an accident of already-mapped memory -- and
 //! hands it to `linked_list_allocator` as the `#[global_allocator]`.
@@ -15,7 +15,7 @@ use x86_64::VirtAddr;
 use crate::memory::frame_allocator::BumpFrameAllocator;
 use crate::memory::paging;
 
-/// Arbitrary, well outside the first 1GiB (0x0..0x4000_0000) that
+/// Arbitrary, well outside the identity window (0x0..0x1_0000_0000) that
 /// boot.s statically identity-mapped -- see the module doc above for
 /// why that's a deliberate choice, not an arbitrary one.
 pub const HEAP_START: u64 = 0x_1000_0000_000;

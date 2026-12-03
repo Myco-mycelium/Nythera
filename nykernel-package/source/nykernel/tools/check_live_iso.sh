@@ -242,7 +242,7 @@ if [[ "$BOOT" == "1" ]]; then
         # The poll waits for the very lines the verdict below asserts, so it
         # stops when the evidence is in and still bounds a real hang.
         qemu-system-x86_64 \
-            -cdrom "$ISO" -m 512 -serial "file:$LOG" -display none -no-reboot \
+            -cdrom "$ISO" -m 2048 -serial "file:$LOG" -display none -no-reboot \
             >/dev/null 2>&1 &
         BIOS_PID=$!
         for _ in $(seq 1 900); do
@@ -314,7 +314,7 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                 # the verdict asserts, rather than after a fixed number of
                 # seconds the growing demo chain can outrun.
                 qemu-system-x86_64 \
-                    -machine q35 -m 256 \
+                    -machine q35 -m 2048 \
                     -drive if=pflash,format=raw,readonly=on,file="$CODE" \
                     -drive if=pflash,format=raw,file="$VARS" \
                     -cdrom "$UISO" -serial "file:$LOG" \

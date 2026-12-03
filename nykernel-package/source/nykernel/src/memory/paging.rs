@@ -1,7 +1,7 @@
 //! Dynamic page-table mapping.
 //!
 //! Phase 1's `boot.s` built exactly one thing: a static identity map
-//! of the first 1GiB using 2MiB huge pages, just enough to enter long
+//! of the first 4GiB using 2MiB huge pages, just enough to enter long
 //! mode. This module is what makes the page tables *dynamic* --
 //! mapping new virtual pages to newly allocated physical frames on
 //! demand, creating whatever intermediate page-table levels are
@@ -14,7 +14,7 @@
 //! simplification (see IMPLEMENTATION_STATUS.md) -- it works because
 //! everything this kernel touches so far (the kernel image, the
 //! Multiboot info structure, new page-table frames the allocator
-//! hands out) lives within the identity-mapped first 1GiB. A true
+//! hands out) lives within the identity-mapped first 4GiB. A true
 //! higher-half redesign is future work, not a Phase 2 requirement.
 
 use x86_64::registers::control::Cr3;
@@ -110,7 +110,7 @@ pub fn map_range(
 /// Also used by `heap::init` for a sanity read/write test: maps then
 /// touches memory outside the original static identity range, to
 /// prove this is genuinely new dynamic mapping and not accidentally
-/// still landing inside Phase 1's pre-built 1GiB.
+/// still landing inside the boot path's pre-built 4GiB window.
 pub fn phys_addr_of_frame(frame: PhysFrame<Size4KiB>) -> PhysAddr {
     frame.start_address()
 }
@@ -159,7 +159,7 @@ pub fn page_flags_active(addr: VirtAddr) -> Option<Result<PageTableFlags, ()>> {
 
     // The mapper's level-4 table, via the same identity mapping every
     // other page-table walker in this kernel uses (physical_memory_offset
-    // == 0; the tables themselves were allocated inside the first 1GiB --
+    // == 0; the tables themselves were allocated inside the first 4GiB --
     // see the module doc at the top of this file).
     let (pml4_frame, _) = Cr3::read();
     let pml4: &PageTable = unsafe { &*(pml4_frame.start_address().as_u64() as *const PageTable) };

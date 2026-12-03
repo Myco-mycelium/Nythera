@@ -46,7 +46,7 @@ pub enum BootPhase {
     DiagnosticsInit = 4,
     /// The Multiboot2 memory map has been parsed, a physical frame
     /// allocator is live, dynamic page-table mapping is available
-    /// (not just Phase 1's static identity-mapped first 1GiB), and a
+    /// (not just the boot path's static identity-mapped first 4GiB), and a
     /// kernel heap is mapped and handed to `#[global_allocator]` --
     /// `alloc::*` (Vec, Box, ...) is usable from this point on.
     MemoryInit = 5,

@@ -39,10 +39,16 @@ use core::panic::PanicInfo;
 
 use efi::*;
 
-/// 1 GiB: the kernel's Phase-1 identity window. Everything the stub
-/// allocates and everything it hands to the kernel must live inside
-/// it, since the synthesized mapping covers exactly that range.
-pub const IDENTITY_LIMIT: u64 = 0x4000_0000;
+/// 4 GiB: the identity window the stub builds (four 2MiB-page
+/// directories) and the kernel's own boot.s builds. Everything the stub
+/// allocates and everything it hands to the kernel must live inside it.
+/// 1 GiB was the old value and it made the disc refuse to boot on any
+/// machine with more RAM than that -- firmware hands out pages from
+/// wherever its free pool starts, which on a 2GiB machine is above 1GiB.
+pub const IDENTITY_LIMIT: u64 = 0x1_0000_0000;
+
+/// Pages backing the identity tables: PML4 + PDPT + one PD per GiB.
+pub const IDENTITY_TABLE_PAGES: usize = 6;
 
 /// The kernel image, embedded at build time.
 /// The kernel image's expected SHA-256, recorded by build.sh at link
@@ -329,9 +335,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *const Syste
 
     // ---- 2. watchdog off, allocations ----
     boot::disarm_watchdog();
-    let pg_phys = boot::alloc_identity_pages(3, "page tables");
+    let pg_phys = boot::alloc_identity_pages(IDENTITY_TABLE_PAGES, "page tables");
     let hp_phys = boot::alloc_identity_pages(1, "handoff page");
-    boot::zero_range(pg_phys, 3 * 4096);
+    boot::zero_range(pg_phys, IDENTITY_TABLE_PAGES * 4096);
     boot::zero_range(hp_phys, 4096);
 
     // ---- 3. kernel image ----
@@ -388,7 +394,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *const Syste
     // synthesis -- the delta is machine-checkable from the MBI itself.
     {
         let mut reserved: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-        reserved.push((pg_phys, pg_phys + 3 * 4096)); // identity PML4/PDP/PD
+        reserved.push((pg_phys, pg_phys + IDENTITY_TABLE_PAGES as u64 * 4096)); // identity PML4/PDPT/PDs
         reserved.push((hp_phys, hp_phys + 4096)); // handoff page (the MBI)
         reserved.push((map.buf_base, map.buf_base + map.buf_capacity as u64));
         boot::carve_stub_ranges(&mut map, &reserved);

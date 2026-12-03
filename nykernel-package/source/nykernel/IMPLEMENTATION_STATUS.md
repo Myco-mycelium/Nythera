@@ -46,7 +46,7 @@ log, not a description of what's planned.
 
 - Multiboot2-compliant boot via GRUB2 (`grub-mkrescue`) + QEMU
 - 32-bit protected mode -> 64-bit long mode transition (CPUID checks,
-  identity-mapped paging for the first 1GiB via 2MiB pages, EFER.LME,
+  identity-mapped paging for the first 4GiB via 2MiB pages, EFER.LME,
   CR0.PG)
 - A kernel-owned GDT with a TSS providing a dedicated double-fault IST
   stack
@@ -4917,6 +4917,26 @@ for the Linux backend):
    only one plausible implementor -- a one-line fix once the compiler
    pointed at it, but recorded because it's a common first-time
    `x86_64`-crate friction point worth knowing about in advance.
+9. **The 1GiB identity map was a contract nothing enforced.** The boot
+   path maps the first 1GiB with 2MiB pages, but neither side kept its
+   writes inside it. On a machine with more than 1GiB of RAM the frame
+   allocator's bump pointer walked straight past the mapping, and the
+   first frame handed out above 1GiB was written through an unmapped
+   page: `qemu -m 2048`, BIOS, halted after 27 serial lines with no
+   device transcript (on real hardware: a black screen and silence).
+   The UEFI stub had the mirror-image bug -- `IDENTITY_LIMIT` refused
+   any page the firmware placed above 1GiB, which on a 2GiB machine is
+   the whole free pool, so it printed `FAILED -- allocation outside the
+   1GiB identity window` and stopped. Fixed by making the window
+   explicit and symmetric: both paths identity-map 4GiB (boot.s with
+   four 2MiB-page directories, the stub with the same four), the frame
+   allocator refuses frames at or above `IDENTITY_WINDOW`, and the
+   framebuffer driver uses the identity mapping for a surface inside
+   the window rather than refusing it (it used to refuse every LFB
+   below 1GiB, which is a black screen on hardware whose BAR sits low).
+   The boot gate now runs at `-m 2048` on both paths so this cannot
+   come back silently.
+
 
 ## Parity-gate catalogue update (2026-11-03): the host's OVMF/GOP grew p
 ast the 2026-10-23 allowlist, so the two boot paths' ENVIRONMENT now tell

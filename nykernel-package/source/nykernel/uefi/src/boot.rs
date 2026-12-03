@@ -503,7 +503,7 @@ pub fn alloc_identity_pages(pages: usize, _label: &str) -> u64 {
     }
     check!(
         base + (pages as u64) * 4096 <= IDENTITY_LIMIT,
-        "allocation outside the 1GiB identity window"
+        "allocation outside the 4GiB identity window"
     );
     base
 }
@@ -795,21 +795,25 @@ pub fn find_acpi_rsdp() -> Option<(&'static [u8], u8)> {
 
 // ---- identity page tables ----
 
-/// Builds the Phase-1-class identity mapping the kernel expects on the
-/// legacy path: one PML4E, one PDPT entry, and 512 2MiB pages
-/// covering the first 1GiB (present + writable, huge). The three
-/// backing pages were allocated contiguously by `alloc_identity_pages`.
+/// Builds the identity mapping the kernel expects on the legacy path:
+/// one PML4E, four PDPTE entries, and 2048 2MiB pages covering the
+/// first 4GiB (present + writable, huge) -- the same window boot.s
+/// builds on the BIOS path. The pages were allocated contiguously by
+/// `alloc_identity_pages`, `crate::IDENTITY_TABLE_PAGES` of them.
 pub fn build_identity_tables(pg_phys: u64) {
     let pml4 = pg_phys as *mut u64;
     let pdpt = (pg_phys + 0x1000) as *mut u64;
-    let pd = (pg_phys + 0x2000) as *mut u64;
     unsafe {
-        // PML4[0] -> PDPT; PDPT[0] -> PD.
+        // PML4[0] -> PDPT.
         *pml4 = (pdpt as u64) | 0b11;
-        *pdpt = (pd as u64) | 0b11;
-        // PD[0..512] -> 2MiB pages (present | writable | PS).
-        for i in 0..512usize {
-            *pd.add(i) = ((i as u64) * 0x20_0000) | 0b1000_0011;
+        // PDPT[0..4] -> four consecutive PDs; PD entries cover 4GiB.
+        for dir in 0..4usize {
+            let pd = (pg_phys + 0x2000 + (dir as u64) * 0x1000) as *mut u64;
+            *pdpt.add(dir) = (pd as u64) | 0b11;
+            for i in 0..512usize {
+                let page = (dir * 512 + i) as u64 * 0x20_0000;
+                *pd.add(i) = page | 0b1000_0011;
+            }
         }
     }
 }
