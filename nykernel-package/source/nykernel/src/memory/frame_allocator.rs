@@ -115,13 +115,25 @@ impl BumpFrameAllocator {
         self.frames_allocated - self.frames_freed
     }
 
-    /// Total usable frames reported by the memory map (informational --
-    /// used only for the boot-diagnostics print, not allocation logic).
+    /// Total usable frames reported by the memory map AND addressable by
+    /// this kernel: informational, used only for the boot-diagnostics print,
+    /// not allocation logic. A region that crosses the identity window
+    /// contributes only its in-window part, so on a large-RAM machine the
+    /// line reports the RAM the kernel can actually use rather than all the
+    /// `Available` RAM the firmware reported (the frame allocator refuses
+    /// frames at or above `IDENTITY_WINDOW_BYTES` anyway).
     pub fn total_usable_frames(&self) -> u64 {
         let mut total = 0u64;
         self.multiboot.for_each_memory_region(|region| {
             if region.region_type == MemoryRegionType::Available {
-                total += region.length / 4096;
+                let start = region.base_addr.min(IDENTITY_WINDOW_BYTES);
+                let end = region
+                    .base_addr
+                    .saturating_add(region.length)
+                    .min(IDENTITY_WINDOW_BYTES);
+                if end > start {
+                    total += (end - start) / 4096;
+                }
             }
         });
         total

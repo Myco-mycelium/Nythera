@@ -40,6 +40,13 @@
 #               has to earn a new one by booting again. A receipt records the
 #               legs THAT run measured, so the full claim is the both-flag run.
 #
+# Both boot legs run at TWO RAM sizes: -m 2048 (the long-standing coverage)
+# and -m 8192. The 8GiB runs are not redundant: below 4GiB firmware can only
+# place memory inside the kernel's 4GiB identity window, so a stub loaded at
+# its 5GiB preferred ImageBase -- the bug that killed the first 8GiB UEFI boot
+# while every 2GiB boot passed -- is unreachable on the smaller machine. The
+# 8GiB legs need 8GiB of host RAM.
+#
 # The OTHER half of that contract -- that a disc which cannot boot drives this
 # gate red and mints FAIL instead of inheriting the PASS already on disk -- is
 # proved on the real artefacts by tools/live_iso_selfcheck.sh, which gives the
@@ -89,6 +96,8 @@ KERNEL_BUILD_SHA=""
 [[ -s "$KERNEL_SHA_FILE" ]] && KERNEL_BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 LEG_BIOS=""
 LEG_UEFI=""
+LEG_BIOS_8192=""
+LEG_UEFI_8192=""
 
 # One field out of the receipt, addressed as a dotted path. Exit 1 when the
 # receipt, the path or the value is absent -- callers treat that as "no claim".
@@ -117,10 +126,11 @@ PY
 mint_receipt() {
     RECEIPT_PATH="$RECEIPT" REC_VERDICT="$1" \
     REC_KERNEL="$KERNEL_BUILD_SHA" REC_BIOS="$LEG_BIOS" REC_UEFI="$LEG_UEFI" \
+    REC_BIOS8="$LEG_BIOS_8192" REC_UEFI8="$LEG_UEFI_8192" \
     python3 - <<'PY'
 import json, os, time
 
-def leg(spec, iso, source):
+def leg(spec, iso, source, ram):
     if not spec:
         return None
     verdict, iso_sha, booted_kernel = spec.split(":", 2)
@@ -128,6 +138,7 @@ def leg(spec, iso, source):
     return {
         "iso": iso,
         "iso_sha256": iso_sha or None,
+        "ram_mib": ram,
         "verdict": verdict,
         "booted_kernel_sha256": booted_kernel or None,
         "booted_kernel_source": source,
@@ -143,13 +154,16 @@ doc = {
     "legs": {},
 }
 bios = leg(os.environ.get("REC_BIOS", ""), "dist/nyrqis-live.iso",
-           "/boot/kernel.elf inside the disc -- the file GRUB loaded")
+           "/boot/kernel.elf inside the disc -- the file GRUB loaded", 2048)
 uefi = leg(os.environ.get("REC_UEFI", ""), "dist/nyrqis-live-uefi.iso",
-           "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)")
-if bios:
-    doc["legs"]["bios"] = bios
-if uefi:
-    doc["legs"]["uefi"] = uefi
+           "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 2048)
+bios8 = leg(os.environ.get("REC_BIOS8", ""), "dist/nyrqis-live.iso",
+            "/boot/kernel.elf inside the disc -- the file GRUB loaded", 8192)
+uefi8 = leg(os.environ.get("REC_UEFI8", ""), "dist/nyrqis-live-uefi.iso",
+            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 8192)
+for name, entry in (("bios", bios), ("uefi", uefi), ("bios-8192", bios8), ("uefi-8192", uefi8)):
+    if entry:
+        doc["legs"][name] = entry
 path = os.environ["RECEIPT_PATH"]
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as out:
@@ -227,62 +241,104 @@ else
     echo "  note: xorriso absent -- attribution check skipped (install xorriso)"
 fi
 
+# Boot the BIOS disc at $1 MiB and require the transcript the verdict needs.
+# Wait for the TRANSCRIPT, not for a wall clock: a live disc stays up (there
+# is no exit of its own), but a fixed timeout is a claim about how fast the
+# chain prints, and the platform identity cycle redraws five full surfaces
+# before the device transcript -- a 120 s cut ended such a log mid-cycle on a
+# disc that was booting fine. The poll stops when the evidence is in and
+# still bounds a real hang.
+bios_boot_transcript() {
+    local ram="$1" log="$2"
+    rm -f "$log"
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m "$ram" -serial "file:$log" -display none -no-reboot \
+        >/dev/null 2>&1 &
+    local pid=$!
+    for _ in $(seq 1 900); do
+        if grep -q "device-mode: desktop (source: kernel cmdline)" "$log" 2>/dev/null \
+           && grep -q "devices:   framebuffer    display  bound" "$log" 2>/dev/null \
+           && grep -q "devices:   ps2-aux        input    bound" "$log" 2>/dev/null; then
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    grep -q "device-mode: desktop (source: kernel cmdline)" "$log" \
+       && grep -q "devices:   framebuffer    display  bound" "$log" \
+       && grep -q "devices:   ps2-aux        input    bound" "$log" \
+       && grep -q "read-back verified" "$log"
+}
+
 if [[ "$BOOT" == "1" ]]; then
-    echo "==> behaviour (headless boot of the disc)"
-    LEG_FAILS=$FAILS
+    echo "==> behaviour (headless boot of the disc, 2GiB and 8GiB)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 || { bad "qemu-system-x86_64 missing"; }
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then
-        LOG=target/live-iso-check.log
-        rm -f "$LOG"
-        # Wait for the TRANSCRIPT, not for a wall clock. A live disc stays up
-        # (there is no exit of its own), but a fixed timeout is a claim about
-        # how fast the chain prints, and the platform identity cycle redraws
-        # five full surfaces before the device transcript: a 120 s cut ended
-        # this log in the middle of that cycle on a disc that was booting fine.
-        # The poll waits for the very lines the verdict below asserts, so it
-        # stops when the evidence is in and still bounds a real hang.
-        qemu-system-x86_64 \
-            -cdrom "$ISO" -m 2048 -serial "file:$LOG" -display none -no-reboot \
-            >/dev/null 2>&1 &
-        BIOS_PID=$!
-        for _ in $(seq 1 900); do
-            if grep -q "device-mode: desktop (source: kernel cmdline)" "$LOG" 2>/dev/null \
-               && grep -q "devices:   framebuffer    display  bound" "$LOG" 2>/dev/null \
-               && grep -q "devices:   ps2-aux        input    bound" "$LOG" 2>/dev/null; then
-                break
+        for ram in 2048 8192; do
+            LEG_FAILS=$FAILS
+            LOG="target/live-iso-check-$ram.log"
+            if bios_boot_transcript "$ram" "$LOG"; then
+                ok "the disc boots the default entry, selects desktop, binds framebuffer + ps2-aux and verifies the display (-m $ram)"
+            else
+                bad "the disc did not reach the kernel's device-mode/autoload verdict at -m $ram (see $LOG)"
+                grep -E "device-mode|devices:" "$LOG" | sed 's/^/        /' | head -8
             fi
-            kill -0 "$BIOS_PID" 2>/dev/null || break
-            sleep 1
+            # The boot verdict is evidence about a kernel, so name it: the
+            # digest of the /boot/kernel.elf taken out of the image that was
+            # just booted. Whatever the tree built elsewhere is irrelevant.
+            if [[ -z "${EMBEDDED:-}" ]]; then
+                bad "the BIOS boot at -m $ram cannot be tied to a kernel digest (no extracted /boot/kernel.elf -- is xorriso installed?)"
+            elif [[ -n "$KERNEL_BUILD_SHA" && "$EMBEDDED" != "$KERNEL_BUILD_SHA" ]]; then
+                bad "the disc booted kernel $EMBEDDED at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the image is not this build"
+            else
+                ok "and the kernel it booted is $EMBEDDED -- the build the tree records (-m $ram)"
+            fi
+            LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):${EMBEDDED:-}"
+            if [[ "$ram" == "8192" ]]; then
+                LEG_BIOS_8192="$LEG_SPEC"
+            else
+                LEG_BIOS="$LEG_SPEC"
+            fi
         done
-        kill "$BIOS_PID" 2>/dev/null
-        wait "$BIOS_PID" 2>/dev/null
-        if grep -q "device-mode: desktop (source: kernel cmdline)" "$LOG" \
-           && grep -q "devices:   framebuffer    display  bound" "$LOG" \
-           && grep -q "devices:   ps2-aux        input    bound" "$LOG" \
-           && grep -q "read-back verified" "$LOG"; then
-            ok "the disc boots the default entry, selects desktop, binds framebuffer + ps2-aux and verifies the display"
-        else
-            bad "the disc did not reach the kernel's device-mode/autoload verdict (see $LOG)"
-            grep -E "device-mode|devices:" "$LOG" | sed 's/^/        /' | head -8
-        fi
-        # The boot verdict is evidence about a kernel, so name it: the digest
-        # of the /boot/kernel.elf taken out of the image that was just booted.
-        # Whatever the tree built elsewhere is irrelevant here.
-        if [[ -z "${EMBEDDED:-}" ]]; then
-            bad "the BIOS boot cannot be tied to a kernel digest (no extracted /boot/kernel.elf -- is xorriso installed?)"
-        elif [[ -n "$KERNEL_BUILD_SHA" && "$EMBEDDED" != "$KERNEL_BUILD_SHA" ]]; then
-            bad "the disc booted kernel $EMBEDDED but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the image is not this build"
-        else
-            ok "and the kernel it booted is $EMBEDDED -- the build the tree records"
-        fi
-        LEG_BIOS="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):${EMBEDDED:-}"
     fi
 fi
 
+# Boot the UEFI disc under OVMF at $1 MiB into $2 and require the stub+display
+# transcript; $3 is that boot's writable variable store.
+uefi_boot_transcript() {
+    local ram="$1" log="$2" vars="$3"
+    cp "$VARSTEMPLATE" "$vars"
+    rm -f "$log"
+    qemu-system-x86_64 \
+        -machine q35 -m "$ram" \
+        -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+        -drive if=pflash,format=raw,file="$vars" \
+        -cdrom "$UISO" -serial "file:$log" \
+        -display none -no-reboot >/dev/null 2>&1 &
+    local pid=$!
+    for _ in $(seq 1 1200); do
+        if grep -q "nyrqis ubld: stub alive under UEFI" "$log" 2>/dev/null \
+           && grep -q "^nyrqis ubld: GOP " "$log" 2>/dev/null \
+           && grep -q "devices: display -- .* 32bpp .*read-back verified" "$log" 2>/dev/null \
+           && grep -q "device-mode: shell rendered" "$log" 2>/dev/null; then
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    grep -q "nyrqis ubld: stub alive under UEFI" "$log" \
+       && grep -q "^nyrqis ubld: GOP " "$log" \
+       && grep -q "devices: display -- .* 32bpp .*read-back verified" "$log" \
+       && grep -q "device-mode: shell rendered" "$log"
+}
+
 if [[ "$UEFI_BOOT" == "1" ]]; then
     echo
-    echo "==> UEFI disc (the signed stub, not GRUB)"
-    LEG_FAILS=$FAILS
+    echo "==> UEFI disc (the signed stub, not GRUB; 2GiB and 8GiB)"
     UISO=dist/nyrqis-live-uefi.iso
     if [[ ! -s "$UISO" ]]; then
         bad "$UISO missing -- run ./tools/make_live_iso.sh"
@@ -303,57 +359,36 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
         if command -v qemu-system-x86_64 >/dev/null 2>&1; then
             VARSTEMPLATE=uefi/tools/OVMF_VARS_4M.fd
             CODE=uefi/tools/OVMF_CODE_4M.fd
-            VARS=target/live-uefi-vars.fd
-            LOG=target/live-uefi-check.log
             if [[ -s "$VARSTEMPLATE" && -s "$CODE" ]]; then
-                cp "$VARSTEMPLATE" "$VARS"
-                rm -f "$LOG"
-                # The disc stays UP (it is a live medium, not a test
-                # build), so only the transcript is under test -- and the poll
-                # below stops QEMU as soon as that transcript holds the lines
-                # the verdict asserts, rather than after a fixed number of
-                # seconds the growing demo chain can outrun.
-                qemu-system-x86_64 \
-                    -machine q35 -m 2048 \
-                    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-                    -drive if=pflash,format=raw,file="$VARS" \
-                    -cdrom "$UISO" -serial "file:$LOG" \
-                    -display none -no-reboot >/dev/null 2>&1 &
-                UEFI_PID=$!
-                for _ in $(seq 1 1200); do
-                    if grep -q "nyrqis ubld: stub alive under UEFI" "$LOG" 2>/dev/null \
-                       && grep -q "^nyrqis ubld: GOP " "$LOG" 2>/dev/null \
-                       && grep -q "devices: display -- .* 32bpp .*read-back verified" "$LOG" 2>/dev/null \
-                       && grep -q "device-mode: shell rendered" "$LOG" 2>/dev/null; then
-                        break
+                for ram in 2048 8192; do
+                    LEG_FAILS=$FAILS
+                    VARS="target/live-uefi-vars-$ram.fd"
+                    LOG="target/live-uefi-check-$ram.log"
+                    if uefi_boot_transcript "$ram" "$LOG" "$VARS"; then
+                        ok "OVMF boots the disc through OUR stub: carrier walked, GOP handed over, shell rendered and verified (-m $ram)"
+                    else
+                        bad "the UEFI disc did not reach the stub+display verdict at -m $ram (see $LOG)"
+                        grep -E "nyrqis ubld|device-mode|devices: display" "$LOG" | sed 's/^/        /' | head -8
                     fi
-                    kill -0 "$UEFI_PID" 2>/dev/null || break
-                    sleep 1
+                    # There is no kernel file to extract here, so the tie comes
+                    # from the stub itself: it hashes the kernel bytes it loads and
+                    # refuses to load them when they disagree with the build-time
+                    # digest, so its printed digest IS the kernel this boot ran.
+                    UBLD_KERNEL="$(tr -d '\r' < "$LOG" | sed -n 's/^nyrqis ubld: kernel image sha256 computed = \([0-9a-f]\{64\}\)$/\1/p' | tail -1)"
+                    if [[ -z "$UBLD_KERNEL" ]]; then
+                        bad "the stub's transcript at -m $ram names no kernel digest -- the UEFI boot cannot be tied to a build"
+                    elif [[ -n "$KERNEL_BUILD_SHA" && "$UBLD_KERNEL" != "$KERNEL_BUILD_SHA" ]]; then
+                        bad "the stub booted kernel $UBLD_KERNEL at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the disc is not this build"
+                    else
+                        ok "and the kernel it loaded is $UBLD_KERNEL -- the build the tree records (-m $ram)"
+                    fi
+                    LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$UBLD_KERNEL"
+                    if [[ "$ram" == "8192" ]]; then
+                        LEG_UEFI_8192="$LEG_SPEC"
+                    else
+                        LEG_UEFI="$LEG_SPEC"
+                    fi
                 done
-                kill "$UEFI_PID" 2>/dev/null
-                wait "$UEFI_PID" 2>/dev/null
-                if grep -q "nyrqis ubld: stub alive under UEFI" "$LOG" \
-                   && grep -q "^nyrqis ubld: GOP " "$LOG" \
-                   && grep -q "devices: display -- .* 32bpp .*read-back verified" "$LOG" \
-                   && grep -q "device-mode: shell rendered" "$LOG"; then
-                    ok "OVMF boots the disc through OUR stub: carrier walked, GOP handed over, shell rendered and verified"
-                else
-                    bad "the UEFI disc did not reach the stub+display verdict (see $LOG)"
-                    grep -E "nyrqis ubld|device-mode|devices: display" "$LOG" | sed 's/^/        /' | head -8
-                fi
-                # There is no kernel file to extract here, so the tie comes
-                # from the stub itself: it hashes the kernel bytes it loads and
-                # refuses to load them when they disagree with the build-time
-                # digest, so its printed digest IS the kernel this boot ran.
-                UBLD_KERNEL="$(tr -d '\r' < "$LOG" | sed -n 's/^nyrqis ubld: kernel image sha256 computed = \([0-9a-f]\{64\}\)$/\1/p' | tail -1)"
-                if [[ -z "$UBLD_KERNEL" ]]; then
-                    bad "the stub's transcript names no kernel digest -- the UEFI boot cannot be tied to a build"
-                elif [[ -n "$KERNEL_BUILD_SHA" && "$UBLD_KERNEL" != "$KERNEL_BUILD_SHA" ]]; then
-                    bad "the stub booted kernel $UBLD_KERNEL but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the disc is not this build"
-                else
-                    ok "and the kernel it loaded is $UBLD_KERNEL -- the build the tree records"
-                fi
-                LEG_UEFI="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$UBLD_KERNEL"
             else
                 bad "OVMF firmware blobs missing under uefi/tools/ -- cannot boot the UEFI disc"
             fi
@@ -393,12 +428,14 @@ else
         STALE=1
     fi
     LEGS_CLAIMED=""
-    for leg in bios uefi; do
+    for leg in bios uefi bios-8192 uefi-8192; do
         RECORDED_ISO_SHA="$(receipt_field "legs.$leg.iso_sha256" || true)"
         [[ -n "$RECORDED_ISO_SHA" ]] || continue
         LEGS_CLAIMED="${LEGS_CLAIMED:+$LEGS_CLAIMED+}$leg"
-        LEG_ISO="dist/nyrqis-live.iso"
-        [[ "$leg" == "uefi" ]] && LEG_ISO="dist/nyrqis-live-uefi.iso"
+        case "$leg" in
+            uefi*) LEG_ISO="dist/nyrqis-live-uefi.iso" ;;
+            *)     LEG_ISO="dist/nyrqis-live.iso" ;;
+        esac
         if [[ ! -s "$LEG_ISO" ]]; then
             bad "the receipt records a $leg boot but $LEG_ISO is gone -- the claim has no artefact behind it"
             STALE=1
