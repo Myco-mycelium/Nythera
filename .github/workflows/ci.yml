@@ -920,7 +920,7 @@ jobs:
         run: |
           mkdir -p target
           set +e
-          (cd nykernel-package/source/nykernel && ./tools/check_live_iso.sh --boot) > target/live-iso.log 2>&1; S=$?
+          ./tools/check_live_iso.sh --boot > target/live-iso.log 2>&1; S=$?
           set -e
           if [[ $S -ne 0 ]]; then
             ./tools/ci_emit_annotations.sh target/live-iso.log LiveIso || true
