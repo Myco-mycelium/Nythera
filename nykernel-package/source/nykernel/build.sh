@@ -277,10 +277,14 @@ _win32_appsize=$(objdump -p userprog/win32_console.exe | awk '/SizeOfImage/{prin
 # GNU ld 2.42 on Linux pads the SAME tranche-12 code by a further 0x18
 # (0x328): the last export is still RVA 0x12d4, inside the kernel's 0x310
 # window, and every EAT entry is byte-identical -- only the trailing NOPs
-# differ. 0x328 is therefore the named Linux layout, not drift.
+# differ. The CI runner's binutils pads the same code to 0x308 instead: RVA
+# 0x1000 and every EAT entry are still identical, and 0x308 is still inside
+# the 0x310 window. Each value below is a NAMED layout, not a range; a new
+# one is drift and must arrive with the same evidence.
 if [[ "$_win32_text" != "0000190000001000 00000310" && \
       "$_win32_text" != "0000190000001000 000002f0" && \
-      "$_win32_text" != "0000190000001000 00000328" ]]; then
+      "$_win32_text" != "0000190000001000 00000328" && \
+      "$_win32_text" != "0000190000001000 00000308" ]]; then
     echo "FAIL: kernel32.dll .text drifted ($_win32_text); update experimental::win32's TEXT_RVA/TEXT_SIZE pins" >&2; exit 1
 fi
 if [[ "$_win32_data" != "0000190000002000 00000040" ]]; then
