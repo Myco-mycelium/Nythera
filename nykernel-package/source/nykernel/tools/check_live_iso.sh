@@ -45,7 +45,11 @@
 # place memory inside the kernel's 4GiB identity window, so a stub loaded at
 # its 5GiB preferred ImageBase -- the bug that killed the first 8GiB UEFI boot
 # while every 2GiB boot passed -- is unreachable on the smaller machine. The
-# 8GiB legs need 8GiB of host RAM.
+# 8GiB legs need 8GiB of host RAM that QEMU can actually allocate. When this
+# host cannot give QEMU that much, QEMU exits before the guest runs and says so
+# on stderr ("cannot set up guest memory"); that leg is reported as SKIP and
+# left out of the receipt, which records only the legs actually measured. A
+# machine limit must not read as a kernel that failed to boot.
 #
 # The OTHER half of that contract -- that a disc which cannot boot drives this
 # gate red and mints FAIL instead of inheriting the PASS already on disk -- is
@@ -98,6 +102,7 @@ LEG_BIOS=""
 LEG_UEFI=""
 LEG_BIOS_8192=""
 LEG_UEFI_8192=""
+HOST_SKIPS=0
 
 # One field out of the receipt, addressed as a dotted path. Exit 1 when the
 # receipt, the path or the value is absent -- callers treat that as "no claim".
@@ -241,6 +246,31 @@ else
     echo "  note: xorriso absent -- attribution check skipped (install xorriso)"
 fi
 
+# Did this boot never happen because the HOST could not furnish the guest RAM?
+# $1 is the RAM the leg asked for, $2 that boot's QEMU stderr. QEMU refuses to
+# start in that case (it exits before the guest runs) and says so on stderr --
+# "cannot set up guest memory 'pc.ram'" on this Windows build, other wordings
+# elsewhere -- so this is evidence about the machine, not about the disc.
+# Only the 8GiB legs may be skipped this way: a 2GiB refusal means the gate's
+# own machine cannot run the long-standing leg, which is a harness fault and
+# must stay red rather than quietly shrinking the claim.
+host_ram_refusal() {
+    local ram="$1" err="$2"
+    [[ "$ram" == "8192" ]] || return 1
+    [[ -s "$err" ]] || return 1
+    grep -qiE "cannot set up guest memory|cannot allocate|failed to allocate|out of memory|not enough memory" "$err"
+}
+
+# Report an 8GiB leg the host could not run, in the gate's own output and in
+# words that cannot be mistaken for a kernel verdict. The leg's LEG_* variable
+# stays empty, so the receipt lists only what was measured.
+skip_host_ram() {
+    local ram="$1" err="$2"
+    HOST_SKIPS=$((HOST_SKIPS + 1))
+    echo "  SKIP: -m $ram needs 8GiB of guest RAM this host cannot give QEMU (it refused to start: $(sed -n '1p' "$err" | tr -d '\r'))"
+    echo "        that is a limit of the machine running the gate, NOT a verdict about this disc; the leg is left out of the receipt"
+}
+
 # Boot the BIOS disc at $1 MiB and require the transcript the verdict needs.
 # Wait for the TRANSCRIPT, not for a wall clock: a live disc stays up (there
 # is no exit of its own), but a fixed timeout is a claim about how fast the
@@ -250,10 +280,10 @@ fi
 # still bounds a real hang.
 bios_boot_transcript() {
     local ram="$1" log="$2"
-    rm -f "$log"
+    rm -f "$log" "$log.qemu"
     qemu-system-x86_64 \
         -cdrom "$ISO" -m "$ram" -serial "file:$log" -display none -no-reboot \
-        >/dev/null 2>&1 &
+        >/dev/null 2>"$log.qemu" &
     local pid=$!
     for _ in $(seq 1 900); do
         if grep -q "device-mode: desktop (source: kernel cmdline)" "$log" 2>/dev/null \
@@ -281,9 +311,13 @@ if [[ "$BOOT" == "1" ]]; then
             LOG="target/live-iso-check-$ram.log"
             if bios_boot_transcript "$ram" "$LOG"; then
                 ok "the disc boots the default entry, selects desktop, binds framebuffer + ps2-aux and verifies the display (-m $ram)"
+            elif host_ram_refusal "$ram" "$LOG.qemu"; then
+                skip_host_ram "$ram" "$LOG.qemu"
+                continue
             else
                 bad "the disc did not reach the kernel's device-mode/autoload verdict at -m $ram (see $LOG)"
                 grep -E "device-mode|devices:" "$LOG" | sed 's/^/        /' | head -8
+                [[ -s "$LOG.qemu" ]] && sed -n '1,2s/^/        qemu: /p' "$LOG.qemu"
             fi
             # The boot verdict is evidence about a kernel, so name it: the
             # digest of the /boot/kernel.elf taken out of the image that was
@@ -310,19 +344,27 @@ fi
 uefi_boot_transcript() {
     local ram="$1" log="$2" vars="$3"
     cp "$VARSTEMPLATE" "$vars"
-    rm -f "$log"
+    rm -f "$log" "$log.qemu"
     qemu-system-x86_64 \
         -machine q35 -m "$ram" \
         -drive if=pflash,format=raw,readonly=on,file="$CODE" \
         -drive if=pflash,format=raw,file="$vars" \
         -cdrom "$UISO" -serial "file:$log" \
-        -display none -no-reboot >/dev/null 2>&1 &
+        -display none -no-reboot >/dev/null 2>"$log.qemu" &
     local pid=$!
     for _ in $(seq 1 1200); do
         if grep -q "nyrqis ubld: stub alive under UEFI" "$log" 2>/dev/null \
            && grep -q "^nyrqis ubld: GOP " "$log" 2>/dev/null \
            && grep -q "devices: display -- .* 32bpp .*read-back verified" "$log" 2>/dev/null \
            && grep -q "device-mode: shell rendered" "$log" 2>/dev/null; then
+            break
+        fi
+        # And the failure has a transcript too: OVMF's BDS prints this only after
+        # it has exhausted every boot option and is waiting for a keypress the
+        # harness never sends, so no further line can arrive. Stopping here keeps
+        # the wait about the transcript rather than the clock -- the bound is 20
+        # minutes, and the gate now boots this leg twice per mutant run.
+        if grep -q "BdsDxe: No bootable option or device was found" "$log" 2>/dev/null; then
             break
         fi
         kill -0 "$pid" 2>/dev/null || break
@@ -366,9 +408,13 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                     LOG="target/live-uefi-check-$ram.log"
                     if uefi_boot_transcript "$ram" "$LOG" "$VARS"; then
                         ok "OVMF boots the disc through OUR stub: carrier walked, GOP handed over, shell rendered and verified (-m $ram)"
+                    elif host_ram_refusal "$ram" "$LOG.qemu"; then
+                        skip_host_ram "$ram" "$LOG.qemu"
+                        continue
                     else
                         bad "the UEFI disc did not reach the stub+display verdict at -m $ram (see $LOG)"
                         grep -E "nyrqis ubld|device-mode|devices: display" "$LOG" | sed 's/^/        /' | head -8
+                        [[ -s "$LOG.qemu" ]] && sed -n '1,2s/^/        qemu: /p' "$LOG.qemu"
                     fi
                     # There is no kernel file to extract here, so the tie comes
                     # from the stub itself: it hashes the kernel bytes it loads and
@@ -401,6 +447,12 @@ fi
 # minting then fails, the tree is left with NO claim rather than yesterday's
 # PASS standing in for a boot nobody did.
 if [[ "$BOOT" == "1" || "$UEFI_BOOT" == "1" ]]; then
+    if [[ "$HOST_SKIPS" -gt 0 ]]; then
+        echo
+        echo "  note: $HOST_SKIPS 8GiB leg(s) were NOT measured -- this host could not give QEMU 8GiB, so the"
+        echo "        receipt below covers 2GiB only. That is a host limit, not a kernel failure: run the gate"
+        echo "        on a machine with 8GiB to earn the 8GiB claim."
+    fi
     echo
     echo "==> boot receipt (a boot verdict is evidence about one kernel)"
     rm -f "$RECEIPT"

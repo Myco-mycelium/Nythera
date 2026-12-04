@@ -37,7 +37,8 @@
 #      the UEFI leg FAIL, NO booted kernel and the mutant's digest -- i.e. a
 #      refusal, not the previous PASS wearing a new timestamp.
 #   5. restores the discs byte-for-byte (cmp, then sha256sum -c), re-runs the
-#      gate, and requires a PASS receipt naming both legs and this kernel.
+#      gate, and requires a PASS receipt naming every leg it ran and this
+#      kernel. The 8GiB legs are checked when the host could run them.
 #   6. leaves the tree as it found it: a re-earned receipt that is the same
 #      claim as the recorded one (only "generated" differs) is replaced by the
 #      recorded bytes, because a timestamp is not evidence and a dirty tree is
@@ -45,9 +46,11 @@
 #      kept and this check FAILS, saying it has to be committed: the one
 #      outcome it must never produce is "PASS" over a modified dist/.
 #
-# Cost: two real boot runs, so roughly a quarter of an hour (the BIOS leg is
-# bounded at 120 s and the UEFI leg at 300 s, and the mutant rides that
-# timeout). That is the price of not editing a transcript.
+# Cost: two real gate runs of four boots each (BIOS and UEFI at 2GiB and
+# 8GiB). The BIOS legs answer in under a minute; the mutant UEFI legs are the
+# expensive part, because the firmware sits in its shell and the runner waits
+# out the transcript bound (1200 s) before calling them failed. That is the
+# price of not editing a transcript.
 #
 # Requires the toolchain the gate itself needs -- qemu-system-x86_64, xorriso,
 # mformat/mcopy/mmd and the OVMF blobs -- on PATH; ./tools/install_boot_tools.sh
@@ -296,7 +299,7 @@ else
     bad "the gate failed without naming the UEFI boot verdict"
     grep -E "^  FAIL" "$LOG1" | head -4 | sed 's/^/        /'
 fi
-if grep -qF "the stub's transcript names no kernel digest" "$LOG1"; then
+if grep -qE "the stub's transcript at -m (2048|8192) names no kernel digest" "$LOG1"; then
     ok "and said the boot cannot be tied to a kernel -- no booted digest to record"
 else
     bad "the gate did not say the failed boot names no kernel digest"
@@ -351,6 +354,28 @@ else
     else
         bad "the BIOS leg is recorded '${NEW_BIOS_VERDICT:-absent}' although it booted"
     fi
+    # The gate now also boots at 8GiB; those legs are part of the same claim, so
+    # the FAIL receipt has to describe them too. On a host that cannot give QEMU
+    # 8GiB the gate skips them and says so, and this run cannot check them here.
+    if receipt field "$RECEIPT" legs.uefi-8192.verdict >/dev/null 2>&1; then
+        if [[ "$(receipt field "$RECEIPT" legs.uefi-8192.verdict)" == "FAIL" ]]; then
+            ok "the 8GiB UEFI leg is recorded FAIL as well"
+        else
+            bad "the 8GiB UEFI leg is recorded '$(receipt field "$RECEIPT" legs.uefi-8192.verdict)' after it failed to boot"
+        fi
+        if [[ -z "$(receipt field "$RECEIPT" legs.uefi-8192.booted_kernel_sha256 || true)" ]]; then
+            ok "and it names no booted kernel either"
+        else
+            bad "the 8GiB UEFI FAIL leg still names a booted kernel"
+        fi
+    else
+        echo "  note: no 8GiB UEFI leg in the receipt -- this host could not give QEMU 8GiB, so it was skipped"
+    fi
+    if [[ "$(receipt field "$RECEIPT" legs.bios-8192.verdict || true)" == "PASS" ]]; then
+        ok "and the 8GiB BIOS leg is PASS -- the 8GiB failure is confined to the UEFI disc"
+    elif receipt field "$RECEIPT" legs.bios-8192.verdict >/dev/null 2>&1; then
+        bad "the 8GiB BIOS leg is recorded '$(receipt field "$RECEIPT" legs.bios-8192.verdict)' although it booted"
+    fi
 fi
 
 # ---- restore, and PROVE the restore --------------------------------------
@@ -384,10 +409,23 @@ fi
 RE_VERDICT="$(receipt field "$RECEIPT" verdict || true)"
 RE_BIOS="$(receipt field "$RECEIPT" legs.bios.booted_kernel_sha256 || true)"
 RE_UEFI="$(receipt field "$RECEIPT" legs.uefi.booted_kernel_sha256 || true)"
+RE_BIOS8="$(receipt field "$RECEIPT" legs.bios-8192.booted_kernel_sha256 || true)"
+RE_UEFI8="$(receipt field "$RECEIPT" legs.uefi-8192.booted_kernel_sha256 || true)"
 if [[ "$RE_VERDICT" == "PASS" && "$RE_BIOS" == "$BUILD_SHA" && "$RE_UEFI" == "$BUILD_SHA" ]]; then
     ok "the minted receipt is a PASS and both legs name kernel $BUILD_SHA"
 else
     bad "the re-earned receipt is not a PASS over this kernel (verdict ${RE_VERDICT:-unreadable}, bios ${RE_BIOS:-none}, uefi ${RE_UEFI:-none})"
+fi
+# Absent 8GiB legs mean the host skipped them (the gate says SKIP and leaves the
+# claim at 2GiB); present ones have to name the same kernel as the rest.
+if [[ -n "$RE_BIOS8$RE_UEFI8" ]]; then
+    if [[ "$RE_BIOS8" == "$BUILD_SHA" || -z "$RE_BIOS8" ]] && [[ "$RE_UEFI8" == "$BUILD_SHA" || -z "$RE_UEFI8" ]]; then
+        ok "and every 8GiB leg it ran names the same kernel ($BUILD_SHA)"
+    else
+        bad "an 8GiB leg names a different kernel (bios-8192 ${RE_BIOS8:-none}, uefi-8192 ${RE_UEFI8:-none})"
+    fi
+else
+    echo "  note: no 8GiB leg in the re-earned receipt -- this host could not give QEMU 8GiB, so the claim is 2GiB only"
 fi
 if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"
