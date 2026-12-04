@@ -25,7 +25,38 @@ prerequisites, it also now loads and executes a real, genuine Windows
 PE32+ executable's own code in ring 3 -- the first actual Phase 5
 capability, not just another prerequisite -- and parses and validates
 a real, checksum-correct Android DEX file's container format, the
-first actual Phase 6 capability. Every claim below is backed by an
+first actual Phase 6 capability. It also now runs a real Windows
+console program against a real `kernel32.dll` whose twenty-two exports --
+`GetStdHandle`, `WriteFile`, `GetTickCount`, `ExitProcess`,
+`CreateFileA`, `ReadFile`, `CloseHandle`, `GetLastError`, `SetLastError`,
+`GetCommandLineA`, `GetModuleHandleA`, `GetProcAddress`, `LoadLibraryA`,
+`GetModuleFileNameA`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`, `HeapSize`,
+`HeapReAlloc`, `FreeLibrary` -- the kernel performs itself
+in ring 0, the file calls against a small read-only in-memory volume and
+a client-writable heap region:
+twenty functions out of the tens of thousands kernel32 exposes, and not
+Windows compatibility (no NT system-call layer under them, no
+directories or writes, and `ExitProcess` records its code and
+returns), but the first actual Win32 API surface. A second provider
+DLL (`nyrqis.dll`, which the client never imports from) registers as its
+own row of loader state, so a name now resolves only in the module that
+exports it -- proving the module table's rows are per-module rather than
+one list consulted for any handle. `GetProcAddress` also serves Windows'
+ordinal form: the number is resolved through the provider's own declared
+`OrdinalBase` (the second provider declares 10, so its exports are ordinals
+10 and 11), never treated as a bare EAT index. The same table now CHASES a
+forwarded export: `nyrqis.dll`'s `NyrqisTick` slot holds the string
+`kernel32.dll.GetTickCount`, so the call answers kernel32's real
+`GetTickCount` (which the client then calls), while a forwarder to an export
+the target module lacks answers `ERROR_PROC_NOT_FOUND`. The table now GROWS AT
+RUNTIME: `LoadLibraryA` reads a real PE32+ DLL (`nyrqis_dyn.dll`, a file on
+the volume, never embedded in the kernel), maps it at its own `ImageBase`,
+adds a row, and the same forwarder question that failed before the load now
+answers that module's own export -- which the client calls (42) -- while
+`FreeLibrary` drops the row and the question fails again. Loading one file
+twice answers the same handle and bumps a reference count; the table's fourth
+row is the runtime one, and a fifth registration is `ERROR_OUTOFMEMORY`. Every
+claim below is backed by an
 actual QEMU boot transcript, not a design document.
 
 ## Try it
@@ -58,6 +89,129 @@ toolchain; `build.sh` locates it automatically), `grub-mkrescue`/`xorriso`,
 and `qemu-system-x86_64`. On Ubuntu the last three are `apt` packages;
 `build.sh` and `tools/qemu_boot_test.sh` are self-contained otherwise.
 
+Without root, `./tools/install_boot_tools.sh` installs QEMU, GRUB, xorriso
+and mtools into a user-space root (proot + an Ubuntu base rootfs) and puts
+shims on `PATH`, so the boot gates run unchanged.
+
+From Windows (Git Bash or MSYS2), `build.sh`, `tools/make_live_iso.sh` and
+`tools/check_live_iso.sh` source `tools/win_toolchain.sh`, which exposes a
+private userspace toolchain under `~/.cache/nyrqis-win-tools` (no admin
+rights): MSYS2 with `mingw-w64-ucrt-x86_64-{binutils,gcc,qemu,mtools}` plus
+`xorriso`, the ELF cross binutils, GRUB's Windows build, and the OVMF blobs
+copied to `uefi/tools/OVMF_{CODE,VARS}_4M.fd`. That script's header lists the
+exact layout, and it explains the three Windows-specific shapes the gates
+learned: two GNU ld emulations behind `as`/`ld` dispatchers, `pe_stamp`
+writing `SOURCE_DATE_EPOCH` over both PE timestamp copies because MinGW's
+linker ignores it, the `rust-lld.exe` spelling, and the one argument MSYS
+does not translate: a path behind qemu's `file:` prefix. `-serial
+"file:/tmp/x.log"` reaches the native qemu as `C:\tmp\x.log`, so the
+transcript lands outside the tree (or qemu refuses to start), and the gates
+therefore pass repo-relative disc and serial paths; an absolute temp path
+would need `cygpath -m` at the call site.
+
+That cache is created by `./tools/setup_win_toolchain.sh`, one command on an
+empty tree: it downloads the pinned MSYS2 base, GRUB and OVMF archives, runs
+`pacman` for the hosted packages, and verifies every resulting version against
+the numbers the gates expect. `--plan` prints the steps and URLs without
+fetching anything; `--verify` re-checks an existing cache and exits non-zero
+if any piece is missing. It is the first thing to run on a new Windows box,
+before `build.sh`.
+
+Host-side build scripts link through the `x86_64-pc-windows-gnu` port of the
+same pinned rustc, since the MSVC port needs Visual Studio's `link.exe` and
+the Windows SDK, which a plain Windows box does not have.
+
+`./tools/gate_env.sh` checks what the gates assume -- a path short enough for
+a 108-byte unix socket (proot's monitor-socket trap), the QEMU/GRUB pair, the
+`/tmp/nybin` shims, clippy, and whether `/usr/bin/time` exists (on this image
+it does not) -- and names the broken assumption instead of leaving a 127 or a
+hang. All three boot gates run it first (`--quiet`), so a missing requirement
+fails at the top with a sentence rather than in the middle with a 127. A
+missing `grub-mkrescue` is the one case it reports instead of failing: the
+disc gates fall back to `grub-mkimage`, so the environment stays READY and a
+`blocked gates` line names the four gates that build their own test ISO and
+cannot run on that host.
+
+`build.sh` runs two style gates on every build, so all four boot gates inherit
+them. Both skip cleanly when clippy is absent (install it with `rustup
+component add clippy`; `rust-toolchain.toml` lists it), and
+`SHADOW_CHECK_REQUIRED=1` turns that skip into a failure -- which is what CI
+sets, so a runner without clippy fails there rather than passing with the
+check never having run.
+
+* `./tools/shadow_check.sh` turns on clippy's `shadow_unrelated` /
+  `shadow_same` lints (off by default, so clippy's silence never meant
+  anything) and fails the build on any shadowing beyond
+  `tools/shadow_baseline.txt` -- the bug class that once let a failing
+  block-device claim print another leg's record and still say `matches`. The
+  baseline is now EMPTY: all ten recorded sites were renamed rather than
+  excused. `--update` refuses to baseline more than `SHADOW_GROW_MAX` (2) new
+  sites unless `--allow-grow` is passed, so "just re-baseline it" cannot
+  erase the allowance in one command.
+* `./tools/lint_ratchet.py` applies the same ratchet to the lints whose
+  failure mode is an abort or a wrong table row: `unwrap_used`,
+  `expect_used`, `indexing_slicing`, scoped to `src/` minus `src/porting/`
+  and `src/experimental/`, baselined in `tools/lint_baseline.txt`.
+  `as_conversions` and `arithmetic_side_effects` are deliberately NOT
+  ratcheted yet (842 and 404 sites in scope: they need a conversion pass
+  first, not a baseline nobody can review). `SKIP_LINT_RATCHET=1` opts out.
+
+The verdict function writes the words `matches`/`MISMATCH` in exactly one
+place (`verdict_word!` in `src/service84.rs`) and folds every printed leg
+into the running verdict through `claim!`, so a leg cannot be printed without
+being counted. That is not cosmetic: before this, eight printed legs
+(`cap_ok`, `ipc_ok`, `shm_ok`, `reply_ok`, `input_poll_ok`, `two_ok`,
+`map_ok`, `peer_ok`) were missing from the hand-written `ok` chain and
+`stored_ok` was counted twice -- the block-info bug's shape, one layer up.
+
+`./tools/gate_selfcheck.sh` is the meta-gate: it takes a real transcript
+(`target/svc84-proof-last.log`, saved by every passing proof run), deletes one
+piece of evidence at a time -- the CPL 3 claim, a leg's `matches`, the
+kernel's `-- OK` -- and requires the proof gate to reject each mutation for
+the right reason, while the unmutated transcript still passes. The proof gate
+also COUNTS the distinct legs in the verdict (26) so a leg that stops running
+cannot leave a smaller, quieter green.
+
+`./tools/live_iso_selfcheck.sh` is the same idea for the live discs, on the
+real artefacts instead of a transcript: it gives the UEFI disc an unloadable
+`BOOTX64.EFI` (same El Torito layout, its own digest re-recorded, so the
+integrity check has nothing to complain about), requires `check_live_iso.sh
+--boot --uefi-boot` to exit non-zero and mint a receipt that reads
+`verdict: FAIL` with no booted kernel for that leg -- not the PASS already on
+disk -- then restores both discs from a backup and re-earns the PASS, leaving
+`dist/` unmodified. It refuses to start without a PASS receipt covering the
+discs, since a red gate proves nothing when there was no claim a failed boot
+could have inherited.
+
+`./tools/run_gate.sh <gate>` wraps any gate: it keeps the transcript in
+`target/receipts/`, writes a JSON receipt (verdict, OK/PASS/FAIL line counts,
+leg count, pinned hashes) and compares it with a reference, so a verdict that
+shrank is reported as drift instead of scrolling past. The reference is the
+previous run here if there is one, otherwise the committed known-good receipt
+in `tools/receipts_known_good/` -- which is why a fresh clone can diff its
+first run. With neither it prints `drift comparison SKIPPED` and the command
+that fixes that, rather than a reassuring nothing. `--record` promotes a
+passing run's receipt to the committed reference (refreshed deliberately, in a
+reviewable diff; growth in the counts is never drift, only shrinkage is). CI
+runs the BIOS and device gates through it, requires the receipt to say PASS
+when the gate does, and uploads `target/receipts/` as an artifact.
+The proof gate can also replay a saved transcript with no QEMU
+(`./tools/svc84_proof_test.sh --replay <log>`), which is what makes the
+meta-gate possible and what makes a verdict re-checkable in a second.
+
+### What these gates cannot see
+
+A green board is not a proof of everything, and the gaps are worth naming:
+
+| Gate | Blind spot | Why it is not covered yet |
+|---|---|---|
+| shadow check | field/type-name reuse, and `src/porting/` by scope | those are not locals; the lint is about locals |
+| abort ratchet | `as` truncation and arithmetic wrap | 1246 sites in scope: needs a conversion pass before a baseline can mean anything |
+| proof gate | a per-row REFUSAL matrix beyond the twenty-five cells probed: 43 rows are served, and a row that validates before acting is only proven to refuse the arguments `tools/svc84_refusals.md` names (forged handle, handle above `u32::MAX`, zero or oversized length, misaligned non-user pointer, read-only destination, absent state). The matrix (`REFUSAL_MATRIX` in `src/service84.rs`, probes at `BUF+12288`, destinations on the deliberately non-writable `PROOF_RO` page) pins each probed cell's errno and each cell's NO-EFFECT witness (the canary the refused call would have written, the caller's live capability still answering `0x4c`, the boot-adopted region's live window still reading its `WITNESS!` marker through a fresh `0x4c`, LBA 16 byte-identical to a pre-probe baseline), and the gate pins one fold over every answer followed by every witness; rows that mutate before they validate need a probe in their own process | the remaining rows are a `RefusalRow` plus ~10 instructions each (`tools/svc84_refusals.md` has the steps); the known blockers are rows whose refusal can only be reached after they already allocate or queue (`0x4f` is a cell, not a blocker: it settles its length before it maps) |
+| proof gate | timing and interrupt interaction during the proof | the gate asserts values, not schedules |
+| boot gates | anything the kernel prints but does not assert | the gate's patterns are the contract |
+| device gate | layout correctness beyond the measured landmarks | screendumps are checked at named coordinates |
+
 ## What's proven, at a glance
 
 | Capability | Where | Status |
@@ -89,7 +243,10 @@ and `qemu-system-x86_64`. On Ubuntu the last three are `apt` packages;
 | PE32+ import resolution: GetProcAddress-complete (named/ordinal/forwarded exports) + bound imports (stamp-verified honor / visible stale discard, forwarder refs incl. two-ref chains) + delay-load imports (eager resolve through the same registry, typed refusals of old-BIND descriptors and of structural corruption: unknown grAttrs, broken INT==IAT, pre-VC7 VA form, and a real VA-form descriptor in a relocated image; the descriptor-array 16 / thunk-array 64 caps proven EXCLUSIVE from both sides -- 17 descriptors and 65 thunks refused, exactly 16 with exactly 64 accepted) | `src/experimental/pe_import_demo.rs` | 🔷 Phase 5 increment |
 | PE32+ exception-table (`.pdata`) walk: startup `IMAGE_DIRECTORY_ENTRY_EXCEPTION` composed from the client's own section-table facts by a checked patcher, runtime-function entries bounds-checked against the section table, UNWIND_INFO version nibble walked; typed `MalformedExceptionTable` refusals every boot (genuinely overlapping second entry, undefined ABI version 3) | `src/experimental/pe_exception_demo.rs`, `tools/patch_pe_pdata.py` | 🔷 Phase 5 increment |
 | PE32+ resource-directory walk: startup `IMAGE_DIRECTORY_ENTRY_RESOURCE` composed the same way, two-level resource tree walked to a ring-3 leaf string; typed `MalformedResourceDirectory` refusals every boot (leaf size past the image footprint, empty length-0 name string, array slot past the named/ID cap) | `src/experimental/pe_resource_demo.rs`, `tools/patch_pe_res.py` | 🔷 Phase 5 increment |
-| Minimal DEX (Android) parser + checksum/SHA-1 verify | `src/experimental/dex.rs`, `crypto.rs`, `dex_demo.rs` | 🔷 first real Phase 6 capability |
+| Win32 API surface v0: a real PE32+ `kernel32.dll` whose twenty-two exports (`GetStdHandle`, `WriteFile`, `GetTickCount`, `ExitProcess`, `CreateFileA`, `ReadFile`, `CloseHandle`, `GetLastError`, `SetLastError`, `GetCommandLineA`, `GetModuleHandleA`, `GetProcAddress`, `LoadLibraryA`, `FreeLibrary`, `GetModuleFileNameA`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`, `HeapSize`, `HeapReAlloc`, `GetFileSize`, `SetFilePointer`) are ring-3 trap stubs into the kernel call block, and a real PE32+ console program that calls them through its kernel-resolved IAT -- `WriteFile` reaches the console, `GetTickCount` returns PIT-granular milliseconds, `ExitProcess` records its code, the file calls open, read (in pieces, at EOF, and byte-exactly from a non-text file), reuse and close handles on a read-only in-memory `C:` volume, with a missing file reported as `INVALID_HANDLE_VALUE`, and every failure is explainable through `GetLastError` (a 28-row table derived from the typed refusals: `ERROR_FILE_NOT_FOUND` for a miss, `ERROR_INVALID_HANDLE` for an unissued or closed handle, `ERROR_ACCESS_DENIED` for `GENERIC_WRITE`, `ERROR_NOACCESS` for a pointer outside the client, and so on; `SetLastError` writes, a successful call leaves the code alone), and a refused call returns its export's own Windows failure value rather than a blanket 0 -- `INVALID_HANDLE_VALUE` from a refused `CreateFileA` or `GetStdHandle` (`HANDLE`), 0 from the `BOOL`/`DWORD`/`void` calls and from `GetCommandLineA`/`GetModuleHandleA` (whose documented failure is NULL, even though `HMODULE` is a handle type) -- so the client's handle test reads the refusal the way it reads a Windows failure before it asks `GetLastError`; the two calls a CRT makes first answer with loader state rather than constants -- `GetCommandLineA` returns a stable pointer to the command-line string the kernel's loader placed in the client's own page, and `GetModuleHandleA(NULL)` returns the base the client was actually mapped at -- and the loader's module table (this process's image plus TWO provider DLLs, each row carrying that module's own parsed export directory, plus a runtime slot the client fills with `LoadLibraryA`) answers a NAMED `GetModuleHandleA` case-insensitively and serves `GetProcAddress` PER MODULE: the client resolves `kernel32.dll` and the second provider `nyrqis.dll` by name to different bases, binds `GetTickCount` from the first and `NyrqisBuild`/`NyrqisMode` from the second out of each module's own export directory, proves the first answer equals the address the loader bound into its IAT, CALLS through the runtime pointers (the second provider's exports have no IAT slot at all), and then asks each provider for the other's export name -- `ERROR_PROC_NOT_FOUND` on both sides, so a name resolves only in the row that exports it -- and resolves the second provider in Windows' ORDINAL form too: its `nyrqis.def` declares `OrdinalBase 10`, so its exports are ordinals 10 and 11 (the ordinal answers equal the named ones, and the client calls through the pointer ordinal 11 returned), while ordinals 9 and 15 -- below the base and past the last EAT slot -- answer `ERROR_PROC_NOT_FOUND` rather than an index guess, and a forwarded export (`nyrqis.dll`'s `NyrqisTick`, whose EAT slot is the string `kernel32.dll.GetTickCount`) is chased through the module table to the target module's real address (answered BY NAME and BY ORDINAL, and called through), with a forwarder to an export that module lacks still answering `ERROR_PROC_NOT_FOUND`; the table then GROWS AT RUNTIME: `LoadLibraryA("C:\\nyrqis\\nyrqis_dyn.dll")` maps a real PE32+ file out of the read-only volume at its own ImageBase and makes it a fourth row, a second load of the same file answers the same handle and only bumps a reference count, the SAME `NyrqisDyn` forwarder that failed before the load now answers that module's own export at +0x1000 (which the client calls for 42) and its name answers the base, `FreeLibrary` drops the row at reference count zero so the name answers `ERROR_MOD_NOT_FOUND` and the forwarder `ERROR_PROC_NOT_FOUND` again, a fifth registration while the runtime row is live is `ERROR_OUTOFMEMORY`, and a DLL the volume does not have answers NULL with `ERROR_MOD_NOT_FOUND` -- while an unloaded module and an absent export answer `ERROR_MOD_NOT_FOUND` / `ERROR_PROC_NOT_FOUND` -- so a client can bind its imports at runtime from more than one module, by name or by ordinal, and load another one while it runs; every row also remembers the PATH its loader was given, so `GetModuleFileNameA` answers WHICH FILE a handle came from -- the client's own path through NULL (Windows' rule for the executable), `C:\nyrqis\kernel32.dll` for the provider's handle, and, for the row `LoadLibraryA` created, the very path the client handed the loader, a string that exists nowhere in the client's image -- each compared byte-for-byte by the client, with Windows' truncation contract proved at both edges (an 8-byte buffer answers `nSize` with a 7-byte NUL-terminated prefix and `ERROR_INSUFFICIENT_BUFFER`, `nSize` 0 writes nothing and answers 0 with the same code) and a base that names no row answering `ERROR_INVALID_HANDLE`; and a file's SIZE and CURSOR are readable, settable state rather than a stream: `GetFileSize` answers the volume entry's own byte count (writing the optional high dword, so a caller's variable is never left stale), and `SetFilePointer` moves the very cursor `ReadFile` advances, by a SIGNED distance from the file's start, the current position, or its end -- the client opens a fresh handle, reads the 33-byte file's size, seeks to 3 and reads `lo f` THERE, asks the current position and gets the 7 the read left it at, seeks -4 from the end and reads the last four bytes, then proves the two failure shapes: a seek before the first byte answers `INVALID_SET_FILE_POINTER` with `ERROR_NEGATIVE_SEEK` and leaves the cursor at 33, a move method this volume does not implement is refused with `ERROR_INVALID_PARAMETER`, and `GetFileSize` of the console handle is refused with `ERROR_INVALID_HANDLE`; twenty-three typed refusals are exercised every boot, and every one asserts its Windows code | `src/experimental/win32.rs`, `win32_fs.rs`, `win32_demo.rs`, `userprog/prog_win32_kernel32.s`, `userprog/prog_win32_nyrqis.s`, `userprog/nyrqis.def`, `userprog/prog_win32_nyrqis_dyn.s`, `userprog/nyrqis_dyn.def`, `userprog/prog_win32_app.s` | 🔷 Phase 5 increment |
+| DEX (Android) parser: the header + self-describing map_list, the Adler-32/SHA-1 integrity pair, and the string/type/class tables -- `string_ids` resolved through ULEB128-length MUTF-8 `string_data_item`s (encoding and declared UTF-16 length both checked), `type_ids` resolved to their descriptors, and `class_defs` resolved to a class's name, superclass and source file; then the FIELD and CODE tables -- `field_ids` resolved to a declared field's class, type and name, and `code_item` read as its register frame plus its raw 16-bit code units (bounded against the file, with `ins_size <= registers_size` checked and the try-array padding part of the bound), reachable because `class_data` now reads the whole `encoded_method` -- three ULEB128s, the third being `code_off` -- and refuses a method whose flags and `code_off` disagree (native/abstract with a body, or an ordinary method without one); `class_data` member indices are also read as the format's DELTAS (accumulated per list, so the three-method fixture resolves indices 0, 1, 2 and its instance-field delta resolves from its own list), with a zero delta after a list's first entry -- the only representable way to repeat a member, since deltas are unsigned -- refused as `ClassDataDuplicateMember`; then the METHOD tables -- `proto_ids` (shorty, return type, parameter list), `type_list` parameters, `method_ids` (u2 class_idx, u2 proto_idx, u4 name_idx) and `class_data` (static and instance fields, direct and virtual methods, access flags), with the shorty checked for one character per return value plus one per parameter and `class_data` counts checked against the bytes actually left; typed refusals for every malformed table (index past its section, `string_data` offset past EOF, over-long ULEB128, unterminated string, non-MUTF-8 bytes, declared length mismatch, non-class descriptor, proto/method/field index past its section, `type_list` past EOF, `class_data` past EOF or truncated, a `class_data` member list that repeats a member, shorty length or character mismatch, `code_off` past EOF, a `code_item` whose words run past EOF or whose argument window exceeds its frame, and a `code_off` of zero asked for directly); then the ANNOTATION tables and encoded arrays -- `class_def.annotations_off` resolved through `annotations_directory_item` (its `class_annotations_off` set and its field/method/parameter rows, each row's member checked against `field_ids`/`method_ids` and its set resolved through `annotation_set_item` to `annotation_item`s whose visibility is BUILD/RUNTIME/SYSTEM and whose encoded_annotation's type index and element names resolve), and `class_def.static_values_off` read as an `encoded_array_item` -- whose `encoded_value`s cover every form the format defines (byte/short/char/int/long, float and double as their bit patterns, string/type/field/method/enum/method-type indices each resolved through the table it names, nested arrays, nested annotations, null and boolean), with the header's `width - 1` checked against its type's own maximum before it decides how many bytes to read (the fixture's two-byte int 1000 would otherwise read as 232), a stated bound on inline nesting depth, and typed refusals for an offset past EOF (directory, set, item, static values), an overrunning directory/set/array count, a visibility byte outside the three, a value type the format does not define, a width its type cannot have, and an index past its table; every malformed-shape control is the real fixture with one claim broken, spliced into its 22-byte `class_data` span by a builder that refuses an encoding grown past that span rather than cutting it, so no control can pass on a file that is malformed for a second, unstated reason; then the MAP as the file's table of contents -- every entry's item type known, offsets strictly ascending, fixed-size sections inside the file, the header-declared tables agreeing with their entries, and the map describing itself -- which is what makes the sections only the map names reachable: `method_handle_item` (the handle type decides whether the id indexes `field_ids` or `method_ids`), `call_site_id_item` (the format's three-element `(handle, name, method type)` array, with `VALUE_METHOD_HANDLE` now resolved through that table instead of carried raw), the parameter row's `annotation_set_ref_list` (one annotation set per parameter -- the level the directory's parameter row had been missing), and `debug_info_item`'s DWARF3-style state machine (parameter names, emitted positions and locals, walked to `DBG_END_SEQUENCE` with ULEB128/SLEB128/`uleb128p1` operands and every string and type index checked); typed refusals for an unknown map item type, an unsorted map, a section past EOF, a map/header disagreement, a map without its own entry, either map-only table asked for where the file has none, a handle index or type outside its domain, a call site of the wrong shape, a ref list past EOF, overrunning its bytes or naming a set past EOF, and a debug stream past EOF, with an undefined opcode, one cut before its terminator, or one whose operand is encoded over-long (`BadUleb128`, not a truncation); and the five id TABLES are held to the format's ordering and uniqueness rules -- `string_ids` sorted by UTF-16 code point values and de-duplicated, `type_ids` sorted by string index, `proto_ids` by (return type, parameter list), `field_ids` by (class, name, type) and `method_ids` by (class, name, proto) -- with a distinct out-of-order and duplicate refusal per table (`StringIdsNotSorted`/`StringIdsDuplicate` and the same pair on the other four), checked by `parse` on every file; the fixtures are now built in canonical order (the class descriptor is type 1 in `classes_methods.dex` because "Ljava/lang/Object;" sorts first, and `method_ids` sorted by name makes the fields fixture's methods make/run/size), and ten permanent controls swap a table pair or copy an entry to require each named refusal; `class_data`'s member lists are also unique ACROSS the two lists of each kind -- the same field declared both static and instance, or the same method both direct and virtual, is `ClassDataDuplicateAcrossLists` (a repeat inside one list stays `ClassDataDuplicateMember`), decided by a merge walk over the ascending absolute indices and never comparing a field index with a method index, with two permanent controls and a positive one where the three methods split 2+1 across direct and virtual; the transcript lines this status document quotes are themselves checked against the boot's own log by `tools/check_status_transcripts.py`, so a quoted dex-demo line the boot no longer prints has to say, in a `transcript-at` marker, which run printed it; and the parser is finally exercised by a file this repository did NOT build -- `userprog/classes_d8.dex` (1036 bytes), the output of Eclipse Temurin 17's `javac` plus Android's own `d8` 8.3.37 for `tools/dex-origin/Beacon.java` -- whose FIRST boot found that `dex.rs` was refusing `DBG_END_LOCAL` (0x05) as part of an "undefined" 0x05..=0x08 range, when the format defines all four (END_LOCAL and RESTART_LOCAL with one register operand, SET_PROLOGUE_END and SET_EPILOGUE_BEGIN with none), so the range is decoded, `BadDebugInfoOpcode` is gone (every byte above 0x09 is a special opcode, so no opcode byte was ever undefined), and the control that demanded 0x05 be refused now requires an `END_LOCAL` with no register left to be `DebugInfoTruncated` while a hand-written sequence proves all four are decoded; the compiler's file parses and verifies as 21 strings / 6 types / 4 protos / 4 fields / 5 methods / 1 class in 13 map entries, the demo asserts its composed `counter:I`, `stamp:J`, `advance(I)I` and `stamp()J` signatures, its `class_data` four lists, `advance()`'s 5-register 18-word `code_item`, its 6 debug positions and 2 locals (two START_LOCALs closed by that END_LOCAL), the `Object.<init>` method it names but does not define, and d8's own build-record string (`~~D8{..."8.3.37"}`), with twelve permanent refusals on copies of it whose offsets are read out of its HEADER rather than written down as numbers, and one whole-file resolution pass (`dex::resolve`) holds every stored index to the table it names -- each `type_ids` entry a type descriptor, each proto parameter a non-void type, each field's declaring class a class and its type non-void, each method's declaring class a class, each `class_def`'s superclass and interfaces CLASSES, and each `method_id` on a class THIS file defines to being declared by that class's `class_data` (a method id naming a class outside the file, such as the fixture's `Object.<init>`, is the format's own external reference and is counted, not refused), reading every class's `class_data`, annotations directory and static values in the same pass and reporting 21/6/4/4/5/1 with 4 declared and 1 external method, with six permanent refusals on the d8 file (a superclass naming the int type, an interface list of ints, a void parameter behind a matching shorty, a virtual count cut so `stamp()` is undeclared, a type string index past the pool, and `I` rewritten to `H`); and the INSTRUCTION DECODER -- `decode` reads every `code_item` into typed instructions at each opcode's own width, including the inline `packed-switch`, `sparse-switch` and `fill-array-data` payloads whose own headers state their lengths, then checks that every branch and switch case lands on an instruction boundary (never inside an instruction or a payload), that every register operand is below `registers_size`, and that every `invoke-*`'s encoded register count equals its callee's parameters plus a receiver unless static -- typed refusals for an undefined opcode, an instruction cut off by `insns_size`, a target out of the code or off a boundary, a register past the frame, an arity mismatch, a misaligned payload, a payload not preceded by a control transfer, a switch payload overrunning the item, and a fill-array width outside 1/2/4/8 (`UnknownOpcode`, `InstructionTruncated`, `BranchTargetOutOfBounds`, `BranchTargetNotAligned`, `RegisterOutOfRange`, `InvokeArityMismatch`, `BadPayloadAlignment`, `PayloadNotAfterBranch`, `BadSwitchPayload`, `BadFillArrayPayload`), with the compiler's file decoding its four methods into 20 instructions over 32 code units, `advance()`'s 18 units tiling into 12 with both loop targets on boundaries, and ten permanent controls; the FRAME GAPS that decoder left are closed -- a wide (64-bit) operand's register PAIR is held to the frame (its second register too, which the per-register bound cannot see), the widest `invoke-*` must fit the item's own `outs_size`, and `class_data` holds each method's `code_item.ins_size` to the words that method's OWN prototype takes (two per `long`/`double` parameter, plus the receiver unless static); and `code_item` now DECODES its try/catch -- the `try_item` array read at the format's 4-byte boundary, each `handler_off` resolved against the `encoded_catch_handler_list` that follows (whose size is a SIGNED LEB128: positive for typed catches, zero or negative for a catch-all), every catch type resolved through `type_ids`, every range and catch address bounded by `insns_size`, and every handler address held to an instruction boundary by `decode` -- with typed refusals for a pair leaving the frame (`WideRegisterPairOutOfRange`), an invoke wider than `outs_size` (`OutsSizeExceeded`), an argument window its prototype contradicts (`InsSizeMismatch`), a try past the code (`TryItemOutOfBounds`), a handler offset or catch address outside the item (`CatchHandlerOutOfBounds`) and a catch off a boundary (`CatchAddressNotAligned`), three new permanent controls on copies of the compiler's own file and five on a synthetic item appended past its last byte | `src/experimental/dex.rs`, `crypto.rs`, `dex_demo.rs`, `tools/make_dex_fixture.py`, `tools/make_d8_fixture.sh`, `tools/dex-origin/Beacon.java`, `userprog/classes.dex`, `userprog/classes_d8.dex`, `userprog/classes_methods.dex`, `userprog/classes_fields.dex`, `userprog/classes_annotations.dex`, `userprog/classes_map.dex` | 🔷 Phase 6 increment (format and structural verification -- no bytecode execution) |
+| Platform identities: native Nyrqis (the mycelium mark), Android, Windows, macOS and console postures -- palette + chrome contract each, auto-detected per machine from the ACPI FADT OEM ID, PCI vendor IDs and the panel's own width, selected explicitly with `nyrqis.persona=`, and switchable at runtime with keys 1..5 (every switch repaints and re-verifies) | `src/platform_mode.rs`, `src/acpi.rs`, `src/devices/pci.rs`, `src/lib.rs` | ✅ implemented, self-tested on boot |
+| Console mode's prompt and session lines rendered with the release's real 5x7 font instead of rule-block stand-ins | `src/device_mode.rs` | ✅ placeholder removed |
 
 🔶 **"Pre-normative" is a real, repo-enforced distinction, not hedging.**
 NPS-002 (Process/Thread Model) and NPS-003 (IPC/Capability Passing) are
@@ -107,6 +264,124 @@ an actual first piece of Phase 5 itself (loading Windows' own
 executable format). It's still not Windows *application* compatibility
 (see "What's honestly still missing" below), but it's a genuinely
 different category of progress than everything else in this table.
+
+## Platform identities
+
+`crate::device_mode` picks the **form factor** (desktop, tablet, phone,
+console) from the panel. `crate::platform_mode` picks the **identity**
+the session presents on it, and the two are independent:
+
+| identity | chrome | accent |
+|---|---|---|
+| `nyrqis` | the kernel's own look: spore-cluster mark, wordmark, accent rule under the status strip | bio-luminescent mint `#2eeea6` |
+| `android` | status strip with an accent chip, bottom gesture pill | Material You blue `#a8c7ff` |
+| `windows` | bottom taskbar with the four-square start mark, window title bar with minimise / maximise / close | Windows blue `#4cc2ff` |
+| `macos` | top menu bar (mark, menus, clock), bottom dock, traffic lights on the content window | system blue `#0a84ff` |
+| `console` | no desktop chrome: terminal frame with the identity mark and wordmark | terminal green `#3ddc84` |
+
+Selection is a per-machine decision printed with the signal behind it:
+
+* explicit — `nyrqis.persona=nyrqis|android|windows|macos|console` on the
+  loader command line; an unknown token is reported, never silently
+  replaced by the default;
+* automatic — the ACPI FADT's OEM ID first (`APPLE`, `MSFT`), then the
+  PCI vendor IDs on the bus (`0x106b` Apple, `0x1414` Microsoft), then a
+  phone-sized panel (`< 800 px` wide) as an Android posture, otherwise
+  the native identity;
+* runtime — keys `1..5` during the boot session's one-second hotkey
+  window call the same `platform_mode::switch` a session owner would:
+  the device chrome is repainted first (no pixel of the previous
+  posture can survive), the identity is applied, its landmarks are read
+  back, and the surface hash is published.
+
+The `qemu_test` boot gate (or `nyrqis.persona_selftest=1`) additionally
+runs the cycle proof: all five identities are rendered, each one's
+read-back landmark is checked, the five surface hashes are asserted
+distinct, and the selected identity is restored. The live ISO's GRUB
+menu carries one entry per identity beside the per-device-mode entries.
+
+A ring-3 session can drive the identity itself through the `0x84` gate:
+`PLATFORM_GET` (0x5d) answers the live identity, `PLATFORM_SET` (0x5e)
+switches and repaints it (verified through the skin's own landmark,
+refused `-EINVAL`/`-ENODEV`/`-EIO` by name), and `PLATFORM_INFO` (0x5f)
+writes one record -- identity, form factor, display width and height,
+status-bar height and accent -- that the boot proof compares word-for-word
+against the kernel's live values. `PLATFORM_MODE_SET` (0x60) is the other
+direction: it re-renders the device chrome at a requested form factor,
+re-applies the current identity, publishes the new layout only after both
+read-backs verify, and is therefore refused `-EIO` (nothing published)
+when either render fails.
+
+Who may change the display is decided by a small supervisor in
+`src/display.rs`, and there are two forms of it. `DISPLAY_SERVE` (0x64)
+makes the calling session the display SERVER and publishes a POLICY mask
+(`1` identity, `2` form factor, `3` both); `DISPLAY_ATTACH` (0x65) then
+attaches another session as a CLIENT, granted `requested & policy` and
+returned as `(slot << 32) | grant`; `DISPLAY_DETACH` (0x66) frees the
+slot, `DISPLAY_CLIENT` (0x67) queries any session's grant, and
+`DISPLAY_STATUS` (0x68) answers `server | client count | caller grant` in
+one word. The server always may mutate; a client may call exactly the rows
+its own bits name, and nothing else gets through -- `-EACCES`. Without a
+server, `DISPLAY_ACQUIRE` (0x61) is the older, blunter form: one session
+holds the display outright (`DISPLAY_OWNER` 0x63 answers it,
+`DISPLAY_RELEASE` 0x62 gives it back), and the two forms refuse each other
+with `-EBUSY`.
+
+A server outlives its clients by construction: a client's withdrawal frees
+its slot and nothing else, so the policy and the remaining clients keep
+supervising the display. A server's own withdrawal dissolves it and
+detaches every client, because an orphaned policy would refuse every later
+session for the rest of the boot. The identity and form factor are kernel
+state, so they survive both -- the authority dies, the picture stays.
+
+Each client can then own a surface, and a surface is a MAPPED REGION.
+`DISPLAY_SURFACE` (0x69) requests one page for the calling client, maps it
+into a window the kernel chooses, mints the caller a capability over it,
+and hands back `{base, len, rights, handle}` -- the client DRAWS INTO `base`
+with ordinary stores. `DISPLAY_COMPOSE` (0x6a) is the server's alone: it
+reads each client's region through the **window the region machine mirrored
+into the server's own address space** (same frames, same VA, installed by
+`allocate_region_mapping` when the region was requested), blits the tiles
+onto the display in slot order, reads its own work back, and answers how
+many tiles it composed. That mirror is the cross-address-space window -- no
+CR3 switch, no copy -- and it is the same mechanism that made the earlier
+capability handover work. A client can only address its own slot: the slot
+comes from the kernel's client record, not from arithmetic, and the surface
+goes away with the slot.
+
+Two facts had to stop being proof-only for that to work on a plain boot.
+`src/experimental/space_registry.rs` is a small table from SESSION id to the
+PML4 of the space that session runs in: the 0x84 proof registers its two
+processes when it builds their spaces, a display server registers the space
+it is running in when it starts serving, and a session's row leaves with its
+withdrawal. `src/experimental/region_window.rs` installs the general region
+windows over the boot's own frame allocator: a requested region is mapped at
+a window of its own, and mirrored into the DISPLAY SERVER's registered space
+when that space is known and different -- which is what lets composition read
+a client's surface in a boot that never ran the 0x84 proof. When the server
+shares the caller's space, no mirror is needed and the same address is the
+window. Windows are SLOTS rather than an ever-advancing address: a window's
+base comes from its slot, a release clears the slot so its base is handed out
+again, and each slot remembers the space its mirror was placed in so the
+release removes the mirror from the space that actually has it. That is what
+keeps a server that opens and closes surfaces for hours down to the same few
+windows.
+
+Surface tiles come from a SECOND table of the same shape, deliberately
+separate from the capability machine's region windows: a surface is opened,
+drawn into, composed and given back for as long as a server runs, so it must
+not spend the same budget as a transferable region -- and on the proof boot
+it must not take one of the monotonic window slots the region verdict pins.
+`DISPLAY_SURFACE` (0x69) maps the tile from that table and mints the
+capability over the mapping the kernel already made, so nothing in the
+capability machine owns those frames; `DISPLAY_SURFACE_RELEASE` (0x6c) gives
+the record back first, then the capability, then the window itself -- frames,
+mirror and slot -- and answers the table's packed live and issued counts, so
+a caller can watch the issue count climb while the live count returns to
+where it started. A session that withdraws gives its surface window back with
+it. `DISPLAY_SPACES` (0x6b) reports the registry as three facts -- how
+many sessions are registered, whether the caller is one, whether the server
+is -- and never the PML4 addresses themselves.
 
 ## How it's organized
 
@@ -224,9 +499,11 @@ mis-resolved), and -- the
 largest
 gap by far --
 everything an actual Windows or Android compatibility layer needs on
-top of these kernel-level prerequisites: import handling for real
-Windows binaries, a DEX/ART-equivalent runtime that
-actually executes bytecode, the actual API surfaces. See `PHASES.md`
+top of these kernel-level prerequisites: the other ~99.9% of the Win32
+API surface (the first twelve functions are in -- see above -- with no
+NT system-call layer beneath them), a DEX/ART-equivalent runtime that
+actually executes bytecode, and Android's own framework/Binder
+surfaces. See `PHASES.md`
 (repo root) Phase 5/6 for that scope, stated precisely.
 
 ## Governance

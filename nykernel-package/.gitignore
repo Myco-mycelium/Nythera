@@ -19,7 +19,15 @@ source/nykernel/target/
 # file names the uefi/tools/ directory needs).
 source/nykernel/uefi/target/
 source/nykernel/uefi/dist/
-source/nykernel/uefi/tools/
+# The DEV PKI under uefi/tools/trust/ IS tracked: its RSA keys are generated
+# once and reused, so without them a clean checkout cannot rebuild the
+# committed discs (and tools/live_iso_repro.sh would say so). They are
+# throwaway test anchors -- the certificates are embedded in every stub and
+# disc anyway -- never production trust. What stays out is the scratch the
+# script derives from them, plus the external OVMF firmware blobs.
+source/nykernel/uefi/tools/OVMF_*.fd
+source/nykernel/uefi/tools/trust/negwin-db/
+source/nykernel/uefi/tools/trust/carrier-neg-flipcontent.bin
 # The generated digest build.sh records for the stub's Stage-2 kernel
 # image integrity check (a build-path fact, never source).
 source/nykernel/uefi/src/kernel.sha256
@@ -37,6 +45,11 @@ source/nykernel/uefi/src/trusted-root.der
 # them (one per refusal shape main.rs's negative controls pin, the
 # five chain shapes plus the two validity-window ones).
 source/nykernel/uefi/src/carrier-neg-*.der
+# ...except the one whose bytes openssl stamps with a clock reading
+# (signingTime, which SOURCE_DATE_EPOCH cannot pin). It is cached against the
+# kernel digest, so it is committed with that stamp and reused while the kernel
+# is unchanged -- otherwise no clean checkout could reproduce the discs.
+!source/nykernel/uefi/src/carrier-neg-attrs.der
 # ...the MOK path's control carrier (the generated alternate chain,
 # same generated-state policy as carrier.der itself).
 source/nykernel/uefi/src/mok-carrier.der

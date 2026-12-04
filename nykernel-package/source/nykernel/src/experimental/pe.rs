@@ -247,6 +247,13 @@ pub struct LoadedPe {
     /// The load-time RVA footprint (from the file bytes the loader
     /// mapped); the single authority every later bounds-check uses.
     pub image_max_rva: u64,
+    /// The address the image was actually mapped at -- the file's own
+    /// `ImageBase` when `load_bias` was 0, otherwise the bias. A caller
+    /// that has to record WHERE it put the image (the Win32 surface's
+    /// `LoadLibraryA`, whose answer is that address) reads it here
+    /// instead of re-parsing the header or re-deriving it from the
+    /// entry point, which would need the entry RVA to be known as well.
+    pub load_base: u64,
     /// The exception directory's parsed `.pdata` runtime functions (an
     /// absent directory answers an empty vec, not a refusal -- a real
     /// Windows image is allowed to carry no exception table). Each
@@ -562,6 +569,7 @@ fn load_callers(
         entry_point: VirtAddr::new(load_base.wrapping_add(address_of_entry_point as u64)),
         imports,
         image_max_rva: max_rva,
+        load_base,
         exception_table,
         resource_facts,
     })
@@ -1814,6 +1822,16 @@ enum RawExport {
     Forwarder(u64),
 }
 
+/// What [`DllExportTable::resolve_export`] answers for one question: an
+/// absolute runtime address inside the image the table was parsed from, or a
+/// forwarded-export STRING already split into the module and export it names.
+/// The caller supplies the module list the `Forward` half is resolved against.
+#[derive(Debug)]
+pub enum ExportAnswer {
+    Address(u64),
+    Forward { dll: NameBuf, symbol: NameBuf },
+}
+
 /// How an EAT slot is located: by symbol name (the named-import path)
 /// or by ordinal (the `IMAGE_ORDINAL_FLAG64` import path). One chase
 /// loop serves both.
@@ -1885,6 +1903,17 @@ fn split_forwarder(s: &[u8]) -> Result<(&[u8], &[u8]), PeError> {
 /// ordinal IS the symbol's identity on this path; the label exists so
 /// every boot can state the fact the named path states (no `fmt`
 /// machinery, no heap).
+/// A [`NameBuf`] from a validated byte slice: the forwarder-string reader
+/// caps every name at 64 bytes before splitting it, so the copy is complete by
+/// construction rather than truncated here.
+fn namebuf(bytes: &[u8]) -> NameBuf {
+    let mut out = NameBuf::empty();
+    let n = bytes.len().min(64);
+    out.bytes[..n].copy_from_slice(&bytes[..n]);
+    out.len = n;
+    out
+}
+
 fn ordinal_label(ordinal: u64) -> NameBuf {
     let mut out = NameBuf::empty();
     out.bytes[0] = b'o';
@@ -1913,10 +1942,13 @@ fn ordinal_label(ordinal: u64) -> NameBuf {
 // ---------------------------------------------------------------------
 
 /// A provider DLL's `IMAGE_DIRECTORY_ENTRY_EXPORT`, parsed once at load
-/// time; `lookup` is `GetProcAddress` minus forwarding support (typed,
-/// below). Reads the provider's MAPPED image -- export entries are
-/// `RVA`s, so an export's absolute runtime address is `load_base + rva`
-/// for any load base.
+/// time; `lookup` and `lookup_ordinal` answer plain function addresses,
+/// and [`Self::resolve_export`] additionally classifies a
+/// forwarded-export STRING so a caller that knows which modules are
+/// loaded (the import walk's [`DllRegistry`], the Win32 module table)
+/// can follow it. Reads the provider's MAPPED image -- export entries
+/// are `RVA`s, so an export's absolute runtime address is
+/// `load_base + rva` for any load base.
 #[derive(Clone, Copy)]
 pub struct DllExportTable {
     load_base: u64,
@@ -2056,16 +2088,145 @@ pub unsafe fn parse(load_base: u64, max_rva: u64) -> Result<DllExportTable, PeEr
     /// is absent, the name's stored ordinal exceeds the EAT bounds, its
     /// EAT slot is null (a null slot is UNAVAILABLE -- GetProcAddress
     /// semantics, never `load_base` itself), or the entry is a
-    /// FORWARDED export (whose resolution is a registry question; use
-    /// `DllRegistry::resolve_in`). Absent-or-address, never a guessed
-    /// answer.
+    /// FORWARDED export (whose resolution needs the list of loaded
+    /// modules; [`Self::resolve_export`] classifies it, and
+    /// [`DllRegistry::resolve_in`] or the Win32 module table chases it).
+    /// Absent-or-address, never a guessed answer.
     ///
     /// # Safety
     /// image must be mapped.
     pub unsafe fn lookup(&self, name: &[u8]) -> Option<u64> {
-        match self.lookup_name_raw(name) {
-            Ok(Some(RawExport::Function(rva))) => Some(self.load_base.wrapping_add(rva)),
+        match self.resolve_export(Some(name), None) {
+            Ok(Some(ExportAnswer::Address(addr))) => Some(addr),
+            // Absent, null slot, a forwarder this table cannot answer alone,
+            // or a malformed read: all "this table names no address".
             _ => None,
+        }
+    }
+
+    /// `GetProcAddress`'s ORDINAL form, resolved out of the same EAT the
+    /// named form walks.
+    ///
+    /// # Why the answer is the file's, and not a second index
+    ///
+    /// Windows calls this form `GetProcAddress(h, (LPCSTR)(ULONG_PTR)n)`:
+    /// a value whose high word is zero names export ordinal `n`, not a
+    /// string. The PE rule that turns `n` into an EAT slot is
+    /// `n - OrdinalBase` -- `IMAGE_EXPORT_DIRECTORY.OrdinalBase`, the
+    /// field a provider declares and this table parsed in [`Self::parse`].
+    /// So an ordinal is NOT the EAT index: a directory with base 10
+    /// (the shape the boot's second provider carries, see
+    /// `userprog/nyrqis.def`) names its first function ordinal 10 and its
+    /// second ordinal 11, and a lookup that treated `n` as an index would
+    /// answer nothing for 10 while resolving two names it was never asked
+    /// about for 1 and 2. Reading the base from the file is what makes
+    /// this a real ordinal lookup rather than an off-by-base guess.
+    ///
+    /// Absent is absent, never a guess: ordinal 0 (not a legal ordinal --
+    /// the caller's NULL is a NAME error, decided before this is called),
+    /// an ordinal below the declared base, an ordinal past
+    /// `OrdinalBase + NumberOfFunctions`, a null EAT slot (a slot the
+    /// provider never filled is UNAVAILABLE, GetProcAddress semantics),
+    /// a forwarded export (a registry question, never resolved here), and
+    /// the empty table all answer `None`. `Some` is always a plain
+    /// function or data address inside the image the table was parsed
+    /// from -- the same certification [`Self::every_export_within`] applies
+    /// at module-install time covers this form too, because it is the same
+    /// EAT.
+    ///
+    /// # Safety
+    /// image must be mapped.
+    pub unsafe fn lookup_ordinal(&self, ordinal: u64) -> Option<u64> {
+        match self.resolve_export(None, Some(ordinal)) {
+            Ok(Some(ExportAnswer::Address(addr))) => Some(addr),
+            // Null slot, past-end index, forwarder, or a malformed read: all
+            // "this table names no address for that ordinal", never an
+            // address to guess at.
+            _ => None,
+        }
+    }
+
+    /// The directory's declared `OrdinalBase` (0 for the empty table): the
+    /// number Windows' ordinal form subtracts before indexing the EAT.
+    /// Exposed so a caller can state the fact and pin it against the
+    /// fixture's own declaration instead of assuming the usual 1.
+    pub fn ordinal_base(&self) -> u32 {
+        if self.is_empty() {
+            0
+        } else {
+            self.ordinal_base
+        }
+    }
+
+    /// One `GetProcAddress` question -- by name, or by Windows' ordinal
+    /// form -- answered as the PE spec defines it: either a plain address
+    /// inside this image, or the two halves of a forwarded-export STRING.
+    ///
+    /// # Why the classification is separate from the chase
+    ///
+    /// An EAT slot inside the export directory's own span is not code; it is
+    /// a `"other.dll.other_fn"` string (the shape `GetProcAddress`'s docs
+    /// draw). Whether that string CAN be resolved depends on which modules are
+    /// loaded, which a table parsed from one image cannot know. So this method
+    /// answers what the FILE says -- `Address` or `Forward` -- and the caller
+    /// that owns the module list ([`DllRegistry`] for an import walk, the Win32
+    /// module table for `GetProcAddress`) performs the next hop. Keeping the
+    /// split here means both chases classify a slot the same way instead of
+    /// each re-deriving "is this RVA inside the directory".
+    ///
+    /// Absent is absent, never a guess: a name the name table does not carry,
+    /// an ordinal of 0, one below the declared `OrdinalBase`, one past
+    /// `OrdinalBase + NumberOfFunctions`, a null slot, and the empty table all
+    /// answer `Ok(None)`. A malformed forwarder string (no component dot, a
+    /// dot at an end, an unterminated or overlong string) is a typed
+    /// `MalformedForwarder`/`MalformedImageDirectory` refusal -- the caller
+    /// decides how its own API reports that, but this layer never fabricates
+    /// an address for it.
+    ///
+    /// # Safety
+    /// image must be mapped.
+    pub unsafe fn resolve_export(
+        &self,
+        name: Option<&[u8]>,
+        ordinal: Option<u64>,
+    ) -> Result<Option<ExportAnswer>, PeError> {
+        let raw = if let Some(n) = name {
+            if ordinal.is_some() {
+                return Err(PeError::MalformedImageDirectory(
+                    "export question names both a name and an ordinal",
+                ));
+            }
+            self.lookup_name_raw(n)?
+        } else {
+            let o = ordinal.ok_or(PeError::MalformedImageDirectory(
+                "export question names neither a name nor an ordinal",
+            ))?;
+            if o == 0 {
+                return Ok(None); // ordinal 0 is not a legal export ordinal
+            }
+            let base = self.ordinal_base as u64;
+            if o < base {
+                return Ok(None); // below the declared base: the file names no such ordinal
+            }
+            self.entry_raw(o - base)?
+        };
+        match raw {
+            None => Ok(None),
+            Some(RawExport::Function(rva)) => {
+                Ok(Some(ExportAnswer::Address(self.load_base.wrapping_add(rva))))
+            }
+            Some(RawExport::Forwarder(s_rva)) => {
+                let s = read_forwarder_string(
+                    self.load_base,
+                    s_rva,
+                    self.dir_rva as u64 + self.dir_size as u64,
+                )?;
+                let (dll, symbol) = split_forwarder(s.as_slice())?;
+                Ok(Some(ExportAnswer::Forward {
+                    dll: namebuf(dll),
+                    symbol: namebuf(symbol),
+                }))
+            }
         }
     }
 
@@ -2142,6 +2303,46 @@ pub unsafe fn parse(load_base: u64, max_rva: u64) -> Result<DllExportTable, PeEr
             self.number_of_functions
         }
     }
+
+    /// `true` when every EAT slot names either a plain address inside
+    /// `image_size` or a directory-internal forwarder string (which `parse`
+    /// already bounded inside the image).
+    ///
+    /// # Why this exists, and why it is not part of `parse`
+    ///
+    /// `lookup` answers an RVA the header merely POINTS AT; it never asked
+    /// whether that RVA is inside the image. For the import walk that did not
+    /// matter much (a wrong address traps in the client, where the crash is at
+    /// least attributable). It matters once an address is handed to ring 3 as a
+    /// function to CALL: a provider whose EAT names an address outside its own
+    /// image is handing out a pointer into whatever is mapped next, kernel text
+    /// included. So the caller that publishes addresses -- `win32`'s module
+    /// table -- certifies the whole table once, at install time, instead of
+    /// re-walking the EAT on every `GetProcAddress`.
+    ///
+    /// A NULL slot (never published, legal PE) and a forwarder are NOT failures
+    /// here: neither names an address this table would return, so neither can
+    /// point outside the image. Whether a name resolves at all is `lookup`'s
+    /// question, not this one's.
+    ///
+    /// # Safety
+    /// image must be mapped.
+    pub unsafe fn every_export_within(&self, image_size: u64) -> bool {
+        for ord in 0..self.number_of_functions as u64 {
+            match self.entry_raw(ord) {
+                Ok(Some(RawExport::Function(rva))) => {
+                    if rva == 0 || rva >= image_size {
+                        return false;
+                    }
+                }
+                // Absent or forwarded: no address is published for either, so
+                // neither can name anything outside the image.
+                Ok(Some(RawExport::Forwarder(_)) | None) => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
 }
 
 /// The DLL-name -> export-table map the import walk resolves against.
@@ -2213,44 +2414,29 @@ impl DllRegistry {
         // entry is a chain that only ever forwards again, refused.
         let mut depth = 0u8;
         loop {
-            let raw = match target {
-                RawTarget::Name(ref nb) => table.lookup_name_raw(nb.as_slice())?,
-                RawTarget::Ordinal(o) => {
-                    // An import-thunk ordinal names EAT index
-                    // `ordinal - OrdinalBase` (the directory's own
-                    // declared base -- parsed, never assumed).
-                    let base = table.ordinal_base as u64;
-                    if o < base {
-                        return Ok(None); // below the base: absent, the same not-guessed rule
-                    }
-                    table.entry_raw(o - base)?
+            // Both shapes go through the table's own classification: an
+            // ordinal is turned into `ordinal - OrdinalBase` there (the
+            // directory's declared base -- parsed, never assumed), and a
+            // forwarder string is split into its two validated halves.
+            let answer = match target {
+                RawTarget::Name(ref nb) => {
+                    table.resolve_export(Some(nb.as_slice()), None)?
                 }
+                RawTarget::Ordinal(o) => table.resolve_export(None, Some(o))?,
             };
-            match raw {
+            match answer {
                 None => return Ok(None),
-                Some(RawExport::Function(rva)) => {
-                    return Ok(Some(table.load_base.wrapping_add(rva)));
-                }
-                Some(RawExport::Forwarder(s_rva)) => {
+                Some(ExportAnswer::Address(addr)) => return Ok(Some(addr)),
+                Some(ExportAnswer::Forward { dll, symbol }) => {
                     if depth >= 8 {
                         return Err(PeError::ForwarderDepthExceeded);
                     }
-                    let s = read_forwarder_string(
-                        table.load_base,
-                        s_rva,
-                        table.dir_rva as u64 + table.dir_size as u64,
-                    )?;
-                    let (dll, sym) = split_forwarder(s.as_slice())?;
-                    let next = match self.find(dll) {
+                    let next = match self.find(dll.as_slice()) {
                         Some(t) => t,
                         None => return Err(PeError::MissingDllImport),
                     };
-                    let mut nb = NameBuf::empty();
-                    let sym_len = sym.len().min(64);
-                    nb.bytes[..sym_len].copy_from_slice(&sym[..sym_len]);
-                    nb.len = sym_len;
                     table = next;
-                    target = RawTarget::Name(nb);
+                    target = RawTarget::Name(symbol);
                     depth += 1;
                 }
             }

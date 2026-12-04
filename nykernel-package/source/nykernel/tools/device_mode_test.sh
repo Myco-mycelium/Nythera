@@ -16,10 +16,18 @@
 #                         differ from each other (no two modes can be the
 #                         same picture and still be four layouts)
 #   layout landmarks      each mode's own invariant is read out of the
-#                         screenshot: the accent block every mode shares,
-#                         plus desktop's dock destination, tablet's gesture
-#                         pill, phone's FAB and bottom navigation, and
-#                         console's prompt caret
+#                         screenshot: the Tide top bar's glass and its brand
+#                         tile in the accent the session identity announced,
+#                         plus one element per posture -- the keel pill
+#                         (desktop / tablet), the gesture pill (phone) or the
+#                         console hint bar. The shell owns the whole screen now,
+#                         so a mode that drew device chrome under it would move
+#                         or cover one of those and fail here.
+#   final frame           the dump is taken only after the kernel announces
+#                         "screen: settled": the session identity repaints the
+#                         screen after the device-mode verdict, and a dump taken
+#                         between the two would photograph a half-painted
+#                         framebuffer
 #   automatic selection   1024x768 with no token selects tablet, and says
 #                         so as "display class" -- the same rule the
 #                         kernel prints, checked against the screen
@@ -36,12 +44,24 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# The environment this gate assumes, named before it is assumed: a missing
+# qemu, a path too long for proot's monitor socket, or a clippy-less host now
+# fails HERE with a sentence instead of later with a 127 or a hang. --quiet
+# prints only the failures and warnings.
+if ! ./tools/gate_env.sh --quiet; then
+    echo "FAIL: the gate environment is not ready (the requirements above are missing)"
+    exit 1
+fi
+
 WORK=target/device-mode-test
 FAILS=0
 ok()  { echo "  OK: $*"; }
 bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 
-QUIET_TIMEOUT=90   # seconds to wait for the kernel's device-mode line
+# Seconds to wait for the kernel's FINAL frame ("screen: settled"). The wait
+# loop below polls twice a second, so its bound is doubled; a software-rendered
+# shell under TCG can take well past 90 s to reach the final repaint.
+QUIET_TIMEOUT=300
 
 command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "FAIL: qemu-system-x86_64 missing"; exit 1; }
 command -v grub-mkrescue >/dev/null 2>&1 || { echo "FAIL: grub-mkrescue missing"; exit 1; }
@@ -63,7 +83,7 @@ fi
 # --- one boot + screenshot ------------------------------------------------
 # boot_mode <label> <cmdline-or-empty> <expect-mode> <expect-source>
 boot_mode() {
-    local label="$1" cmdline="$2" want_mode="$3" want_source="$4"
+    local label="$1" cmdline="$2" want_mode="$3" want_source="$4" lock="${5:-0}"
     local dir="$WORK/$label"
     mkdir -p "$dir/boot/grub"
     cp target/kernel.elf "$dir/boot/kernel.elf"
@@ -78,7 +98,14 @@ EOF
     grub-mkrescue -o "$dir/nyrqis-$label.iso" "$dir" >/dev/null 2>&1 \
         || { bad "$label: grub-mkrescue failed"; return 1; }
 
-    local serial="$dir/serial.log" mon="$dir/monitor.sock" ppm="$dir/screen.ppm"
+    # The monitor socket lives at a SHORT path on purpose: a unix socket's
+    # path is capped at 108 bytes (sun_path), and a run from a deep workspace
+    # directory would otherwise fail to CREATE it -- qemu is silent about it,
+    # and the failure surfaces later as the missing PPM below, which says
+    # nothing about the kernel under test. Ported: 2026-11-16, a
+    # /workspace/chats/<id>/... checkout is 120 bytes to target/.
+    local serial="$dir/serial.log" ppm="$dir/screen.ppm"
+    local mon="/tmp/nyrqis-mon-$$-${label}.sock"
     rm -f "$serial" "$mon" "$ppm"
     qemu-system-x86_64 \
         -cdrom "$dir/nyrqis-$label.iso" \
@@ -89,13 +116,20 @@ EOF
 
     # Wait for the kernel's own device-mode verdict (or a panic/timeout).
     local waited=0
-    while [[ $waited -lt $QUIET_TIMEOUT ]]; do
-        if grep -q "device-mode: chrome drawn" "$serial" 2>/dev/null; then break; fi
+    while [[ $waited -lt $((QUIET_TIMEOUT * 2)) ]]; do
+        # The FINAL frame: the session identity repaints the screen after the
+        # device-mode verdict, so the dump waits for the line printed once the
+        # display has stopped changing.
+        if grep -q "screen: settled" "$serial" 2>/dev/null; then break; fi
+        if grep -q "device-mode: chrome drawn" "$serial" 2>/dev/null \
+           && grep -q "platform:" "$serial" 2>/dev/null \
+           && grep -q "locked screen: identity not painted" "$serial" 2>/dev/null; then break; fi
         if grep -q "KERNEL PANIC" "$serial" 2>/dev/null; then break; fi
         sleep 0.5
         waited=$((waited + 1))
     done
-    if ! grep -q "device-mode: chrome drawn" "$serial" 2>/dev/null; then
+    if ! grep -q "screen: settled" "$serial" 2>/dev/null \
+       && ! grep -q "locked screen: identity not painted" "$serial" 2>/dev/null; then
         bad "$label: the kernel never reached the device-mode render"
         sed 's/^/        /' "$serial" 2>/dev/null | tail -8
         kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
@@ -122,7 +156,10 @@ time.sleep(0.2)
 s.close()
 PY
     kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
-    [[ -s "$ppm" ]] || { bad "$label: QEMU produced no screendump"; return 1; }
+    # The request comes from python3's monitor client, not from QEMU on its
+    # own: a failed connect or a refused `screendump` leaves no PPM, so
+    # blaming QEMU sent the reader after the wrong process.
+    [[ -s "$ppm" ]] || { bad "$label: the monitor screendump request left no PPM (a connect or command failure, not a kernel verdict; see $dir/qemu.log)"; return 1; }
 
     # The mode verdict must name the mode AND where it came from.
     if ! grep -q "device-mode: $want_mode (source: $want_source)" "$serial"; then
@@ -138,10 +175,16 @@ PY
 
     # Layout landmarks, read out of the screenshot by a checker that does
     # not share the kernel's code path.
-    if python3 - "$ppm" "$want_mode" <<'PY'
+    # The accent the session identity actually announced: the shell's brand tile takes
+    # that colour, so the checker reads the boot log rather than assuming a palette.
+    local accent
+    accent=$(grep -o "accent #[0-9a-f]\{6\}" "$serial" | head -1 | cut -d'#' -f2)
+    if python3 - "$ppm" "$want_mode" "$lock" "${accent:-3cc8c0}" <<'PY'
 import struct, sys
 
-path, mode = sys.argv[1], sys.argv[2]
+path, mode, lock_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+accent_hex = sys.argv[4]
+lock = lock_arg.strip() == "1"
 data = open(path, "rb").read()
 # P6 PPM: magic, width height, maxval, then binary RGB.
 assert data[:2] == b"P6", data[:8]
@@ -161,42 +204,65 @@ def get(x, y):
     o = (y * w + x) * 3
     return (px[o], px[o+1], px[o+2])
 
-SURFACE = (0x1c, 0x1b, 0x1f)
-PRIMARY = (0xd0, 0xbc, 0xff)
-OUTLINE = (0x49, 0x45, 0x4f)
-CONSOLE_FG = (0xb6, 0xf2, 0xc8)
-margin = {"desktop": 24, "tablet": 24, "phone": 16, "console": 12}[mode]
-status = {"desktop": 28, "tablet": 28, "phone": 24, "console": 16}[mode]
+# The port's own tokens, as the stylesheet defines them. Where a surface is
+# glass over the wallpaper, the expected pixel is the SOURCE-OVER composite --
+# the same arithmetic the renderer runs -- so this checker names what the mock's
+# CSS would put on screen, not a hoped-for colour.
+GLASS = 0x0e1e26
+GLASS_A = 194
+W0 = 0x09161d
+W4 = 0x187d73
+BOOT = 0x071319
+WARM = 0xf0b84a
+# the lock screen has no session identity, so it keeps the shell's own accent
+ACCENT = 0x3cc8c0 if lock else int(accent_hex, 16)
 
-assert get(0, 0) == SURFACE, ("status strip", get(0, 0))
-assert get(margin + 2, status // 2) == PRIMARY, ("accent block", get(margin + 2, status // 2))
-if mode == "desktop":
-    assert get(80 - 4, status + 4) == SURFACE, ("rail", get(76, status + 4))
-    assert get(80 + 48, h - 36) == PRIMARY, ("dock destination", get(128, h - 36))
-elif mode == "tablet":
-    assert get(w - 1, status + 4) == SURFACE, ("app bar", get(w - 1, status + 4))
-    assert get(w // 2, h - 20) == OUTLINE, ("gesture pill", get(w // 2, h - 20))
-elif mode == "phone":
-    assert get(0, h - 1) == SURFACE, ("bottom navigation", get(0, h - 1))
-    cw, x0 = min(w, 480), (w - min(w, 480)) // 2
-    assert get(x0 + cw - margin - 28, h - 56 - margin - 28 - 16) == PRIMARY, ("FAB",)
-elif mode == "console":
-    assert get(margin + 12, status + margin + 12) == CONSOLE_FG, ("prompt caret",)
+def overlay(base, c, a=GLASS_A):
+    def mix(s, d): return (s * a + d * (255 - a) + 127) // 255
+    return ((mix((c >> 16) & 0xff, (base >> 16) & 0xff)) << 16
+            | (mix((c >> 8) & 0xff, (base >> 8) & 0xff)) << 8
+            | mix(c & 0xff, base & 0xff))
 
-# The Material shell (release 1-71 shell/src/ui.rs) occupies the content
-# pane in every mode but console. Its clock widget's `container` fill is
-# a colour nothing else on the screen uses, so finding it in the
-# screenshot proves the shell's own pixels reached the display -- the
-# chrome landmarks above would pass even if it had never run.
-if mode != "console":
-    SHELL_CONTAINER = (0x21, 0x1f, 0x26)
-    appbar = {"desktop": 56, "tablet": 64, "phone": 56}[mode]
-    px_ = {"desktop": 80, "tablet": 0, "phone": (w - min(w, 480)) // 2}[mode]
-    py_ = status + appbar
-    panew = {"desktop": w - 80 - margin, "tablet": w, "phone": min(w, 480)}[mode]
-    m = 16 if panew < 600 else 24
-    assert get(px_ + m + 4, py_ + 70) == SHELL_CONTAINER, (
-        "shell clock widget", mode, get(px_ + m + 4, py_ + 70))
+def rgb(v): return ((v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff)
+
+def accent_in(box):
+    x0, y0, x1, y1 = box
+    want = rgb(ACCENT)
+    n = 0
+    for yy in range(y0, min(y1, h)):
+        for xx in range(x0, min(x1, w)):
+            if get(xx, yy) == want:
+                n += 1
+    return n
+
+if lock:
+    # the locked screen is the mock's own boot console: its dark surface, and
+    # its warm first line (it has no top bar and no wallpaper)
+    assert get(0, 0) == rgb(BOOT), ("boot console surface", get(0, 0))
+    n = 0
+    for yy in range(0, min(140, h)):
+        for xx in range(0, w):
+            if get(xx, yy) == rgb(WARM):
+                n += 1
+    assert n > 20, ("boot console's warm line", n)
+else:
+    # the top bar is glass over the wallpaper's lightest band, composited
+    assert get(0, 0) == rgb(overlay(W0, GLASS)), ("top bar glass", get(0, 0))
+    # every posture ends on the wallpaper's lowest band; console's glass hint
+    # bar covers the last 52 px, so there the band shows through the glass
+    want = overlay(W4, GLASS) if mode == "console" else W4
+    assert get(w // 2, h - 6) == rgb(want), ("wallpaper band", get(w // 2, h - 6), want)
+    # the brand wave is the one accent stroke in the bar (the session identity
+    # chose the accent, so the colour comes from the boot log)
+    assert accent_in((0, 0, w, 34)) > 20, ("brand wave accent", accent_in((0, 0, w, 34)))
+    if mode == "desktop":
+        # a window title bar (.wbar) is the one solid win-bar fill on the screen
+        assert any(get(xx, yy) == rgb(0x1a323d)
+                   for yy in range(34, h, 2) for xx in range(0, w, 2)), ("window title bar",)
+    else:
+        # the launcher/keel app tile: each app's own colour (.tile{background:var(--c)})
+        assert any(get(xx, yy) == rgb(0x27414f)
+                   for yy in range(0, h, 3) for xx in range(0, w, 3)), ("app tile", mode)
 
 # One number for "did this mode draw a different picture": FNV-1a over
 # the whole screenshot, printed for the cross-mode uniqueness check.
@@ -241,6 +307,12 @@ boot_mode desktop " nyrqis.mode=desktop" desktop "kernel cmdline"
 boot_mode tablet  " nyrqis.mode=tablet"  tablet  "kernel cmdline"
 boot_mode phone   " nyrqis.mode=phone"   phone   "kernel cmdline"
 boot_mode console " nyrqis.mode=console" console "kernel cmdline"
+
+# The lock screen is a screen, not a mode: it boots through the same device-mode
+# contract (same chrome, same read-back) and must replace the home screen's
+# taskbar rather than sit beside it.
+echo "==> the lock screen (nyrqis.lock=1) replaces the home screen"
+boot_mode lock " nyrqis.mode=tablet nyrqis.lock=1" tablet "kernel cmdline" 1
 
 echo "==> automatic selection and a rejected token"
 boot_mode auto "" tablet "display class"

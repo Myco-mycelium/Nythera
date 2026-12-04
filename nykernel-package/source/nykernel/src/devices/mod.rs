@@ -194,14 +194,14 @@ pub fn autoload(
     });
 
     // 5. Framebuffer: bound only when the loader granted a mode this
-    //    driver can draw into (direct RGB, 32bpp). Anything else is a
-    //    named refusal, not a guessed pixel format.
+    //    driver can draw into (direct RGB, 24 or 32bpp). Anything else
+    //    is a named refusal, not a guessed pixel format.
     let mut framebuffer = None;
     let (bind, detail) = match hardware.fb {
         None => (Bind::Absent, "loader provided no framebuffer tag (no graphics mode requested or granted)"),
-        Some(info) if info.kind != 1 || info.bpp != 32 => (
+        Some(info) if info.kind != 1 || (info.bpp != 32 && info.bpp != 24) => (
             Bind::Refused,
-            "loader granted a non-direct-RGB or non-32bpp mode; this driver does not guess pixel formats",
+            "loader granted a non-direct-RGB or non-24/32bpp mode; this driver does not guess pixel formats",
         ),
         Some(info) => match unsafe { framebuffer::init(info, mapper, fa) } {
             Ok(fb) => {
@@ -298,9 +298,10 @@ pub fn report(devices: &Devices) {
     }
     if let Some(fb) = &devices.framebuffer {
         serial_println!(
-            "  devices: display -- {}x{} 32bpp {}, read-back {}",
+            "  devices: display -- {}x{} {}bpp {}, read-back {}",
             fb.width,
             fb.height,
+            fb.bpp(),
             if fb.rgb_first() { "RGBX" } else { "BGRX" },
             match devices.display_verified {
                 Some(true) => "verified",

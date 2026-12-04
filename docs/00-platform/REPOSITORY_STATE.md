@@ -5,6 +5,331 @@ Nyrqis repository. Update it in the same commit as any document or code
 change, per NPC-001 §6.5 and NPC-003 §6.2.
 
 ## Last Updated
+2026-11-30 -- **DEX resolves the whole file: every index against the table it
+names, and a method its own class must declare.**
+
+Android: the per-entry resolvers could each answer about the entry they were
+handed while the file as a whole held claims no table backed -- the same shape
+this log already recorded when a control written against `parse` printed
+ACCEPTED. `dex::resolve` now reads the file in the format's dependency order and
+returns a `ResolveReport` counting what it walked: every `type_ids` entry must be
+a real type descriptor, every proto parameter a non-void type, every field's
+declaring class a class and its type non-void, every method's declaring class a
+class, every class_def's superclass and interfaces CLASSES, and every `method_id`
+whose class this file defines must be declared by that class's `class_data`. A
+method id naming a class outside the file is the format's own external reference
+(`Object.<init>` in the d8 fixture) and is counted, not refused: the fixture
+reports 4 declared and 1 external. The same pass reads each class's `class_data`,
+annotations directory and static values, and `ClassDef` gained the
+`interfaces_off` field nothing had parsed. Six permanent refusals on copies of
+the compiler's `classes_d8.dex` pin the new rules -- a superclass naming the int
+type, an interface list of ints, a void parameter behind a matching shorty, a
+virtual count cut so `stamp()` is undeclared, a type string index past the pool,
+and `I` rewritten to `H` -- with every target found through the file's tables so
+the control cannot agree with one d8 run's layout by accident.
+
+Release on the same day: both discs were rebuilt from that gated kernel
+(`make_live_iso.sh --no-build`, so the ISOs carry `target/kernel.elf` =
+`71e9a238...`), and `tools/check_live_iso.sh` now polls for its verdict lines
+instead of bounding the boot with a fixed timeout -- the identity cycle redraws
+five surfaces before the device transcript, and a 120 s cut had ended a healthy
+boot mid-cycle. BIOS and UEFI both boot to PASS, receipt included.
+
+2026-11-29 (second) -- **The DEX parser reads a compiler's own file, and that file
+found an opcode rule it had wrong.**
+
+Android: every DEX fixture in this repository was written by
+`tools/make_dex_fixture.py`, which lays out the bytes itself -- which is what
+makes its offsets assertable, and also what limits it, because a hand-built file
+can only confirm its author's reading of the format. `userprog/classes_d8.dex`
+(1036 bytes, sha256 `6b012382...`) is the first fixture that is not ours to
+author: Eclipse Temurin 17's `javac` plus Android's own `d8` 8.3.37 emitted it
+from `tools/dex-origin/Beacon.java`, and `tools/make_d8_fixture.sh` records the
+commands and refuses a rebuild that does not reproduce the committed digest. Its
+first boot parsed and verified 21 strings, 6 types, 4 protos, 4 fields, 5
+methods (including `Ljava/lang/Object;.<init>`, a method the file NAMES and does
+not define), one public final class and a 13-entry map -- and then failed on
+`advance()`'s `debug_info`, which contains `DBG_END_LOCAL` (0x05). `dex.rs` had
+been refusing 0x05..=0x08 as an "undefined" range; the format defines all four
+(`END_LOCAL` and `RESTART_LOCAL` with one register operand, `SET_PROLOGUE_END`
+and `SET_EPILOGUE_BEGIN` with none), and every byte above 0x09 is a special
+opcode, so `BadDebugInfoOpcode` described a byte value that does not exist. The
+variant is gone. The demo now asserts the compiler's file end to end -- composed
+`counter:I`/`stamp:J`/`advance(I)I`/`stamp()J` signatures, the class's flags and
+source, `class_data`'s four lists, `advance()`'s 5-register/18-word `code_item`,
+its 6 debug positions and 2 locals (two `START_LOCAL`s closed by that
+`END_LOCAL`), and d8's own build-record string, `~~D8{..."8.3.37"}` -- plus
+twelve permanent refusals on copies of it whose targets are found THROUGH THE
+HEADER rather than written down, since there is no builder here to assert an
+offset. The gate's needle list moved with the sentence, the control that
+demanded 0x05 be refused now requires an `END_LOCAL` with no register left to be
+`DebugInfoTruncated`, and a hand-written sequence proves all four opcodes are
+decoded. Two older sections quoting the self-test line took `transcript-at`
+markers, as the checker requires.
+
+2026-11-29 -- **The demo transcript lines the docs quote are checked against the
+boot.**
+A transcript is evidence about one build and a document is not compiled, so the
+DEX demo's growing lines had already left two sections here and in
+`IMPLEMENTATION_STATUS.md` quoting a `member refusals` sentence the boot stopped
+printing. `tools/check_status_transcripts.py` reads the log the BIOS gate
+already wrote (`target/qemu-test-stdout.log`) and requires every quoted
+`  experimental dex-demo` line to be either byte-identical to a line this boot
+printed or to sit in a fence carrying
+`<!-- transcript-at: YYYY-MM-DD -- what changed since -->`; it refuses a marker
+left over a fence whose lines are current again and one without a date or a
+reason, so a section may be historical but cannot be silently stale. Seven
+`--self-test` cases pin each verdict, the gate runs them before the doc check,
+and mutating one word of a current quote in a copy of the file turned the check
+red and named the line. The sweep marked the 11 fences that quote an older run
+-- 19 of the 50 quoted dex-demo lines are historical, 31 are exactly what this
+boot prints -- and renamed the block titled "Last verified boot transcript" to
+the first DEX increment (2026-10-09) that printed it, since "last verified" was
+a currency claim no boot backed. Scope: the `  experimental dex-demo` prefix
+lines only; the win32 demo and the gate's own output arrive split across lines
+and would need a different rule.
+
+2026-11-28 (third) -- **A DEX member index declared in two of a class's lists is
+refused.**
+
+Android: `class_data_item`'s four lists must each be sorted by member index with
+no duplicates, which `ClassDataDuplicateMember` enforces from the delta -- a zero
+delta after a list's first entry names the previous member again. That rule
+cannot see the other shape, because each list is sorted and unique on its own, a
+list's first entry is exempt, and the repeated index names a perfectly valid
+table entry: a field declared BOTH static and instance, or a method declared
+BOTH direct and virtual. `class_data` now compares the two field lists with each
+other and the two method lists with each other once all four have parsed,
+refusing an overlap as `ClassDataDuplicateAcrossLists`. The comparison is a
+merge walk over the absolute indices (`lists_share_index`), which is one pass
+and no allocation because `class_members` has already refused any non-advancing
+delta; a field index is never compared with a method index, since `field_ids`
+and `method_ids` are separate namespaces and equal numbers across them mean
+nothing.
+
+Three permanent boot controls state it on `classes_fields.dex` without changing
+a byte of it: the instance list's single entry takes delta 0 (legal as a first
+entry, its absolute index) and names static field 0 again, the virtual list's
+single entry takes delta 1 and names direct method 1 (run) again, and a third
+variant splits the same three methods 2+1 across direct and virtual with
+distinct indices and is accepted -- so the rule is "an overlap is refused", not
+"two non-empty lists of a kind are refused". `fields_class_data_full` derives
+the four counts from the lists it is given, so every variant still has to be
+exactly the fixture's 22-byte span or the span rule refuses it. The fixture
+digests that older entries in this file and in `IMPLEMENTATION_STATUS.md` quoted
+from before the ordering increment were corrected to the files' current hashes
+in the same pass.
+
+2026-11-28 (second) -- **DEX's five id tables are held to the format's ordering
+and uniqueness rules -- and the fixtures were not valid DEX files.**
+
+Android: `string_ids` must be sorted by UTF-16 code point values and
+de-duplicated, `type_ids` by string index, `proto_ids` by (return type, then
+parameter list), `field_ids` by (class, name, type) and `method_ids` by (class,
+name, proto). None of those is a property of any single lookup, and none had
+been checked. The check found that every fixture's pool was in DECLARATION
+order -- "Lnyrqis/hello/Hello;" first and "Hello.java" last -- and
+`classes_methods.dex` also numbered its class type before its superclass: files
+this parser accepted and Android's verifier would not. `dex::table_order` now
+decides each rule by adjacent pairs (an equal pair is the duplicate case), and
+`parse` calls it, so out-of-order and repeated ids are refused as
+`StringIdsNotSorted`/`StringIdsDuplicate`, `TypeIdsNotSorted`/`TypeIdsDuplicate`,
+`ProtoIdsNotSorted`/`ProtoIdsDuplicate`, `FieldIdsNotSorted`/`FieldIdsDuplicate`
+and `MethodIdsNotSorted`/`MethodIdsDuplicate`. Strings compare as MUTF-8 bytes,
+which for well-formed MUTF-8 is UTF-16 code unit order; `string` validates each
+entry first, so that premise is checked rather than assumed.
+
+`tools/make_dex_fixture.py` now canonicalizes instead of hand-numbering: it
+computes each pool's sorted order and the type order that follows, and looks
+indices up by content. Only the `string_ids` TABLE is permuted -- the string_data
+blob keeps its declaration order -- so every offset the demo pins stayed put and
+all six file sizes are unchanged. The format's rules now decide the numbers: the
+class descriptor is type 1 in the methods fixture ("Ljava/lang/Object;" sorts
+first), `I` is type 0 in the fields fixture, and its direct methods are
+make/run/size because method_ids sorts by name. Ten permanent boot controls -- a
+swapped adjacent pair and a copied entry for each of the five tables -- require
+the named refusal, and every entry in all ten files still resolves, so a reader
+that validated entries one at a time would accept all ten. Regenerated fixture
+digests: hello 294 bytes `1b1c2acf...`, methods 436 `29841a53...`, fields 604
+`f383404e...`, annotations 744 `13dd4b45...`, map 748 `efcb355a...`; the minimal
+140-byte file is unchanged.
+
+2026-11-28 -- **DEX's member lists refuse a repeated member.**
+
+Android: the format requires each of `class_data_item`'s four lists sorted by
+member index with no duplicates. Its deltas are unsigned, so no entry can name
+an index below its predecessor; the only representable violation is a delta of
+zero after the first entry, which names the previous member again. `class_data`
+now refuses that as `ClassDataDuplicateMember`, and the check sits immediately
+after the delta, BEFORE the repeated index is resolved -- the index it repeats
+is a valid one `field_id`/`method_id` would answer, so a reader that validated
+the member first accepted the file. The first entry is exempt because its delta
+is its absolute index (0 is legal). Two permanent boot controls pin it: a static
+list repeating field 0 and a direct list repeating method 1, each entry
+otherwise well-formed, both built by the fixture's own `class_data` builder and
+spliced into its 22-byte span, so no fixture byte changed. The minimal fixture
+and `classes_methods.dex`, whose lists hold one member each, still parse. Still
+absent and named: the string pool's de-duplication rules and ART's
+`hiddenapi_class_data_item`.
+
+2026-11-27 -- **DEX reads its map as a table of contents, and the sections only
+it names.**
+
+Android: `parse` no longer scans the `map_list` for one entry; a `map_list`
+resolver returns typed `MapEntry`s and holds the list to the file -- every item
+type one the format defines (twenty of them), offsets strictly ascending,
+fixed-size sections inside the file, the header's own counts and offsets
+agreeing with the entries that describe them, the mandatory `header_item` at
+offset zero, and the map's own entry present at the map's offset. That reading
+is what makes three sections reachable at all, because `call_site_ids` and
+`method_handles` have no header field (they arrived in DEX version 038) and a
+parameter row's `annotation_set_ref_list` is a section in its own right.
+`method_handle_item`'s type decides which table its id indexes -- the four
+accessors name fields, the five invokers name methods -- and each handle is
+resolved accordingly; `call_site_id_item` names the format's three-element
+`(method handle, method name, method type)` encoded array, so
+`VALUE_METHOD_HANDLE` now resolves through the handle table instead of being
+carried raw; the directory's parameter row resolves through an
+`annotation_set_ref_list` (one annotation set per parameter, the level the
+reader had been missing) and is reported as
+`AnnotatedParameter { member_idx, parameter_sets }`; and `debug_info_item` is
+walked as its DWARF3-style state machine, from the header's line and `uleb128p1`
+parameter names through ULEB128/SLEB128 operands and special opcodes to
+`DBG_END_SEQUENCE`, yielding the positions emitted and the locals introduced.
+A sixth fixture, `userprog/classes_map.dex` (748 bytes), carries all of it; the
+minimal fixture was rebuilt at 140 bytes so its map describes the `header_item`
+the format requires, and the annotations fixture grew to 744 bytes for the
+parameter ref list. Twenty-five malformed-map controls run on every boot, two of
+which keep a `debug_info_item`'s two malformed-operand answers apart: a file that
+stops before its terminator is `DebugInfoTruncated`, while an operand whose bytes
+are present but encode over-long is `BadUleb128`. Still
+absent and named: ART's private `hiddenapi_class_data_item` (recognised, not
+read) and the meaning of positions and annotations.
+
+2026-11-26 -- **DEX resolves the annotations tables and encoded arrays.**
+
+Android: the two item families a `class_def_item` names beyond its member table
+are now read. `class_def.annotations_off` resolves through
+`annotations_directory_item` -- a `class_annotations_off` plus three counts whose
+class set and whose field/method/parameter rows each resolve through an
+`annotation_set_item` to `annotation_item`s -- so a class's annotations arrive as
+values rather than offsets: the visibility byte is checked against the format's
+three (BUILD/RUNTIME/SYSTEM), the annotation's type index through `type_ids`,
+and every element's name through the string pool. `class_def.static_values_off`
+resolves through `encoded_array_item`, a ULEB128 count plus that many
+`encoded_value`s, and every value form the format defines is decoded: the five
+integer widths, float and double (as bit patterns), the string/type/field/
+method/enum/method-type indices, nested arrays, nested annotations, null and
+boolean. The load-bearing byte is the value header -- `type | (width - 1) << 5`
+-- whose width is checked against the type's own maximum BEFORE it decides how
+many bytes to read, which is why the fixture's two-byte `int` 1000 is 1000 and
+not 232. Inline nesting is unbounded in the format, so the parser states its own
+depth bound instead of leaving that to the stack. A fifth real fixture,
+`userprog/classes_annotations.dex` (744 bytes, sha256 `13dd4b45...`), carries a
+class annotation with an int, a string and an array two levels deep, one
+annotation each on a field, a method and that method's parameters across all
+three visibilities, and a static-values array for its two static fields; its
+four sets and four items are contiguous because the map names one offset and a
+count per item type. Fifteen malformed shapes run as permanent boot controls
+(offsets past EOF, overrunning counts, a bad visibility, an undefined value
+type, an impossible width, indices past their tables, a set asked at offset
+zero, nesting past the bound). Still absent and named: an annotation's MEANING
+(an enum element's field is resolved, not proven an enum constant;
+`VALUE_METHOD_HANDLE` is carried raw for want of a method-handle table) and the
+string pool's de-duplication rules. The first four fixtures regenerate
+byte-identically.
+
+2026-11-26 -- **DEX resolves fields and code, and the Win32 surface can size and
+seek a file.**
+
+Android: `experimental::dex` gained `field_id` (declaring class, type, name) and
+`code_item` (register frame plus raw 16-bit code units, bounded against the file
+with `ins_size <= registers_size` checked). Getting there meant fixing two format
+rules the earlier fixture was too small to expose: `class_data` member indices are
+DELTAS accumulated within each list (and each list restarts from its own), and an
+`encoded_method` is three ULEB128s -- `method_idx_diff`, `access_flags`,
+`code_off` -- while an `encoded_field` is two. The reader now refuses a method
+whose flags and `code_off` disagree in either direction (a native/abstract method
+with a body, an ordinary one without), and parses every non-zero `code_off`
+immediately. A fourth real fixture, `userprog/classes_fields.dex` (604 bytes,
+sha256 `f383404e...`), carries three fields and three methods, two with
+hand-checkable bodies; `classes_methods.dex` and `classes_hello.dex` were
+unchanged by that increment (the later ordering increment re-sorted every pool,
+so the digests in the 2026-11-28 entries above are the current ones). Twelve new
+malformed-member controls
+run every boot, and the rule they rest on is now one of them: a variant's
+`class_data` is built by a helper that REFUSES an encoding grown past the
+fixture's 22-byte span instead of cutting it, and spliced by one that accepts
+only exactly that length, so no control can pass on a file that is malformed for
+a second, unstated reason. That rule caught two of the eleven immediately -- the
+native and `ACC_ABSTRACT` "carries code" controls each needed 23 bytes and had
+been running on a 22-byte cut -- and they now carry a one-byte non-zero
+`code_off`, which breaks the same rule at the fixture's own width and pins that
+the flags are read before the offset is resolved (offset 1 is inside the file but
+is not a `code_item`, so a reordering would answer `CodeItemTruncated`). A
+clause that does not refuse prints "NOT refused" rather than "ACCEPTED".
+Instruction semantics remain explicitly out of scope.
+
+Windows: kernel32's 21st and 22nd exports, `GetFileSize` and `SetFilePointer`,
+make the file cursor readable and settable. The size comes from the volume's own
+entry (the optional high dword written), and the seek is SIGNED from the file's
+start, the current position or its end -- the client reads `lo f` at position 3,
+reads back the 7 its read left the cursor at, reads the last four bytes via `-4`
+from `FILE_END`, and proves a seek before the first byte fails with
+`ERROR_NEGATIVE_SEEK` while leaving the cursor at 33. Two latent bugs died: `read`
+would have faulted for a cursor past EOF, and the transcript's import list had
+been hard-coded in usage order while the client's `.idata` is alphabetical (it is
+now built from the walk). Refusals rose 21 -> 23, imports 20 -> 22, the
+provider's `.text` 0x2c0 -> 0x310 and the client's image 0x4000 -> 0x6000, each
+re-pinned from `objdump` rather than guessed.
+
+The gate caught three things this session, all fixed at cause: a `class_data`
+control that corrupted an index and the flags together (the new flag rule then
+answered first -- the index is now resolved before the rule), the "index 20 is
+not an export" control becoming false when export 21 was added (it now derives
+the index from the export table), and a DEX control whose expected error depended
+on check order. Final gate: `GATE_RC=0`, 106 needles matched.
+
+2026-11-25 -- **the DEX method tables: a class's methods and signatures are now
+readable.**
+
+`experimental::dex` gained `proto_id`, `method_id`, `type_list` and
+`class_data`, so a caller can read a class's direct and virtual methods, their
+names, access flags and full signatures. The shorty string is checked against the
+parameter list (one character per return value plus one per parameter) and a
+class_data whose counts overrun the bytes left is refused as truncated rather
+than trusted. A third real fixture, `userprog/classes_methods.dex` (436 bytes,
+`main([Ljava/lang/String;)V`), carries one declared method, and nine malformed
+method-table shapes are permanent boot controls. The gate's first run caught a
+fixture/proof disagreement (a parameter declared `Ljava/lang/String;` while the
+proof claimed `[Ljava/lang/String;`), fixed at cause; the gate now passes with
+every new needle matched. Field names and bytecode remain explicitly absent.
+
+2026-11-25 -- **the Android and Windows tracks each gained their next
+increment, and the boot gate is green.**
+
+Android: `experimental::dex` now resolves the string, type and class tables, not
+just the container. `string` reads a `string_data_item` (bounded ULEB128 UTF-16
+length, validated MUTF-8 including the two-byte NUL and three-byte surrogates,
+required terminator, declared length matched against decoded code units);
+`type_descriptor` follows a `type_ids` entry into that pool; `class_def` and
+`class_descriptor` resolve a class's own descriptor, superclass and source-file
+string. A new deterministic fixture (`userprog/classes_hello.dex`, 294 bytes,
+built by `tools/make_dex_fixture.py`) carries one real class,
+`Lnyrqis/hello/Hello;` extending `Ljava/lang/Object;`, and seven malformed-table
+shapes are permanent negative controls. Still explicitly not bytecode execution.
+
+Windows: kernel32's 19th and 20th exports, `HeapSize` and `HeapReAlloc`, complete
+the CRT's malloc/realloc/free triple. `HeapSize` answers the block's size (which
+a reused block keeps, per the no-split limit); `HeapReAlloc` answers the same
+pointer for a request that fits, moves and copies otherwise, zeroes the bytes
+beyond the old block under `HEAP_ZERO_MEMORY`, and refuses an in-place-only grow
+with `ERROR_NOT_ENOUGH_MEMORY`. The gate's first run caught a wrong EXPECTATION
+(new block sized 128, not 48, because it reused a freed 128-byte block) and one
+DEX control aimed at the wrong byte (an "unterminated" string that ran into the
+map_list); both were fixed at cause and the gate now passes with 20 imports,
+`realloc=true`, 21 refusals and every new needle matched.
+
 2026-11-02 (sixth entry) — **a real RTC decode bug the day exposed**: running
 the gates at 12:31 failed the wall-clock self-test on every boot, and the
 cause was ours, not the clock's. `read_time` decoded the hour register's

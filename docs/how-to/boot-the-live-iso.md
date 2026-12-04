@@ -67,6 +67,28 @@ digest. Its attribution is the build (both discs come from one run against
 one `target/kernel.elf`), and the script says so instead of substituting a
 weaker check.
 
+To check the third fact the other way round -- that a disc which cannot boot
+drives the gate red and mints a FAIL receipt instead of inheriting the PASS
+already on record -- run the mutation:
+
+```bash
+./tools/live_iso_selfcheck.sh   # ~15 min: two real boot runs
+```
+
+It repacks `dist/nyrqis-live-uefi.iso` with an unloadable `BOOTX64.EFI` (same
+El Torito layout, its own digest re-recorded, so only the boot can fail),
+requires the gate to exit non-zero with `uefi: FAIL` and no booted kernel in
+the receipt, then restores both discs from a backup and re-earns the PASS,
+leaving `dist/` unmodified. It refuses to run without a PASS receipt covering
+the discs on disk, because a red gate proves nothing if there was no claim for
+a failed boot to inherit.
+
+It is deliberately not in `ci.yml`'s push path: a live disc never exits on its
+own, so each of its two runs spends the gate's whole bound (120 s BIOS + 300 s
+UEFI) and the check costs ~15 min of runner time. `.github/workflows/live-iso-selfcheck.yml`
+runs it weekly (Saturday 04:17 UTC) and on `workflow_dispatch`, with the logs
+and the minted FAIL receipt uploaded even when it goes red.
+
 ## Run it
 
 Write the image to a USB stick or attach it as a CD-ROM:
@@ -78,6 +100,35 @@ qemu-system-x86_64 -cdrom dist/nyrqis-live.iso -m 512 -serial stdio
 # or to a stick (destroys the stick's contents)
 sudo dd if=dist/nyrqis-live.iso of=/dev/sdX bs=4M status=progress oflag=sync
 ```
+
+### Boot managers that map the ISO (Ventoy and friends)
+
+Ventoy does not boot the stick's bytes the way a dd'd image does: it maps the
+ISO and loads this disc's own `grub.cfg`. A loader that does that while leaving
+`$root` on its own device makes every absolute `/boot/kernel.elf` miss, and
+each entry dies with `file `/boot/kernel.elf' not found` followed by `you need
+to load the kernel first` — an error that looks like a corrupt image but is
+only a wrong root.
+
+The BIOS disc therefore resolves the kernel rather than trusting `$root`:
+
+```
+if ! [ -e /boot/kernel.elf ]; then
+    search --no-floppy --file --set=root /boot/kernel.elf
+fi
+```
+
+From a plain CD or a dd'd stick `$root` is already the disc and the line is a
+no-op. Under a loader that left root elsewhere it points GRUB at the device
+that really holds the kernel.
+
+Measured against Ventoy 1.1.07, BIOS, "Boot in normal mode", booting the USB
+image from an IDE disk and from USB mass storage: Ventoy passes the correct
+`$root` itself, and a disc built without the block above boots there as well.
+So the block is a guard that keeps the image independent of what the loader
+does with `$root`, not a fix for a Ventoy defect. If a particular Ventoy build
+still refuses the disc, `Ctrl+R` (Ventoy's GRUB2 mode) has Ventoy load the
+ISO's own config from its loopback instead of chainloading the El Torito image.
 
 The GRUB menu has five entries: `desktop`, `tablet`, `phone`, `console`
 (serial-friendly) and automatic, which lets the display class decide.

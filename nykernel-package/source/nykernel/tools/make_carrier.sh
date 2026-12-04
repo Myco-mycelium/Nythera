@@ -60,6 +60,18 @@ set -euo pipefail
 # always kernel-root-relative (target/kernel.elf, uefi/src/carrier.der).
 cd "$(dirname "$0")/.."
 
+# Git Bash and MSYS2 rewrite any argument that LOOKS like a POSIX path into a
+# Windows path before a native program sees it. openssl's distinguished name
+# (`-subj /CN=.../OU=...`) is exactly that shape and is NOT a path, so under
+# the default rewrite it arrives as `C:/Users/.../CN=Nyrqis dev trust anchor/...`
+# and openssl refuses with "subject name is expected to be in the format
+# /type0=value0/...". MSYS2_ARG_CONV_EXCL is the runtime's own opt-out (the
+# MSYS_NO_PATHCONV spelling is Git-for-Windows-only), so this one switch covers
+# both shells; it is unknown to a Linux shell, where it is simply inert, and
+# every real path this script passes is already spelled the way the receiving
+# program needs it.
+export MSYS2_ARG_CONV_EXCL='*'
+
 if [[ $# -ne 3 ]]; then
     echo "usage: $0 <kernel-elf> <carrier.der-out> <trusted-root.der-out>"
     exit 1
@@ -120,10 +132,16 @@ fi
 # digitalSignature); no pathLen, no CA contradiction.
 if [[ ! -s "$LEAF_CRT" ]] || [[ "$(mod_of_cert "$LEAF_CRT")" != "$(mod_of_key "$LEAF_KEY")" ]]; then
     echo "==> issuing the LEAF certificate signed by the ROOT"
+    # The extensions go through a REAL file: `-extfile <(printf ...)` hands a
+    # native openssl a /dev/fd/N path, which only the MSYS/Cygwin builds of
+    # openssl can open -- on Windows the command dies with
+    # "Error opening: /dev/fd/63" before any certificate exists.
+    printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectKeyIdentifier=hash\n' > "$LEAF_CRT.ext"
     openssl x509 -req -in "$LEAF_CSR" -CA "$ROOT_CRT" -CAkey "$ROOT_KEY" \
         -CAcreateserial -sha256 -days 3650 \
-        -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectKeyIdentifier=hash\n') \
+        -extfile "$LEAF_CRT.ext" \
         -out "$LEAF_CRT"
+    rm -f "$LEAF_CRT.ext"
 fi
 
 openssl x509 -in "$ROOT_CRT" -outform DER -out "$ROOT_OUT"
@@ -133,8 +151,15 @@ echo "==> signing the GOOD carrier with the LEAF (detached, noattr, sha256) over
 openssl cms -sign -binary -md sha256 -noattr \
     -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" \
     -outform DER -out "$CARRIER_OUT"
+# The verified payload goes to a real file and is dropped: `-out /dev/null`
+# makes a NATIVE openssl fail with "Can't open /dev/null for writing" (there is
+# no such device outside an MSYS/Cygwin runtime), and the shell's own
+# `>/dev/null` on the next line is bash's, which is fine.
+CARRIER_VERIFY_OUT=uefi/tools/trust/.carrier-verify.bin
 openssl cms -verify -noverify -binary \
-    -in "$CARRIER_OUT" -inform DER -content "$KERNEL" -out /dev/null >/dev/null
+    -in "$CARRIER_OUT" -inform DER -content "$KERNEL" \
+    -out "$CARRIER_VERIFY_OUT" >/dev/null
+rm -f "$CARRIER_VERIFY_OUT"
 
 # ---- the negative carriers ----
 # neg-anchor: a stray pair whose cert is a legal self-signed one --
@@ -183,10 +208,22 @@ python3 tools/patch_carrier_negatives.py mutate-sid-serial "$CARRIER_OUT" uefi/s
 
 # neg-attrs: signed WITH signingTime attrs -- a carrier shape the
 # stub refuses before it ever reaches a key.
-echo "==> signing the neg-attrs negative carrier (WITH signingTime attrs)"
-openssl cms -sign -binary -md sha256 \
-    -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" \
-    -outform DER -out uefi/src/carrier-neg-attrs.der
+#
+# openssl writes signingTime from the CLOCK here and offers no way to pin it
+# (SOURCE_DATE_EPOCH is ignored -- measured: two signings a second apart gave
+# fe5798a7 and 6daad1b8). This fixture is part of the stub's include_bytes!,
+# so an unpinned signingTime would change the stub, and the UEFI disc, on
+# every build. It signs the kernel, so it is cached against the kernel digest
+# instead: one kernel, one fixture, and a kernel change is what re-issues it.
+NEG_ATTRS_STAMP=uefi/tools/trust/carrier-neg-attrs.kernel
+KERNEL_NOW_SHA="$(sha256sum "$KERNEL" | cut -d' ' -f1)"
+if [[ ! -s uefi/src/carrier-neg-attrs.der || "$(cat "$NEG_ATTRS_STAMP" 2>/dev/null)" != "$KERNEL_NOW_SHA" ]]; then
+    echo "==> signing the neg-attrs negative carrier (WITH signingTime attrs)"
+    openssl cms -sign -binary -md sha256 \
+        -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" \
+        -outform DER -out uefi/src/carrier-neg-attrs.der
+    printf '%s\n' "$KERNEL_NOW_SHA" > "$NEG_ATTRS_STAMP"
+fi
 
 # neg-detached: attached carrier -- the payload rides INSIDE the
 # carrier's eContent, exactly the shape the stub refuses (the stub
@@ -213,15 +250,25 @@ NEGWIN_DB=uefi/tools/trust/negwin-db
 NEGWIN_CNF=uefi/tools/trust/negwin-ca.cnf
 NEGWIN_EXT=uefi/tools/trust/negwin-ext.cnf
 mkdir -p "$NEGWIN_DB"
+# The CA config names its files ABSOLUTELY, and MSYS translates only
+# command-line arguments -- a path INSIDE a config file reaches openssl
+# untouched. So the form written here has to be one openssl can open: plain
+# `pwd` gives /c/Users/... (an MSYS spelling a native Windows openssl cannot
+# resolve), while `pwd -W` gives C:/Users/... A Linux shell has no -W, so the
+# fallback keeps the Linux behaviour byte-identical.
+TREE_ABS="$(pwd)"
+if TREE_ABS_W="$(pwd -W 2>/dev/null)" && [[ -n "$TREE_ABS_W" ]]; then
+    TREE_ABS="$TREE_ABS_W"
+fi
 cat > "$NEGWIN_CNF" <<EOF
 [ca]
 default_ca = CA_default
 [CA_default]
-certificate = $(pwd)/$ROOT_CRT
-private_key = $(pwd)/$ROOT_KEY
-new_certs_dir = $(pwd)/$NEGWIN_DB
-database = $(pwd)/$NEGWIN_DB/index
-serial = $(pwd)/$NEGWIN_DB/serial
+certificate = $TREE_ABS/$ROOT_CRT
+private_key = $TREE_ABS/$ROOT_KEY
+new_certs_dir = $TREE_ABS/$NEGWIN_DB
+database = $TREE_ABS/$NEGWIN_DB/index
+serial = $TREE_ABS/$NEGWIN_DB/serial
 default_md = sha256
 default_days = 3650
 policy = policy_any
@@ -277,8 +324,12 @@ rm -f "$NEGWIN_DB/index"* "$NEGWIN_DB/serial"* "$NEGWIN_DB"/*.pem
 # forced onto the signer's serial: `openssl ca` reads its value for
 # the issuance in progress.
 echo "$LEAF_SERIAL_HEX" > "$NEGWIN_DB/serial"
+# Same fixed window as the MOK leaf: this certificate is re-issued on every
+# build, and a notBefore taken from the clock would change
+# dbx-neg-signer-pair.der -- another include_bytes! input -- per build.
 openssl ca -batch -config "$NEGWIN_CNF" -in "$LEAF_CSR" \
     -extfile "$NEGWIN_EXT" -extensions ext_leaf -notext \
+    -startdate 200101000000Z -enddate 491231235959Z \
     -out uefi/tools/trust/carrier-neg-rekey.crt
 openssl x509 -in uefi/tools/trust/carrier-neg-rekey.crt -outform DER \
     -out uefi/tools/trust/carrier-neg-rekey.der
@@ -350,8 +401,26 @@ fi
 : > "$NEGWIN_DB/index"
 echo 2000 > "$NEGWIN_DB/serial"
 echo "==> issuing the MOK LEAF certificate signed by the MOK CA"
+# This leaf is re-issued on EVERY build, so its validity window must not be
+# "now": openssl ca would stamp notBefore from the clock, which changes
+# mok-dev-leaf-cert.der, then mok-carrier.der, then the stub that
+# `include_bytes!`s it, and finally the UEFI disc -- on every kernel build,
+# even when the kernel bytes are identical. Measured 2026-12-02: one build.sh
+# moved notBefore 07:51:40 -> 07:53:22, mok-carrier.der 93bde137 -> 782ac6df,
+# with the kernel unchanged at 17af2eed.
+#
+# So the window is a FIXED literal, not a variable clock: every build issues
+# the same certificate and the carriers stay byte-identical. It is deliberately
+# wide, because a boot clock outside it fails verification ("the leaf's validity
+# window does not include the boot clock", which is exactly how this was caught):
+# 2000-01-01 to 2049-12-31 covers any plausible firmware clock. It cannot be
+# derived from SOURCE_DATE_EPOCH here -- build.sh exports that as 946684800
+# (2000-01-01, chosen for PE timestamps), and a window starting there expired
+# in 2009. UTCTIME caps the end at 2049; a boot clock past that would need a
+# GeneralizedTime end date, so the limit is named rather than left to be found.
 openssl ca -batch -config "$NEGWIN_CNF" -in "$MOK_LEAF_CSR" \
     -extfile "$NEGWIN_EXT" -extensions ext_leaf -notext \
+    -startdate 200101000000Z -enddate 491231235959Z \
     -cert "$MOK_CA_CRT" -keyfile "$MOK_CA_KEY" \
     -out uefi/tools/trust/mok-dev-leaf-cert.crt
 openssl x509 -in uefi/tools/trust/mok-dev-leaf-cert.crt -outform DER \
@@ -362,7 +431,9 @@ openssl cms -sign -binary -md sha256 -noattr \
     -in "$KERNEL" -signer uefi/tools/trust/mok-dev-leaf-cert.crt -inkey "$MOK_LEAF_KEY" \
     -outform DER -out uefi/src/mok-carrier.der
 openssl cms -verify -noverify -binary \
-    -in uefi/src/mok-carrier.der -inform DER -content "$KERNEL" -out /dev/null >/dev/null
+    -in uefi/src/mok-carrier.der -inform DER -content "$KERNEL" \
+    -out "$CARRIER_VERIFY_OUT" >/dev/null
+rm -f "$CARRIER_VERIFY_OUT"
 openssl x509 -in "$MOK_CA_CRT" -outform DER -out uefi/tools/trust/mok-dev-cert.der
 python3 tools/patch_carrier_negatives.py make-dbx-siglist \
     uefi/tools/trust/mok-dev-cert.der uefi/src/moklist-pos.der

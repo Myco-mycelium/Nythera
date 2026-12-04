@@ -28,8 +28,8 @@ yet -- noted here so it's not lost by the time Phase 9 starts.
 | 2 | Memory management | ✅ Done & verified | NPS-001 (Accepted) |
 | 3 | Scheduling / processes | ✅ Pre-normative proof done & verified; ✅ Policy increments landed 2026-10-11 (enforcing §5 lifecycle; §5.5/§5.6 termination walked live by task J) — conformance track open | NPS-002 (**Accepted** 2026-10-11, AG row I1) |
 | 4 | Kernel IPC | ✅ Pre-normative proof done & verified; ✅ Policy increments landed 2026-10-11 (§5.4 arbiter + §4.3 revocation + §3 blocking receive) — conformance track open | NPS-003 (**Accepted** 2026-10-11, AG row I2) |
-| 5 | Windows compatibility | 🚧 Prerequisites done; first real capability (PE32+ loader) landed | NPS-007 (Accepted; scope confirmation needed — see below) |
-| 6 | Android compatibility | 🚧 First real capability (DEX format parser) landed | NPS-008 (Accepted) |
+| 5 | Windows compatibility | 🚧 Prerequisites done; PE32+ loader + a 22-export Win32 API surface (files with size and seek, modules, runtime loading, heap size/reallocation) landed | NPS-007 (Accepted; scope confirmation needed — see below) |
+| 6 | Android compatibility | 🚧 DEX format parser landed: header + map_list + Adler-32/SHA-1 integrity, the string/type/class/field/method/annotation tables, and a whole-file resolution pass | NPS-008 (Accepted) |
 | 7 | GPU / graphics kernel path | ⬜ Not started | NPS-001 §3, NPS-013 (Accepted) |
 | 8 | Storage integration | ⬜ Not started | NPS-004 (Accepted), NyVault (source/nyhal-linux-backend precedent) |
 | 9 | Gaming subsystem / multi-device | ⬜ Not started | NPS-006, NPS-012, NPS-014 (Accepted) |
@@ -1172,6 +1172,306 @@ every reported value) against the pre-reset run. A second, independent
 reset happened during the *documentation* pass for this very phase;
 recovered from a surviving build artifact in `/mnt/user-data/outputs/`
 rather than needing to ask again. Recorded here, not smoothed over.
+
+**Later increment (2026-11-25): the tables, not just the container.** A
+second fixture (`userprog/classes_hello.dex`, built deterministically by
+`tools/make_dex_fixture.py`) carries three strings, two types and one class
+definition, and `dex.rs` now resolves them: `string` reads a
+`string_data_item` (ULEB128 UTF-16 length, MUTF-8 bytes validated, terminator
+required, declared length matched against the decoded code units),
+`type_descriptor` follows a `type_ids` entry into that string pool, and
+`class_def`/`class_descriptor` resolve a class's own descriptor, superclass and
+source-file string. Seven malformed-table shapes are permanent negative
+controls (offset past EOF, over-long ULEB128, length mismatch, unterminated
+string, type/class index past its table, non-class descriptor). Scope is
+unchanged: these are the tables' CONTENTS; no class_data, no methods, no
+bytecode.
+
+**2026-11-25: the method tables, so a class's methods and signatures are
+readable.** `proto_ids` (shorty, return type, parameter list), `method_ids`
+(u2 class_idx, u2 proto_idx, u4 name_idx) and `class_data` (static and instance
+fields, direct and virtual methods, access flags) now resolve, with `type_list`
+for the parameters. The shorty string is checked against the parameter list --
+one character per return value plus one per parameter -- so a proto whose string
+and types disagree is refused rather than reported, and a `class_data` whose
+counts overrun the bytes left in the file is refused as truncated rather than
+trusted. A third real fixture (`userprog/classes_methods.dex`, 436 bytes)
+carries one declared method, `main([Ljava/lang/String;)V`, and nine malformed
+method-table shapes are permanent boot controls. Field indices are range-checked
+but not name-resolved (that is `field_ids`, still absent), and no `code_item` is
+parsed: this answers signatures, not bytecode.
+
+**2026-11-26: the field and code tables, and the deltas that make them
+reachable.** `field_id` resolves a declared field's class, type and name, and
+`code_item` reads a method's register frame plus its raw 16-bit code units
+(bounded against the file, `ins_size <= registers_size` checked, try-array
+padding included in the bound). Reading them required fixing two format rules
+the smaller fixture had masked: `class_data` member indices are DELTAS
+accumulated within each list (the new fixture's three-method group resolves
+0, 1, 2, and its instance field's delta of 2 resolves from its own list rather
+than from the static list's last index), and an `encoded_method` is THREE
+ULEB128s -- the third being `code_off` -- while an `encoded_field` is two, which
+is also what makes a method's body reachable at all. A native or abstract method
+must have no body and an ordinary method must have one, refused in both
+directions; twelve malformed member/code shapes join the permanent controls. A
+fourth real fixture (`userprog/classes_fields.dex`, 604 bytes) carries three
+fields and three methods, two with hand-checkable bodies (`const/4 v0, #0` then
+`return v0`/`return-void`). Instruction SEMANTICS remain out of scope -- this is
+still a parser, not an interpreter.
+
+**2026-11-26: the controls state their own width.** A negative control is only
+worth what its file is: each one is the real fixture with one claim broken, and
+the helper that spliced a variant's `class_data` into the fixture's 22-byte span
+was cutting anything longer with `min()` and padding anything shorter -- so a
+variant that did not fit was still tested, against a file malformed for a
+second, unstated reason. Two of them were in exactly that state: a native method
+carrying a real body offset (`0x194`), and its `ACC_ABSTRACT` twin, each write
+two-byte flags, a one-byte delta and a two-byte `code_off` -- 23 bytes for a 22-byte span -- and
+both were passing on a cut file. The builder now refuses an encoding that grew
+past the span and pads to exactly it, the splicer refuses any replacement that is
+not exactly the span, and both methods carry a one-byte non-zero `code_off`
+instead: the same rule at the fixture's own width, which additionally pins the
+rule's ORDER, since offset 1 is inside the file but is not a `code_item` -- a
+reader that resolved the offset first would answer `CodeItemTruncated` rather
+than `MethodCodeMismatch`. The span rule is a boot control itself (one byte
+short, one byte long, or an encoding grown past the span is refused), and a
+clause that does not refuse now prints "NOT refused" rather than "ACCEPTED".
+
+**2026-11-26: the Windows surface's file cursor.** `GetFileSize` answers an open
+file's own byte count (writing the optional high dword), and `SetFilePointer`
+moves the very cursor `ReadFile` advances by a signed distance from the file's
+start, current position or end -- so the bytes a program reads depend on where
+it asked to read. The client seeks to 3 and reads there, asks the current
+position and gets the 7 its read left, seeks -4 from the end for the last four
+bytes, and pins both failure shapes: a seek before the first byte answers
+`INVALID_SET_FILE_POINTER` with `ERROR_NEGATIVE_SEEK` and leaves the cursor
+alone, an unknown move method is refused with `ERROR_INVALID_PARAMETER`, and a
+`GetFileSize` of the console handle is refused with `ERROR_INVALID_HANDLE`. Two
+latent bugs died with it: `read` would have faulted on a cursor past EOF, and
+the transcript's import list was hard-coded in the wrong order (the client's
+`.idata` is alphabetical), now built from the walk itself.
+
+**2026-11-26: the annotation tables and encoded arrays.** `class_def.annotations_off`
+now resolves through `annotations_directory_item` -- a `class_annotations_off`
+plus three counts, whose class set and whose field/method/parameter rows each
+resolve through an `annotation_set_item` to `annotation_item`s (a visibility
+byte of BUILD/RUNTIME/SYSTEM plus an encoded_annotation whose type index and
+element names are checked against the file's own tables) -- and
+`class_def.static_values_off` resolves through `encoded_array_item`, a ULEB128
+count plus that many `encoded_value`s. Every value form the format defines is
+decoded: the integer widths (byte, short, char, int, long), both floating widths,
+the string/type/field/method/enum/method-type indices (each resolved through the
+table it names), nested arrays, nested annotations, null and boolean. The one
+byte that matters most is the value header, which packs the type in its low five
+bits and `width - 1` in its top three: the width is checked against the type's
+own maximum before it decides how many bytes to read, which is what makes the
+fixture's two-byte `int` 1000 read as 1000 rather than as 232. A fifth real
+fixture (`userprog/classes_annotations.dex`, 744 bytes) carries a class
+annotation with an int, a string and an array two levels deep around another
+array, one annotation each on a field, a method and that method's parameters
+(covering all three visibilities), and a static-values array for its two static
+fields; its four annotation sets and four annotation items are laid out
+contiguously because the map names ONE offset and a count per type. Fifteen
+malformed shapes are permanent boot controls: an offset past EOF for the
+directory, a set, an item and the static values; a directory, set or array count
+that overruns the file; a visibility byte outside the format's three; a value
+type the format does not define; a width its type cannot have; an annotation
+type and a string element index past their tables; a directory row naming a
+field past `field_ids`; a set asked at offset zero; and arrays nested past the
+parser's own depth bound (inline nesting is unbounded in the format, so the
+bound is the parser's, stated as such). Still absent and named: an annotation's
+MEANING (an enum element's field is resolved, not proven to be an enum constant;
+`VALUE_METHOD_HANDLE` is carried raw for want of a method-handle table) and the
+string pool's de-duplication rules.
+
+Then the map itself became the specimen. A sixth real fixture
+(`userprog/classes_map.dex`, 748 bytes) is built so every section the
+`map_list` can name exists in it, because `parse` now reads the map as the
+file's table of contents instead of scanning it for one entry: every item type
+must be one the format defines, the entries' offsets must strictly increase,
+every fixed-size section must fit in the file, the header's own counts and
+offsets must agree with the entries describing them, and the map must contain
+its own entry. That reading is what makes the sections only the map names
+reachable. `method_handle_item` is `(handle_type, unused,
+field_or_method_id, unused)`, and the handle type is the rule that says which
+table the id indexes -- 0x00..=0x03 are field accessors, 0x04..=0x08 method
+invokers -- so a handle's target is resolved against the table its type
+implies. `call_site_id_item` names an `encoded_array_item` that must be the
+format's three-element `(method handle, method name, method type)` definition,
+so `VALUE_METHOD_HANDLE` is no longer carried raw: an encoded value naming a
+handle now resolves through that table. The directory's PARAMETER row is read
+through the `annotation_set_ref_list` the format actually specifies -- one
+annotation set per parameter -- a level the parser had been missing; the answer
+is `AnnotatedParameter { member_idx, parameter_sets }`, and a control pins the
+difference by pointing the row at zero (a ref-list refusal, where the old
+reading would have reported a set). `debug_info_item`, the last data section
+with no length field, is walked as the state machine it is: its header
+(`line_start`, `parameters_size`, `uleb128p1` parameter names) and then its
+bytecode, each operand at its own width (ULEB128, SLEB128, `uleb128p1`),
+every string and type index resolved, the undefined opcodes 0x05..=0x08
+refused, and the walk ending only at `DBG_END_SEQUENCE` -- yielding the
+positions the special opcodes emit and the locals `DBG_START_LOCAL`
+introduces. The minimal fixture was rebuilt (140 bytes) to list the
+`header_item` entry the format requires every map to describe, and the
+annotations fixture grew to 744 bytes for the parameter ref list and its
+shifted item offsets. Twenty-five malformed shapes are permanent boot
+controls, each the real fixture with one claim broken. Still absent and named:
+ART's private `hiddenapi_class_data_item` (recognised in the map, left unread
+because its layout is outside the public format document), the meaning of the
+positions and annotations, and the string pool's de-duplication rules.
+
+**2026-11-28: a member list cannot repeat a member.** `class_data_item`'s four
+lists must each be sorted by member index with no duplicates, and the format's
+deltas are UNSIGNED -- so no entry can name an index below its predecessor, and
+the only representable violation is a delta of zero after the first entry,
+which names the previous member again. `class_members` now refuses that as
+`ClassDataDuplicateMember`, checked immediately after the delta is read and
+BEFORE the repeated index is resolved: the index a repeat names is a valid one
+the table will happily answer, so a reader that validated the member first
+accepted the file. The first entry is exempt because its delta is its absolute
+index, which may legally be zero. Two permanent boot controls pin it -- a static
+list repeating field 0 and a direct list repeating method 1, each entry
+otherwise well-formed (valid flags, valid `code_off`, valid index) -- built by
+the fixture's own `class_data` builder and spliced into its 22-byte span, so no
+fixture byte changed.
+
+**2026-11-28 (second): the id tables are held to their ordering and uniqueness
+rules -- and the fixtures were not valid DEX files.** `string_ids` must be
+sorted by UTF-16 code point values with no duplicates, `type_ids` by string
+index, `proto_ids` by (return type, parameter list), `field_ids` by (class,
+name, type) and `method_ids` by (class, name, proto). None of those is visible
+from a single lookup, and the parser had never checked one: every fixture's
+string pool was in DECLARATION order ("Lnyrqis/hello/Hello;" first,
+"Hello.java" last) and `classes_methods.dex` also had its class type before its
+superclass. `dex::table_order` now decides each rule by adjacent pairs (an equal
+pair is the duplicate case) and `parse` calls it, so a file with out-of-order or
+repeated ids is refused as `StringIdsNotSorted`/`StringIdsDuplicate`,
+`TypeIdsNotSorted`/`TypeIdsDuplicate`, `ProtoIdsNotSorted`/`ProtoIdsDuplicate`,
+`FieldIdsNotSorted`/`FieldIdsDuplicate`, `MethodIdsNotSorted`/`MethodIdsDuplicate`.
+`tools/make_dex_fixture.py` now computes the canonical order and looks indices
+up by content rather than writing numbers the rule would contradict; only the
+`string_ids` table is permuted (the string_data blob keeps its order), so every
+pinned offset survived and all six sizes are unchanged. What changed is what the
+format decides: the class descriptor is type 1 in the methods fixture, `I` is
+type 0 in the fields fixture, and its methods are make/run/size because names
+sort by index. Ten permanent boot controls -- a swapped pair and a copied entry
+per table -- require each named refusal, and every entry in all ten files still
+resolves, so a reader that validated entries one at a time would accept them.
+
+**2026-11-28 (third): a member index declared in two lists is refused.** The
+within-list rule (`ClassDataDuplicateMember`, a zero delta after a list's first
+entry) cannot see the other shape, because each list is sorted and unique on its
+own and the repeated index names a real table entry: a field declared BOTH
+static and instance, or a method declared BOTH direct and virtual. `class_data`
+now compares the two field lists with each other and the two method lists with
+each other once all four have parsed, refusing an overlap as
+`ClassDataDuplicateAcrossLists`; the comparison is a merge walk over the
+ascending absolute indices, so it allocates nothing, and field indices are only
+ever compared with field indices because `field_ids` and `method_ids` are
+separate namespaces. Two permanent controls on `classes_fields.dex` move one
+entry into the second list of its kind (delta 0 for the instance field, delta 1
+for the virtual method) keeping the item's 22-byte span, and a third shows the
+same three methods split 2+1 across direct and virtual with distinct indices
+being accepted.
+
+**2026-11-29: the demo transcript lines the docs quote are checked against the
+boot.** Every DEX increment appends to the demo's output, so a section written
+earlier keeps quoting a sentence the boot no longer prints -- it had already
+happened twice, invisibly, because prose is not compiled. The BIOS gate now runs
+`tools/check_status_transcripts.py` over the log it just wrote and requires every
+quoted `experimental dex-demo` line to be either byte-identical to a line this
+boot printed or to live in a fence carrying a
+`<!-- transcript-at: YYYY-MM-DD -- what changed since -->` marker, refusing a
+marker over an all-current fence (and one without a date or reason) so the tag
+cannot lie in either direction. Seven self-test cases pin those verdicts and run
+before the doc check. The sweep marked 11 fences quoting an older run (19 of the
+50 quoted dex-demo lines) and renamed the block titled "Last verified boot
+transcript" to the 2026-10-09 increment that actually printed it.
+
+**2026-11-29 (second): the DEX parser reads a real compiler's file.** All six DEX
+fixtures were hand-built by `tools/make_dex_fixture.py`, so every one of them
+encoded the same reading of the format -- including which debug opcodes exist.
+`userprog/classes_d8.dex` is the output of Eclipse Temurin 17's `javac` plus
+Android's own `d8` 8.3.37 for `tools/dex-origin/Beacon.java`
+(`tools/make_d8_fixture.sh` records the commands and pins the digest, refusing
+output that does not reproduce the file). It parses and verifies -- 21 strings,
+6 types, 4 protos, 4 fields, 5 methods, one class, a 13-entry map -- and its
+first boot found a real bug: `advance()`'s debug info carries `DBG_END_LOCAL`
+(0x05), which `dex.rs` refused as "undefined" along with 0x06..=0x08, for which
+the format defines END_LOCAL, RESTART_LOCAL, SET_PROLOGUE_END and
+SET_EPILOGUE_BEGIN. The range is decoded now (the two register operands read,
+the two flags no-ops) and `BadDebugInfoOpcode` is gone, because every byte above
+0x09 is a special opcode and no opcode byte is undefined. Twelve refusals run on
+copies of the compiler's file with their targets read out of its header; the
+demo asserts its composed signatures, its 6-position/2-local debug stream and
+d8's own build-record string; and the gate pins the two new sentences.
+
+**2026-12-01: the instruction decoder's frame gaps, and the try array.** The
+decoder added on 2026-11-29 assigned every code unit to an instruction and
+checked branch targets, register bounds and invoke arity -- but three claims the
+format makes were still unanswered, and one whole section was still a number:
+
+- **A wide operand is a register PAIR.** `const-wide/16 v4` in a 5-register
+  frame names `v5`, which does not exist, and `v4 < registers_size` cannot see
+  it. Width is a property of the OPCODE (12x is both `move` and `move-wide`; the
+  conversions read one width and write another; `shl-long` shifts a long by an
+  int, so both of its inputs are pairs and its shift count is not), so the rule
+  is applied through an opcode mask written as ranges with
+  the exceptions spelled out, and one helper (`check_frame`) holds every operand
+  to both bounds so the two rules cannot drift apart.
+- **`outs_size` bounds the invokes.** It was parsed, copied into `CodeItem` and
+  compared with nothing. The widest `invoke-*` in the stream must fit the window
+  the item declares; `filled-new-array` is deliberately not counted, because it
+  fills an array in place rather than calling a method.
+- **`ins_size` is answered by the METHOD.** The item was held to
+  `ins_size <= registers_size` and to nothing else, so a body could declare an
+  argument window its own prototype contradicts. The check cannot live in
+  `code_item` -- a code_item does not know which method it belongs to -- so it
+  went into `class_members`, where the `method_id` and its proto are already
+  resolved: one word per parameter, TWO for `long`/`double`, plus the receiver
+  unless static. The compiler's own file is why the WORD count matters: d8 emits
+  `<init>(J)V` with `ins_size == 3` (the long's two words plus `this`), which a
+  reader counting parameters would refuse on a file that is correct.
+
+Then `code_item` stopped treating its try array as a bound. It reads the
+`try_item` array at the format's 4-byte boundary, bounds each range by
+`insns_size`, and resolves `handler_off` against the `encoded_catch_handler_list`
+that follows -- the offset is relative to that LIST, not to the file. A
+handler's size is a SIGNED LEB128: positive is "this many typed catches, no
+catch-all", zero or negative is "`abs(size)` typed catches AND a catch-all", so
+the sign decides whether one more ULEB128 follows. Every catch type resolves
+through `type_ids`; every address is bounded by `insns_size` there and held to an
+INSTRUCTION BOUNDARY by `decode`, where the tiling is known -- a handler entered
+in the middle of a multi-unit instruction executes half of one, the same error a
+branch into an operand is. `DecodedCode` carries the resolved `tries`.
+
+Three controls run on copies of the compiler's file (`move-result-wide v4` over
+advance()'s `add-int/2addr` at pc 12 -> `WideRegisterPairOutOfRange`; `<init>`'s
+`outs_size` cut to zero -> `OutsSizeExceeded`; advance(I)I's `ins_size` cut from
+two to one, which still fits the frame, so only the proto can answer it ->
+`InsSizeMismatch`). The first version of the wide control patched pc 16, which is
+the second unit of the `iget` at pc 15: the gate said so by decoding the file
+cleanly, which is what a permanent control is for. The try/catch proofs cannot
+come from that file -- `Beacon.java` has no `try` and all four code items declare
+`tries_size == 0` -- so a six-unit item with one try, a typed catch and a
+catch-all is appended PAST the file's last byte, and five controls require
+`CatchAddressNotAligned`, `TryItemOutOfBounds`, `CatchHandlerOutOfBounds` (twice)
+and `TypeIndexOutOfBounds`. Still absent and named: the try array's ordering and
+non-overlap rules, and whether a catch type is a Throwable.
+
+Reviewing that width table found three of its own claims wrong: `sput` (0x67) is
+one word where `sput-wide` (0x68) is the pair beside it, `shl-long`'s first
+source is a pair (only its shift count is not), and the mask was tested with a
+`u8` shift at an operand position a `3rc` range can push to 255 -- a trap in a
+debug build, a wrap to bit 0 in a release one that would have called operand
+eight wide. The walk is bounded to the mask's three bits, the two opcode entries
+are the format's, and the frame rule is applied once, in `decode_instruction`,
+where every format passes through; a `wide operands` control proves a
+nine-register `invoke-static/range` (its callee lengthened to nine int words the
+way a compiler states one -- a repointed `parameters_off` and a matching
+shorty -- so the arity check passes and the frame walk is what sees all nine
+registers), a
+one-word `sput` at a frame's last register and `shl-long`'s wide first source.
 
 ## Phase 7 -- GPU / graphics kernel path ⬜
 

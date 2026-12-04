@@ -1,0 +1,15 @@
+[ca]
+default_ca = CA_default
+[CA_default]
+certificate = /home/zeus/Documents/Test/Nyrqis/nykernel-package/source/nykernel/uefi/tools/trust/carrier-dev-cert.pem
+private_key = /home/zeus/Documents/Test/Nyrqis/nykernel-package/source/nykernel/uefi/tools/trust/carrier-dev-key.pem
+new_certs_dir = /home/zeus/Documents/Test/Nyrqis/nykernel-package/source/nykernel/uefi/tools/trust/negwin-db
+database = /home/zeus/Documents/Test/Nyrqis/nykernel-package/source/nykernel/uefi/tools/trust/negwin-db/index
+serial = /home/zeus/Documents/Test/Nyrqis/nykernel-package/source/nykernel/uefi/tools/trust/negwin-db/serial
+default_md = sha256
+default_days = 3650
+policy = policy_any
+unique_subject = no
+copy_extensions = none
+[policy_any]
+commonName = supplied

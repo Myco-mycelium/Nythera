@@ -16,19 +16,28 @@
 //!
 //! What is real here: the geometry, the chrome, the shell, and the
 //! read-back check. Each mode reserves a *content pane* by its own
-//! contract and release 1-71's Material 3 home screen (`shell::render`,
-//! compiled from `porting/release-1-71/shell/src/ui.rs`) is drawn into
+//! contract and release 1-71's shell (`shell::render`, compiled from
+//! `porting/release-1-71/shell/src/ui.rs`) -- Android's home screen plus
+//! Windows' taskbar and window controls, in the HIG's visual language --
+//! is drawn into
 //! it -- the same source the release's user-space `nyshell` and the host
 //! checker run. Because the pane's width differs per mode, the shell's
 //! own window-size-class logic picks a different real layout in each
 //! one: that is the adaptation, not a per-mode copy of the shell.
 //!
+//! The pane can hold one of the shell's two screens: its home screen, or
+//! (with `nyrqis.lock=1`) its lock screen. The lock is a boot entry rather
+//! than a key because nothing routes input into the shell yet -- the screen
+//! renders and verifies, and unlocking is what a session will bring.
+//!
 //! What is still not here: the shell is a renderer, not a session. There
 //! is no input routing into it and no user-space process owning it
 //! (`userprog/desk` needs the `0x84` IPC/capability/shm surface, which is
 //! staged, not ported). Saying "the phone mode renders the shell" means
-//! the Material home screen's pixels are on the display and verified;
+//! the shell's pixels are on the display and verified;
 //! it does not mean a touch on it does anything yet.
+
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::devices::framebuffer::Framebuffer;
 use crate::devices::Hardware;
@@ -64,6 +73,32 @@ impl DeviceMode {
         }
     }
 
+    /// Stable numeric identity for the `0x84` gate: the order `select`
+    /// prints, and the same value `PLATFORM_INFO` reports. Not a wire
+    /// format beyond this kernel.
+    pub const fn id(self) -> u64 {
+        match self {
+            DeviceMode::Desktop => 0,
+            DeviceMode::Tablet => 1,
+            DeviceMode::Phone => 2,
+            DeviceMode::Console => 3,
+        }
+    }
+
+    pub fn from_id(id: u64) -> Option<Self> {
+        match id {
+            0 => Some(DeviceMode::Desktop),
+            1 => Some(DeviceMode::Tablet),
+            2 => Some(DeviceMode::Phone),
+            3 => Some(DeviceMode::Console),
+            _ => None,
+        }
+    }
+
+    const fn code(self) -> u8 {
+        self.id() as u8
+    }
+
     /// The mode a display class implies, with no explicit request.
     fn for_display(width: Option<u32>) -> Self {
         match width {
@@ -72,6 +107,30 @@ impl DeviceMode {
             Some(w) if w < 1400 => DeviceMode::Tablet,
             Some(_) => DeviceMode::Desktop,
         }
+    }
+}
+
+/// The mode selected for THIS machine, published so kernel code that is
+/// not handed the boot session's layout (the `0x84` identity rows) can
+/// re-render the same form factor a caller is looking at. Defaults to
+/// desktop until `select` runs, which every boot does before any draw.
+static MODE: AtomicU8 = AtomicU8::new(DeviceMode::Desktop.code());
+
+/// Publishes a runtime form-factor request. The caller (the `0x84`
+/// `PLATFORM_MODE_SET` row) has already re-rendered and verified the new
+/// layout; this makes the override the value every later consumer reads,
+/// so the identity switch, `PLATFORM_INFO` and a second request cannot
+/// disagree about which layout is on screen.
+pub fn set_current(mode: DeviceMode) {
+    MODE.store(mode.code(), Ordering::Relaxed);
+}
+
+pub fn current() -> DeviceMode {
+    match MODE.load(Ordering::Relaxed) {
+        1 => DeviceMode::Tablet,
+        2 => DeviceMode::Phone,
+        3 => DeviceMode::Console,
+        _ => DeviceMode::Desktop,
     }
 }
 
@@ -117,7 +176,7 @@ pub fn parse_cmdline(cmdline: &[u8]) -> Option<(Option<DeviceMode>, &'static str
 
 /// The per-machine decision, and the reason for it.
 pub fn select(hardware: &Hardware, cmdline: &[u8]) -> (DeviceMode, &'static str, Option<&'static str>) {
-    match parse_cmdline(cmdline) {
+    let decision = match parse_cmdline(cmdline) {
         Some((Some(mode), source)) => {
             // A console request on a machine with a framebuffer is
             // honoured (the loader may be serving a serial-only
@@ -134,7 +193,9 @@ pub fn select(hardware: &Hardware, cmdline: &[u8]) -> (DeviceMode, &'static str,
             "display class",
             None,
         ),
-    }
+    };
+    MODE.store(decision.0.code(), Ordering::Relaxed);
+    decision
 }
 
 /// The geometry for a mode on a given display. `content_w` is the
@@ -187,14 +248,13 @@ pub fn layout(mode: DeviceMode, width: u32, height: u32) -> Layout {
     }
 }
 
-pub const BG: u32 = 0x0014_1218;
-pub const SURFACE: u32 = 0x001c_1b1f;
-pub const SURFACE_HI: u32 = 0x0024_2329;
-pub const PRIMARY: u32 = 0x00d0_bcff;
-pub const ON_PRIMARY: u32 = 0x0038_1e72;
-pub const OUTLINE: u32 = 0x0049_454f;
-pub const CONSOLE_BG: u32 = 0x000b_0b0e;
-pub const CONSOLE_FG: u32 = 0x00b6_f2c8;
+// Tide's palette, in the tokens these probes read: paper, glass, win-bar, accent, accent-fg, fg2.
+pub const BG: u32 = 0x000b_171e;
+pub const SURFACE: u32 = 0x0010_1f27;
+pub const SURFACE_HI: u32 = 0x001a_323d;
+pub const PRIMARY: u32 = 0x003c_c8c0;
+pub const ON_PRIMARY: u32 = 0x0005_2321;
+pub const OUTLINE: u32 = 0x008f_a8b5;
 
 /// The shell render, as facts: where it went, which of its own window
 /// size classes it chose, and its surface hash (computed over the pane
@@ -210,47 +270,42 @@ pub struct Shell {
     pub verified: bool,
 }
 
-/// The content pane each mode leaves for the shell, by that mode's own
-/// contract: desktop reserves the rail, status strip, app bar and dock;
-/// tablet the status strip, app bar and the 24px gesture inset; phone the
-/// status strip, app bar, bottom navigation and the centred content cap.
+/// The content pane the shell gets: THE WHOLE SCREEN, in every mode.
+///
+/// Tide draws its own top bar, keel and posture layout; the kernel no longer
+/// reserves a rail, an app bar, a status strip or a bottom strip for any mode.
+/// Reserving any of them would mean the kernel drawing chrome beside Tide's,
+/// which is the duplication this design removes -- a device mode now differs by
+/// the POSTURE the shell draws (desktop windows, tablet lattice, phone grid,
+/// console tile row), not by a frame around it.
 /// Returned as (x, y, w, h).
-pub fn content_pane(mode: DeviceMode, l: &Layout, w: u32, h: u32) -> (u32, u32, u32, u32) {
-    match mode {
-        DeviceMode::Desktop => {
-            let y = l.status + l.appbar;
-            (l.rail, y, w.saturating_sub(l.rail + l.margin), h.saturating_sub(y + 72 + l.margin))
-        }
-        DeviceMode::Tablet => {
-            let y = l.status + l.appbar;
-            (0, y, w, h.saturating_sub(y + 24))
-        }
-        DeviceMode::Phone => {
-            let cw = l.content_w.min(w);
-            let y = l.status + l.appbar;
-            ((w - cw) / 2, y, cw, h.saturating_sub(y + l.bottom_nav))
-        }
-        DeviceMode::Console => (0, 0, 0, 0),
-    }
+pub fn content_pane(_mode: DeviceMode, _l: &Layout, w: u32, h: u32) -> (u32, u32, u32, u32) {
+    (0, 0, w, h)
 }
 
 /// Draws the release's Material shell into the pane and verifies it read
 /// back. The shell writes 0x00RRGGBB directly (that is its contract), so
 /// the loader's scan-out order is applied to the pane afterwards -- one
 /// conversion, in one place.
-fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32)) -> Option<Shell> {
+fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mode: DeviceMode) -> Option<Shell> {
     let (x, y, w, h) = pane;
     if w < 64 || h < 64 {
         return None;
     }
-    let (base, pitch) = fb.surface();
+    let (base, pitch, bpp) = fb.surface();
     let mut surface = shell::Fb {
-        base: unsafe { base.add(y as usize * pitch + x as usize) },
+        base: unsafe { base.add((y as usize * pitch + x as usize) * (bpp as usize / 8)) },
         pitch,
         w: w as i32,
         h: h as i32,
+        bpp,
     };
-    let info = shell::render(&mut surface, shell::Theme::Dark);
+    let posture = posture_of(mode);
+    let info = if lock {
+        shell::render_lockscreen(&mut surface, shell::Theme::Dark)
+    } else {
+        shell::render_posture(&mut surface, shell::Theme::Dark, posture)
+    };
     let hash = shell::hash(&surface);
     fb.convert_scanout_region(x, y, w, h);
     // Probe a pixel only a real render paints: the clock widget's
@@ -259,8 +314,17 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32)) -> Option<Shel
     // dark theme's `surface` happens to be the same value -- so probing
     // the corner would have passed on an empty pane. `container` is a
     // different colour, so this pixel is evidence the shell ran.
-    let m = if info.class == shell::SizeClass::Compact { 16 } else { 24 };
-    let verified = fb.get(x + m + 4, y + 70) == Some(shell::DARK.container);
+    //
+    // The port's facts: the top bar is glass over the wallpaper (an exact
+    // composited colour), the wallpaper's lowest tide band paints the bottom
+    // edge, and the brand wave is the one accent stroke in the bar. The lock
+    // screen is the mock's boot console, which is its own dark surface.
+    let verified = if lock {
+        fb.get(x, y) == Some(0x0007_1319) && accent_pixels(fb, x, y, w, 120) > 20
+    } else {
+        let glass_top = shell::overlay(shell::DARK.w0, shell::DARK.glass, shell::GLASS_A);
+        fb.get(x, y) == Some(glass_top) && accent_pixels(fb, x, y, w, shell::TOP as u32) > 20
+    };
     Some(Shell {
         pane,
         class: info.class,
@@ -270,6 +334,74 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32)) -> Option<Shel
         hash,
         verified,
     })
+}
+
+/// The device mode IS the posture: one shell, four arrangements, which is Tide's
+/// own model (its mock switches `data-mode` between the same four).
+fn posture_of(mode: DeviceMode) -> shell::Posture {
+    match mode {
+        DeviceMode::Desktop => shell::Posture::Desktop,
+        DeviceMode::Tablet => shell::Posture::Tablet,
+        DeviceMode::Phone => shell::Posture::Phone,
+        DeviceMode::Console => shell::Posture::Console,
+    }
+}
+
+/// Renders the shell as a SESSION IDENTITY wears it: the same Tide layout, with
+/// the identity's name in the top bar's badge and its accent as the shell's one
+/// accent. `crate::platform_mode` calls this instead of painting a second chrome
+/// over the screen -- the persona is a name and a colour now, not another shell.
+/// Returns whether the accent landed where it is read back (the brand tile).
+pub fn render_identity(mode: DeviceMode, fb: &mut Framebuffer, name: &[u8], accent: u32) -> bool {
+    let (w, h) = (fb.width, fb.height);
+    fb.fill_rect(0, 0, w, h, BG);
+    let (base, pitch, bpp) = fb.surface();
+    let mut surface = shell::Fb {
+        base,
+        pitch,
+        w: w as i32,
+        h: h as i32,
+        bpp,
+    };
+    shell::render_named(
+        &mut surface,
+        shell::Theme::Dark,
+        posture_of(mode),
+        Some((name, accent)),
+    );
+    fb.convert_scanout_region(0, 0, w, h);
+    let mut n = 0;
+    let mut y = 0;
+    while y < shell::TOP as u32 {
+        let mut x = 0;
+        while x < w {
+            if fb.get(x, y) == Some(accent) {
+                n += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    n > 20
+}
+
+/// Counts pixels of the shell's accent in a band: a cheap way to assert that a
+/// stroke of the brand (or the boot console's warm text) really landed, without
+/// pinning a single antialiased pixel.
+fn accent_pixels(fb: &Framebuffer, x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let mut n = 0;
+    let mut yy = 0;
+    while yy < h {
+        let mut xx = 0;
+        while xx < w {
+            if fb.get(x + xx, y + yy) == Some(shell::DARK.accent) || fb.get(x + xx, y + yy) == Some(0x00f0_b84a) {
+                n += 1;
+            }
+            xx += 1;
+        }
+        yy += 1;
+    }
+    n
 }
 
 /// What the renderer wrote, for the boot transcript and the test.
@@ -295,87 +427,29 @@ fn fnv1a(mut h: u32, v: u32) -> u32 {
 /// and whether the pixels read back. Drawing is idempotent: the same
 /// mode on the same display always produces the same checksum.
 pub fn render(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
+    render_with(mode, fb, false)
+}
+
+/// The same render with the shell's LOCK SCREEN in the content pane
+/// instead of its home screen: the boot entry `nyrqis.lock=1` asks for
+/// it, which is how a locked session is reachable before any input path
+/// exists (nothing can unlock it yet -- that is the honest state). The
+/// chrome, the layout and the read-back contract are identical, so a
+/// lock-screen boot is still a device-mode boot.
+pub fn render_locked(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
+    render_with(mode, fb, true)
+}
+
+fn render_with(mode: DeviceMode, fb: &mut Framebuffer, lock: bool) -> Rendered {
     let l = layout(mode, fb.width, fb.height);
     let w = fb.width;
     let h = fb.height;
-    // Phone content width and its left edge: the layout contract caps the
-    // content width on a wide screen, and centring is part of the
-    // contract, not a renderer detail -- the probes below read it back.
-    let cw = l.content_w.min(w);
-    let x0 = (w - cw) / 2;
 
+    // Tide owns the screen. The kernel draws the paper and hands the shell the
+    // whole display: its top bar, keel and posture layout ARE the chrome now.
+    fb.fill_rect(0, 0, w, h, BG);
     let pane = content_pane(mode, &l, w, h);
-    match mode {
-        DeviceMode::Console => render_console(fb, &l),
-        DeviceMode::Desktop => {
-            fb.fill_rect(0, 0, w, h, BG);
-            // status strip + the accent block every mode carries
-            fb.fill_rect(0, 0, w, l.status, SURFACE);
-            fb.fill_rect(l.margin, l.status / 2 - 4, 8, 8, PRIMARY);
-            // navigation rail with four destination tiles
-            fb.fill_rect(0, l.status, l.rail, h - l.status, SURFACE);
-            let tile = 48;
-            for i in 0..4u32 {
-                let y = l.status + 24 + i * (tile + 16);
-                fb.fill_rect(16, y, tile, tile, if i == 0 { PRIMARY } else { SURFACE_HI });
-                if i == 0 {
-                    fb.fill_rect(32, y + 20, tile - 32, 8, ON_PRIMARY);
-                }
-            }
-            // app bar (the three placeholder cards that used to sit under
-            // it are gone: the shell fills that area now)
-            let cx = l.rail + l.margin;
-            let cw = w - cx - l.margin;
-            fb.fill_rect(cx, l.status, cw, l.appbar, SURFACE);
-            fb.fill_rect(cx + l.margin, l.status + 20, 160, 16, SURFACE_HI);
-            // dock
-            let dock_h = 72;
-            fb.fill_rect(l.rail, h - dock_h, w - l.rail, dock_h, SURFACE);
-            let r = 18;
-            let y = h - dock_h / 2;
-            for i in 0..5u32 {
-                let x = l.rail + 48 + i * 56;
-                fb.fill_circle(x, y, r, if i == 0 { PRIMARY } else { SURFACE_HI });
-            }
-        }
-        DeviceMode::Tablet => {
-            fb.fill_rect(0, 0, w, h, BG);
-            fb.fill_rect(0, 0, w, l.status, SURFACE);
-            fb.fill_rect(l.margin, l.status / 2 - 4, 8, 8, PRIMARY);
-            fb.fill_rect(0, l.status, w, l.appbar, SURFACE);
-            fb.fill_rect(l.margin, l.status + 24, 200, 16, SURFACE_HI);
-            // gesture pill
-            fb.fill_rect(w / 2 - 60, h - 24, 120, 8, OUTLINE);
-        }
-        DeviceMode::Phone => {
-            fb.fill_rect(0, 0, w, h, BG);
-            fb.fill_rect(0, 0, w, l.status, SURFACE);
-            fb.fill_rect(l.margin, l.status / 2 - 4, 8, 8, PRIMARY);
-            fb.fill_rect(x0, l.status, cw, l.appbar, SURFACE);
-            fb.fill_rect(x0 + l.margin, l.status + 20, 120, 16, SURFACE_HI);
-            // bottom navigation with three destinations
-            fb.fill_rect(0, h - l.bottom_nav, w, l.bottom_nav, SURFACE);
-            for i in 0..3u32 {
-                let x = (w / 4) * (i + 1);
-                fb.fill_circle(x, h - l.bottom_nav / 2, 6, if i == 0 { PRIMARY } else { OUTLINE });
-            }
-        }
-    }
-
-    // The shell goes in AFTER the chrome that frames it and BEFORE the
-    // controls that float over content -- the FAB is drawn below, so the
-    // shell cannot swallow it.
-    let shell_render = render_shell(fb, pane);
-    if mode == DeviceMode::Phone {
-        let fab_r = 28;
-        let card_bottom = h - l.bottom_nav - l.margin;
-        fb.fill_circle(
-            x0 + cw - l.margin - fab_r,
-            card_bottom - fab_r - 16,
-            fab_r,
-            PRIMARY,
-        );
-    }
+    let shell_render = render_shell(fb, pane, lock, mode);
 
     // Read the pixels back through the same mapping and verify each
     // mode's OWN invariants -- the strip, the accent block every mode
@@ -390,30 +464,22 @@ pub fn render(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
     if let Some(s) = shell_render.as_ref() {
         probes_ok &= s.verified;
     }
-    probes_ok &= fb.get(0, 0) == Some(SURFACE);
-    probes_ok &= fb.get(l.margin + 2, l.status / 2) == Some(PRIMARY);
-    probes_ok &= match mode {
-        DeviceMode::Desktop => {
-            // rail surface at its right edge, first dock destination is accent
-            fb.get(l.rail - 4, l.status + 4) == Some(SURFACE)
-                && fb.get(l.rail + 48, h - 36) == Some(PRIMARY)
-        }
-        DeviceMode::Tablet => {
-            // app bar spans the screen; the gesture pill is the outline colour
-            fb.get(w - 1, l.status + 4) == Some(SURFACE)
-                && fb.get(w / 2, h - 20) == Some(OUTLINE)
-        }
-        DeviceMode::Phone => {
-            // bottom navigation spans the screen; the FAB centre is accent
-            let fab_r = 28;
-            fb.get(0, h - 1) == Some(SURFACE)
-                && fb.get(x0 + cw - l.margin - fab_r,
-                          h - l.bottom_nav - l.margin - fab_r - 16) == Some(PRIMARY)
-        }
+    // The wallpaper is the shell's ground: every posture ends on its lowest tide
+    // band, except console, whose glass hint bar covers the last 52 px. The top
+    // bar's glass at the corner is shared by every posture (the lock screen has
+    // none, and is judged by its own surface).
+    let band = shell::DARK.w4;
+    let posture_ok = match mode {
         DeviceMode::Console => {
-            fb.get(l.margin + 12, l.status + l.margin + 12) == Some(CONSOLE_FG)
+            fb.get(w / 2, h - 6) == Some(shell::overlay(band, shell::DARK.glass, shell::GLASS_A))
         }
+        _ => fb.get(w / 2, h - 6) == Some(band),
     };
+    if !lock {
+        probes_ok &= fb.get(0, 0)
+            == Some(shell::overlay(shell::DARK.w0, shell::DARK.glass, shell::GLASS_A));
+        probes_ok &= posture_ok;
+    }
 
     let mut checksum = 0x811c_9dc5u32;
     let mut idx = 0usize;
@@ -435,27 +501,23 @@ pub fn render(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
     }
 }
 
-/// Console mode: no window chrome, because there is no window manager
-/// in it -- a full-screen terminal surface with a frame, a prompt caret
-/// and a scroll strip. Drawn with the same framebuffer, so the four
-/// modes are one renderer, not four code paths with different rules.
-fn render_console(fb: &mut Framebuffer, l: &Layout) {
-    let w = fb.width;
-    let h = fb.height;
-    fb.fill_rect(0, 0, w, h, CONSOLE_BG);
-    fb.fill_rect(0, 0, w, l.status, SURFACE);
-    // The accent block every mode carries, in the same accent colour: a
-    // layout difference must be geometry, never a different palette, or
-    // the four modes would stop being one shell.
-    fb.fill_rect(l.margin, l.status / 2 - 4, 8, 8, PRIMARY);
-    fb.stroke_rect(l.margin, l.status + l.margin, w - l.margin * 2, h - l.status - l.margin * 2, OUTLINE);
-    // prompt caret
-    fb.fill_rect(l.margin + 12, l.status + l.margin + 12, 3, 18, CONSOLE_FG);
-    // three completed prompt lines, as solid rule blocks (no font yet)
-    for i in 0..3u32 {
-        let y = l.status + l.margin + 44 + i * 22;
-        fb.fill_rect(l.margin + 24, y, 220 - i * 40, 6, SURFACE_HI);
+/// Draws a text run through the shell's own font and applies the
+/// loader's scan-out order to exactly the rows it wrote. Shared with
+/// `crate::platform_mode`, so the console and every persona's wordmark
+/// speak with one font implementation instead of two.
+pub fn draw_text(fb: &mut Framebuffer, x: u32, y: u32, s: &[u8], scale: i32, color: u32) {
+    if scale <= 0 || x >= fb.width || y >= fb.height {
+        return;
     }
-    // scroll strip
-    fb.fill_rect(w - l.margin - 10, l.status + l.margin + 8, 4, h / 3, OUTLINE);
+    let (base, pitch, bpp) = fb.surface();
+    let mut surface = shell::Fb {
+        base,
+        pitch,
+        w: fb.width as i32,
+        h: fb.height as i32,
+        bpp,
+    };
+    shell::text(&mut surface, x as i32, y as i32, s, scale, color);
+    let tw = shell::text_w(s, scale).max(0) as u32 + scale as u32;
+    fb.convert_scanout_region(x, y, tw.min(fb.width - x), (7 * scale) as u32);
 }

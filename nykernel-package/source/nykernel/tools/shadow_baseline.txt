@@ -1,0 +1,6 @@
+# Known, reviewed shadowing sites: <path> <name> <occurrences>.
+# Maintained by tools/shadow_check.sh --update. Each entry is a
+# local reused in a scope where the earlier binding is already
+# dead (loop counters, match-arm binders, separate blocks).
+# ADDING A LINE HERE IS A REVIEW DECISION: if the shadow can be
+# read after the rebound name enters scope, fix the code instead.

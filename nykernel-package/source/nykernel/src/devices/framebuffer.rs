@@ -48,6 +48,14 @@ static BOUND_H: AtomicU32 = AtomicU32::new(0);
 /// virtual == physical and its pitch in PIXELS. Zero means no mapping.
 static SURFACE_BASE: AtomicU64 = AtomicU64::new(0);
 static SURFACE_STRIDE: AtomicU32 = AtomicU32::new(0);
+/// The bound mode's pixel width in bits: 24 or 32. Published beside the
+/// base/stride so a second handle reads a 24bpp word the same way the
+/// boot session's handle does.
+static SURFACE_BPP: AtomicU32 = AtomicU32::new(0);
+/// The loader's scan-out order, published for the same reason: a second
+/// handle onto the bound surface must write the same channel order the
+/// boot session's handle does.
+static SURFACE_RGB_FIRST: AtomicU32 = AtomicU32::new(0);
 
 pub fn bound_mode() -> Option<(u32, u32)> {
     let w = BOUND_W.load(Ordering::Relaxed);
@@ -59,11 +67,43 @@ pub fn bound_mode() -> Option<(u32, u32)> {
     }
 }
 
+/// A second handle onto the BOUND surface, for kernel code that must
+/// draw without owning the boot session's handle. The `0x84` identity
+/// row is exactly that case: a ring-3 caller asks the kernel to switch
+/// the session identity, and the gate has no `&mut Framebuffer` of its
+/// own. The handle shares the one mapping and the one scan-out order.
+///
+/// # Safety
+/// The caller must not hold another `&mut Framebuffer` over the surface
+/// at the same time. In this kernel that is true by construction: the
+/// gate is entered from a trap, while the boot session's handle is not
+/// borrowed across the trap.
+pub unsafe fn from_bound() -> Option<Framebuffer> {
+    let (w, h) = bound_mode()?;
+    let base = SURFACE_BASE.load(Ordering::Relaxed);
+    let stride = SURFACE_STRIDE.load(Ordering::Relaxed);
+    let bytes_pp = (SURFACE_BPP.load(Ordering::Relaxed) / 8) as usize;
+    if base == 0 || stride == 0 || bytes_pp < 3 {
+        return None;
+    }
+    Some(Framebuffer {
+        base: base as *mut u8,
+        width: w,
+        height: h,
+        stride_px: stride as usize,
+        bytes_pp: bytes_pp as u8,
+        rgb_first: SURFACE_RGB_FIRST.load(Ordering::Relaxed) != 0,
+    })
+}
+
 pub struct Framebuffer {
-    base: *mut u32,
+    base: *mut u8,
     pub width: u32,
     pub height: u32,
     stride_px: usize,
+    /// 3 or 4: how many bytes one scan-out pixel occupies. The renderer
+    /// always speaks 0x00RRGGBB; this is only about storage.
+    bytes_pp: u8,
     /// The loader's scan-out order: true when memory holds R,G,B,X
     /// (UEFI GOP's RGBX mode), false for Multiboot2's B,G,R,X. Both
     /// boot paths land here, so the one bit travels in the vendor tag
@@ -82,12 +122,13 @@ pub unsafe fn init(
     mapper: &mut OffsetPageTable<'static>,
     fa: &mut BumpFrameAllocator,
 ) -> Result<Framebuffer, FbError> {
-    if info.kind != 1 || info.bpp != 32 {
+    if info.kind != 1 || (info.bpp != 32 && info.bpp != 24) {
         return Err(FbError::UnsupportedFormat);
     }
+    let bytes_pp = (info.bpp / 8) as u32;
     if info.width == 0
         || info.height == 0
-        || info.pitch < info.width * 4
+        || info.pitch < info.width * bytes_pp
         || info.addr & 0xfff != 0
     {
         return Err(FbError::BadGeometry);
@@ -117,12 +158,16 @@ pub unsafe fn init(
     BOUND_W.store(info.width, Ordering::Relaxed);
     BOUND_H.store(info.height, Ordering::Relaxed);
     SURFACE_BASE.store(info.addr, Ordering::Relaxed);
-    SURFACE_STRIDE.store((info.pitch / 4) as u32, Ordering::Relaxed);
+    let px_bytes = (info.bpp / 8) as usize;
+    SURFACE_STRIDE.store((info.pitch / px_bytes as u32) as u32, Ordering::Relaxed);
+    SURFACE_BPP.store(info.bpp as u32, Ordering::Relaxed);
+    SURFACE_RGB_FIRST.store(if info.rgb_first { 1 } else { 0 }, Ordering::Relaxed);
     Ok(Framebuffer {
-        base: info.addr as *mut u32,
+        base: info.addr as *mut u8,
         width: info.width,
         height: info.height,
-        stride_px: (info.pitch / 4) as usize,
+        stride_px: (info.pitch / px_bytes as u32) as usize,
+        bytes_pp: px_bytes as u8,
         rgb_first: info.rgb_first,
     })
 }
@@ -138,12 +183,13 @@ pub fn kernel_read_pixel(x: u32, y: u32) -> Option<u32> {
     if x >= w || y >= h {
         return None;
     }
-    let base = SURFACE_BASE.load(Ordering::Relaxed) as *mut u32;
+    let base = SURFACE_BASE.load(Ordering::Relaxed) as *mut u8;
     let stride = SURFACE_STRIDE.load(Ordering::Relaxed) as usize;
-    if base.is_null() || stride == 0 {
+    let bytes_pp = (SURFACE_BPP.load(Ordering::Relaxed) / 8) as usize;
+    if base.is_null() || stride == 0 || bytes_pp < 3 {
         return None;
     }
-    Some(unsafe { core::ptr::read_volatile(base.add(y as usize * stride + x as usize)) })
+    Some(unsafe { load_word(base, (y as usize * stride + x as usize) * bytes_pp, bytes_pp) })
 }
 
 /// Store one RAW scan-out word, under the same geometry guard.
@@ -157,13 +203,41 @@ pub fn kernel_write_pixel(x: u32, y: u32, argb: u32) -> bool {
     if x >= w || y >= h {
         return false;
     }
-    let base = SURFACE_BASE.load(Ordering::Relaxed) as *mut u32;
+    let base = SURFACE_BASE.load(Ordering::Relaxed) as *mut u8;
     let stride = SURFACE_STRIDE.load(Ordering::Relaxed) as usize;
-    if base.is_null() || stride == 0 {
+    let bytes_pp = (SURFACE_BPP.load(Ordering::Relaxed) / 8) as usize;
+    if base.is_null() || stride == 0 || bytes_pp < 3 {
         return false;
     }
-    unsafe { core::ptr::write_volatile(base.add(y as usize * stride + x as usize), argb) };
+    unsafe { store_word(base, (y as usize * stride + x as usize) * bytes_pp, bytes_pp, argb) };
     true
+}
+
+/// Stores one raw scan-out word at a byte offset. 32bpp is one aligned
+/// word write; 24bpp is three byte writes (little-endian B,G,R, which is
+/// what both VBE and Multiboot2 mean by 24bpp direct colour).
+#[inline]
+unsafe fn store_word(base: *mut u8, off: usize, bytes_pp: usize, v: u32) {
+    if bytes_pp == 4 {
+        core::ptr::write_volatile(base.add(off) as *mut u32, v);
+    } else {
+        core::ptr::write_volatile(base.add(off), v as u8);
+        core::ptr::write_volatile(base.add(off + 1), (v >> 8) as u8);
+        core::ptr::write_volatile(base.add(off + 2), (v >> 16) as u8);
+    }
+}
+
+/// The matching read, back in 0x00RRGGBB form (alpha is not stored in
+/// 24bpp, so the top byte reads back zero on both paths).
+#[inline]
+unsafe fn load_word(base: *const u8, off: usize, bytes_pp: usize) -> u32 {
+    if bytes_pp == 4 {
+        core::ptr::read_volatile(base.add(off) as *const u32)
+    } else {
+        core::ptr::read_volatile(base.add(off)) as u32
+            | ((core::ptr::read_volatile(base.add(off + 1)) as u32) << 8)
+            | ((core::ptr::read_volatile(base.add(off + 2)) as u32) << 16)
+    }
 }
 
 impl Framebuffer {
@@ -174,14 +248,26 @@ impl Framebuffer {
         self.rgb_first
     }
 
+    /// The bound mode's pixel width in bits (24 or 32), for the boot
+    /// transcript: a 24bpp surface must not be reported as 32bpp.
+    pub fn bpp(&self) -> u32 {
+        self.bytes_pp as u32 * 8
+    }
+
     /// The raw mapping, for a renderer that writes 0x00RRGGBB pixels
     /// straight into the buffer (release 1-71's `shell::Fb` is exactly
     /// that contract: a base pointer and a pitch in pixels). The caller
     /// MUST call `convert_scanout_region` over whatever it wrote, or the
     /// pixels keep this renderer's channel order rather than the
     /// display's -- that call is the one place the order is applied.
-    pub fn surface(&mut self) -> (*mut u32, usize) {
-        (self.base, self.stride_px)
+    pub fn surface(&mut self) -> (*mut u8, usize, u32) {
+        (self.base, self.stride_px, self.bytes_pp as u32 * 8)
+    }
+
+    /// Byte offset of a pixel in the scan-out.
+    #[inline]
+    fn offset(&self, x: u32, y: u32) -> usize {
+        (y as usize * self.stride_px + x as usize) * self.bytes_pp as usize
     }
 
     /// Applies the loader's channel order to a region a raw renderer
@@ -196,12 +282,11 @@ impl Framebuffer {
         let x_end = x.saturating_add(w).min(self.width);
         let y_end = y.saturating_add(h).min(self.height);
         for yy in y..y_end {
-            let row = yy as usize * self.stride_px;
             for xx in x..x_end {
+                let off = self.offset(xx, yy);
                 unsafe {
-                    let p = self.base.add(row + xx as usize);
-                    let v = core::ptr::read_volatile(p);
-                    core::ptr::write_volatile(p, self.encode(v));
+                    let v = load_word(self.base, off, self.bytes_pp as usize);
+                    store_word(self.base, off, self.bytes_pp as usize, self.encode(v));
                 }
             }
         }
@@ -223,12 +308,8 @@ impl Framebuffer {
     pub fn put(&mut self, x: u32, y: u32, argb: u32) {
         if x < self.width && y < self.height {
             let px = self.encode(argb);
-            unsafe {
-                core::ptr::write_volatile(
-                    self.base.add(y as usize * self.stride_px + x as usize),
-                    px,
-                )
-            };
+            let off = self.offset(x, y);
+            unsafe { store_word(self.base, off, self.bytes_pp as usize, px) };
         }
     }
 
@@ -238,9 +319,7 @@ impl Framebuffer {
     /// other.
     pub fn get(&self, x: u32, y: u32) -> Option<u32> {
         if x < self.width && y < self.height {
-            let raw = unsafe {
-                core::ptr::read_volatile(self.base.add(y as usize * self.stride_px + x as usize))
-            };
+            let raw = unsafe { load_word(self.base, self.offset(x, y), self.bytes_pp as usize) };
             Some(self.encode(raw))
         } else {
             None
@@ -252,9 +331,9 @@ impl Framebuffer {
         let y_end = y.saturating_add(h).min(self.height);
         let px = self.encode(argb);
         for yy in y..y_end {
-            let row = yy as usize * self.stride_px;
             for xx in x..x_end {
-                unsafe { core::ptr::write_volatile(self.base.add(row + xx as usize), px) };
+                let off = self.offset(xx, yy);
+                unsafe { store_word(self.base, off, self.bytes_pp as usize, px) };
             }
         }
     }
@@ -287,9 +366,9 @@ impl Framebuffer {
                 let x0 = (cx as i64 - span).max(0) as u32;
                 let x1 = (cx as i64 + span).min(self.width as i64 - 1) as u32;
                 if x0 <= x1 {
-                    let row = y as usize * self.stride_px;
                     for x in x0..=x1 {
-                        unsafe { core::ptr::write_volatile(self.base.add(row + x as usize), px) };
+                        let off = self.offset(x, y as u32);
+                        unsafe { store_word(self.base, off, self.bytes_pp as usize, px) };
                     }
                 }
             }

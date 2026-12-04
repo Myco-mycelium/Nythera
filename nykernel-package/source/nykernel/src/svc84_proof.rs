@@ -49,6 +49,36 @@ pub const CODE: u64 = 0x6u64 << 40;
 pub const PROOF_BUF: u64 = CODE + 0x1_0000;
 /// The program's stack page.
 pub const PROOF_STACK: u64 = CODE + 0x2_0000;
+/// A USER_ACCESSIBLE page that is deliberately **not** WRITABLE, and the only
+/// one in this proof. It exists for the refusal matrix's write-side arm: a
+/// row whose destination is a caller pointer must ask the validator for a
+/// WRITABLE range, and `user_range_ok(..., true)` is the only thing that
+/// distinguishes that from the read-side check the other pointer cells
+/// already cover. Handing this page to `CAP_BLOCK_READ` (0x59) and
+/// `CAP_SHM_MAP` (0x4f) makes the refusal EFAULT for exactly that reason: the
+/// page is present and user-accessible, so a row that forgot the write flag
+/// would serve the call and fault ring 3 on the first store instead.
+pub const PROOF_RO: u64 = CODE + 0x1_5000;
+/// The LIVE WINDOW the refusal matrix's `0x50` cell witnesses against: one
+/// page the KERNEL maps here at boot, with
+/// [`crate::service84::REFUSAL_WINDOW_WITNESS`] written into its first word,
+/// and a region capability ADOPTED over it into the proof session's table.
+/// By matrix time the ring-3 process therefore holds a region whose window is
+/// mapped and readable, but which it never asked for with `0x4f` -- which is
+/// why this witness costs no entry in the release ledger. The `0x50` cell's
+/// refused unmap must leave this window readable: the cell re-asks the real
+/// handle's geometry and reads the marker THROUGH the base the kernel names,
+/// so a refusal that dropped a window on its way out faults ring 3 instead of
+/// passing as a number.
+pub const PROOF_WITNESS: u64 = CODE + 0x4_0000;
+/// Word in the results page where the boot writes the witness region's
+/// HANDLE, for the same reason the reply row writes its handle into memory:
+/// the index is a BOOT FACT. With the gate's writable scratch disk attached
+/// the device equip has already taken slot 9, so the adopted region lands at
+/// 10; without a disk it lands at 9. The program reads this word instead of
+/// naming an index, so either boot shape works and a moved slot is a value,
+/// not a mystery EBADF.
+pub const REFUSAL_WITNESS_HANDLE_SLOT: u64 = 16376;
 /// The SHARED REGION the region capability names: one page, mapped
 /// USER_ACCESSIBLE, written by the kernel here and by ring 3 later. Both
 /// sides read the SAME frames, which is what makes the SharedMem kind's
@@ -676,16 +706,55 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER_ACCESSIBLE
         | PageTableFlags::NO_EXECUTE;
-    // TWELVE pages: the multi-sector proof buffer (4 KiB at BUF+2944), the
-    // cache/scratch bookkeeping, the ISO root directory ring 3 walks, the
-    // prefetch span (6 KiB at BUF+11264), the timing span (8 KiB at
-    // BUF+21504), and the multi-sector file read (9 KiB at BUF+32768) all
-    // run past eleven.
-    let buf_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_BUF), 12, flags);
+    // FOUR pages: the multi-sector proof buffer (4 KiB at BUF+2944), the
+    // cache/scratch bookkeeping, and the ISO root directory ring 3 walks
+    // all run past a single page -- and the refusal matrix's answer slots
+    // at BUF+12288 need a fourth, because they are the one part of the
+    // results region written by a probe that runs AFTER the program's own
+    // results are in place. The first attempt at the matrix put those
+    // slots at BUF+12160, inside the third page, and four legs that read
+    // that page (GFX/INPUT readback, MAP, SPACES) went red at once: the
+    // top of that page is the ring-3 stack the program's own calls run on,
+    // so the probes were overwriting the frame they were called from. A
+    // page of their own makes the overlap impossible rather than unlikely.
+    let buf_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_BUF), 4, flags);
     let stack_mapped =
         paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_STACK), 1, flags);
     let shm_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_SHM), 1, flags);
-    assert_eq!(buf_mapped, 12, "svc84 proof: results pages not mapped");
+    // The write-side probe page: PRESENT and USER_ACCESSIBLE without
+    // WRITABLE. Nothing ever writes through it -- that is the point -- and it
+    // is mapped separately from `flags` so a later edit to the results pages
+    // cannot accidentally make it writable and turn the two write-side cells
+    // into successes. The kernel never touches it either.
+    let ro_flags = PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    let ro_mapped = paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_RO), 1, ro_flags);
+    // The live window the matrix's `0x50` cell reads after its refusal. It is
+    // mapped BEFORE the frame baseline below, so the invariant that every
+    // frame is either in the baseline or held by a surface still holds.
+    let witness_mapped =
+        paging::map_range(&mut mapper, frame_allocator, VirtAddr::new(PROOF_WITNESS), 1, flags);
+    assert_eq!(buf_mapped, 4, "svc84 proof: results pages not mapped");
+    assert_eq!(
+        witness_mapped, 1,
+        "svc84 proof: the 0x50 witness window was not mapped"
+    );
+    assert_eq!(ro_mapped, 1, "svc84 proof: read-only probe page not mapped");
+    // FIVE more pages (BUF+0x6000 .. BUF+0xA000) for the block rows this
+    // tree added: the 6 KiB readahead span scratch, the path-lookup
+    // records, the nested-walk table and the 9 KiB multi-span file read.
+    // They begin ABOVE the read-only probe page (PROOF_RO, page 5) so the
+    // write-side refusal cells keep the one non-writable frame they exist
+    // to exercise.
+    let block_mapped = paging::map_range(
+        &mut mapper,
+        frame_allocator,
+        VirtAddr::new(PROOF_BUF + 0x6000),
+        5,
+        flags,
+    );
+    assert_eq!(block_mapped, 5, "svc84 proof: block-row pages not mapped");
     assert_eq!(stack_mapped, 1, "svc84 proof: stack page not mapped");
     assert_eq!(shm_mapped, 1, "svc84 proof: shared region not mapped");
     // The kernel's half of the shared region, written through the SAME
@@ -693,6 +762,11 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
     unsafe {
         core::ptr::write_volatile(PROOF_SHM as *mut u64, SHM_KERNEL_SENTINEL);
         core::ptr::write_volatile((PROOF_SHM + 8) as *mut u64, 0);
+        // The marker the matrix's `0x50` cell reads through its live window.
+        core::ptr::write_volatile(
+            PROOF_WITNESS as *mut u64,
+            crate::service84::REFUSAL_WINDOW_WITNESS as u64,
+        );
     }
 
     // The proof drives the IPC rows through endpoint 0 (the program's
@@ -781,6 +855,25 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
         Ordering::SeqCst,
     );
     PEER_RSP0.store(peer_space.kernel_stack_top(), Ordering::SeqCst);
+    // The session -> space registry, populated for the two proof sessions:
+    // the display work looks spaces up by session, and "the other space"
+    // must be a fact in a table rather than a pair of statics only this file
+    // knows. Registration is idempotent and refused by name, so a drift
+    // fails here instead of turning into a window nobody can map.
+    match crate::experimental::space_registry::register(
+        PROOF_SESSION_ID as u64,
+        PROOF_PML4.load(Ordering::SeqCst),
+    ) {
+        Ok(_) => {}
+        Err(e) => panic!("space registry: proof session refused ({})", e),
+    }
+    match crate::experimental::space_registry::register(
+        PEER_SESSION_ID as u64,
+        PEER_PML4.load(Ordering::SeqCst),
+    ) {
+        Ok(_) => {}
+        Err(e) => panic!("space registry: peer session refused ({})", e),
+    }
     unsafe { space.activate() };
 
     // The two sessions' equips. The install order is asserted, not
@@ -822,6 +915,21 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
         panic!(
             "svc84 proof: device equip produced handles {} {} {} -- the program names 6, 7, 8",
             block_handle, ioport_handle, fb_handle
+        );
+    }
+    // The matrix's live-window witness: a page the KERNEL mapped (so no `0x4f`
+    // request, and no entry in the release ledger) with a capability ADOPTED
+    // into the session's table here. The index is a boot fact (slot 9 is the
+    // writable scratch disk when the gate attached one), so it is WRITTEN into
+    // the results page for the program to read rather than named on both
+    // sides. Taking this slot does move the first runtime mints after it up by
+    // one, which the gate's REPLY/MAP pins state rather than hide.
+    let (witness_region, witness_handle) =
+        crate::experimental::caps::prepare_region_for_proof(PROOF_SESSION_ID, PROOF_WITNESS, 4096);
+    unsafe {
+        core::ptr::write_volatile(
+            (PROOF_BUF + REFUSAL_WITNESS_HANDLE_SLOT) as *mut u64,
+            witness_handle as u64,
         );
     }
     PROOF_REGION.store(region_id, Ordering::SeqCst);
@@ -911,13 +1019,13 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
     // a first request that had to create them would look, to the frame
     // count, exactly like a region that never came back.
     unsafe {
-        let flags = PageTableFlags::PRESENT
+        let warm_flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
         let mut warm = crate::experimental::address_space::active_mapper();
         let warm_base = VirtAddr::new(SHM_REQUEST_WINDOW);
-        if paging::map_range(&mut warm, frame_allocator, warm_base, 1, flags) == 1 {
+        if paging::map_range(&mut warm, frame_allocator, warm_base, 1, warm_flags) == 1 {
             let page: Page<Size4KiB> = Page::containing_address(warm_base);
             if let Ok((frame, flush)) = warm.unmap(page) {
                 flush.flush();
@@ -934,6 +1042,14 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
             release_region_mapping,
             unmap_region_window,
         );
+        // The DISPLAY's windows are a different budget, and a reclaimed one:
+        // a surface is opened and given back for as long as a server runs,
+        // so it must not spend one of the proof's monotonic slots (nor
+        // disturb the bases this verdict pins). Armed with the same
+        // allocator, so the frame accounting above still covers them.
+        let _ = crate::experimental::region_window::install_surface_allocator(
+            frame_allocator as *mut BumpFrameAllocator,
+        );
     }
     serial_println!(
         "  service-0x84 proof: region REQUESTS armed -- window {:#x} (+{:#x} per request, {} slots), {} frames in use before the pump",
@@ -944,7 +1060,7 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
     );
 
     serial_println!(
-        "  service-0x84 proof: program loaded at {:#x} (peer at {:#x}), results pages {:#x} and {:#x}, stacks {:#x} and {:#x} mapped USER_ACCESSIBLE; TSS.RSP0 {:#x} is {:?}; sessions {} and {} equip -- endpoint {} granted at handle {} , INPUT cap at handle {} , SHARED region {} ({:#x}..{:#x}) at handles {} and {} (two capabilities), peer endpoint {} at the peer's handle {} with the first process holding SEND at handle {} , {} region holders (task 0's table absent: distinct, verified) ; {} scancodes injected through the controller (IRQ1 -> raw ring) ; tasks {} and {} spawned -- entering ring 3",
+        "  service-0x84 proof: program loaded at {:#x} (peer at {:#x}), results pages {:#x} and {:#x}, stacks {:#x} and {:#x} mapped USER_ACCESSIBLE; TSS.RSP0 {:#x} is {:?}; sessions {} and {} equip -- endpoint {} granted at handle {} , INPUT cap at handle {} , SHARED region {} ({:#x}..{:#x}) at handles {} and {} (two capabilities), peer endpoint {} at the peer's handle {} with the first process holding SEND at handle {} , {} region holders (task 0's table absent: distinct, verified), the 0x50 witness region {} ({:#x}..{:#x}) adopted at handle {} ; {} scancodes injected through the controller (IRQ1 -> raw ring) ; tasks {} and {} spawned -- entering ring 3",
         loaded.entry_point.as_u64(),
         peer_loaded.entry_point.as_u64(),
         PROOF_BUF,
@@ -967,6 +1083,10 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
         peer_owner,
         send_handle,
         region_holders,
+        witness_region,
+        PROOF_WITNESS,
+        PROOF_WITNESS + 4096,
+        witness_handle,
         injected,
         task_a,
         task_b

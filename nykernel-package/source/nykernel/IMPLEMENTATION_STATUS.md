@@ -309,9 +309,12 @@ log, not a description of what's planned.
   a temporary rebuild-and-revert test. First real boot attempt, zero
   bugs
 
-**Last verified boot transcript** (`tools/qemu_boot_test.sh`, passing,
-clean from-scratch build):
+**Boot transcript from the first DEX increment** (`tools/qemu_boot_test.sh`,
+passing, clean from-scratch build) -- the DEX lines here are the ones that
+increment printed; every later DEX increment appended to them, and each
+dated section below quotes its own run:
 
+<!-- transcript-at: 2026-10-09 -- the first DEX increment's boot, which printed only the 128-byte file; every later increment appended its own transcript below -->
 ```
 nyrqis kernel: phase 1 bring-up
   gdt: loaded (kernel code segment + tss)
@@ -499,6 +502,7 @@ the evidence runs on every boot, not just once during development:
 
 Verified transcript lines (from `tools/qemu_boot_test.sh`, passing):
 
+<!-- transcript-at: 2026-10-08 -- the self-test list here is the one that run printed; later DEX increments extended it -->
 ```
   heap: mapped 256 pages (1024 KiB) at 0x10000000000, global allocator live
   memory tlb-demo: mapped (frame Some(PhysAddr(0x1b7000))), unmapped (translate -> None), remapped (frame Some(PhysAddr(0x1bb000))); re-read 0xbbbbbbbbbbbbbbbb (expected 0xbbbbbbbbbbbbbbbb)
@@ -1605,6 +1609,7 @@ paths" claim is checkable line-for-line rather than asserted.
   ring-the-parity-bell instead of silently re-dividing behaviour.
 - The full transcripts follow. First the BIOS gate's guest output:
 
+<!-- transcript-at: 2026-10-23 -- a full BIOS gate transcript from that day; the dex-demo lines in it grew in later increments -->
 ```
 nyrqis kernel: phase 1 bring-up
   gdt: loaded (kernel code segment + tss)
@@ -1966,6 +1971,7 @@ nyrqis kernel: phase 1+2+3+4+ring3-elf-isolation-poc+guard-pages complete
 - And the UEFI gate's guest output (its first 14 non-kernel lines are
   the OVMF/stub handoff section catalogued above):
 
+<!-- transcript-at: 2026-10-23 -- a full UEFI gate transcript from that day; the dex-demo lines in it grew in later increments -->
 ```
 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
@@ -2975,14 +2981,28 @@ The pre-existing list continues unchanged:
   startup `IMAGE_DIRECTORY_ENTRY_EXCEPTION` and
   `IMAGE_DIRECTORY_ENTRY_RESOURCE` walks, each with its composed
   carrier family and typed per-rule refusals, every boot, both
-  toolchains). What still does not exist: Win32 API surface
+  toolchains). What still does not exist: Win32 API surface -- **Update
+  2026-11-21: the FIRST four Win32 functions now do exist** (see the
+  Win32 API surface v0 section below: `GetStdHandle`, `WriteFile`,
+  `GetTickCount`, `ExitProcess`, performed by the kernel for a real
+  Windows console program through a real PE32+ `kernel32.dll`); what
+  remains is the other ~99.9% of the API and the NT system-call layer
+  beneath it
 - Real Android application compatibility -- `experimental::dex` parses
-  a DEX file's container format and validates its structure (including,
-  now, its Adler-32 checksum and SHA-1 signature via
-  `experimental::crypto`), nothing more. No bytecode interpretation or
-  AOT compilation (no ART/Dalvik semantics of any kind), and no APK
-  (ZIP) container unwrapping -- this parser handles a standalone `.dex`
-  file, not one extracted from a real `.apk`
+  a DEX file's container format and validates its structure (including
+  its Adler-32 checksum and SHA-1 signature via `experimental::crypto`),
+  resolves every stored index against the table it names, and now DECODES
+  each method's `code_item` into typed instructions, verifying that every
+  branch and switch target lands on an instruction boundary, every register
+  operand fits the frame (a wide value's second register too), every
+  `invoke-*`'s register count matches its callee's prototype and fits the
+  item's `outs_size`, the item's `ins_size` matches the method's own
+  prototype, and every `try_item` is resolved to its catch handler with each
+  catch address on an instruction boundary. It still does not INTERPRET or
+  AOT-compile those instructions (no ART/Dalvik execution semantics), apply
+  the try array's ordering/non-overlap rules, or unwrap an APK (ZIP)
+  container -- this parser handles a standalone `.dex` file, not one
+  extracted from a real `.apk`
 - Preemptive (timer-driven) ring-3 task switching -- once listed here
   as an open gap ("the round-robin now handles three tasks (E, F, G),
   but is still cooperative-only: a ring-3 task must itself `int 0x81`
@@ -6952,11 +6972,2499 @@ Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
 has no extracted-kernel attribution because the kernel lives inside the
 stub binary; its attribution is the one build run that produced both discs
 from one `target/kernel.elf`.
+
+**2026-11-15 — platform identities (Android / Windows / macOS / console / native), firmware-driven auto-detection, and a runtime identity switch:**
+
+- **`crate::platform_mode` is a real module, not a skin table.** Five identities (`nyrqis`, `android`, `windows`, `macos`, `console`), each with its own palette (colour roles in one place, never inside a renderer) and its own chrome contract: the native mycelium mark + wordmark + accent rule, Android's accent chip and gesture pill, Windows' bottom taskbar with the four-square start mark and a window title bar with minimise/maximise/close, macOS' top menu bar + dock + traffic lights, and the console identity's terminal mark. Every identity's apply reads back the pixel only that skin paints; a mismatch fails the boot.
+- **The machine's firmware chooses the identity, and says which signal it used.** `acpi.rs` now reads the FADT's OEM ID and OEM TABLE ID out of the checksum-verified table walk (it previously only counted tables), and `devices::pci::Inventory` now keeps up to eight distinct vendor IDs (`has_vendor`). Detection order: Apple/Microsoft ACPI OEM ID, then Apple/Microsoft PCI vendor, then a phone-sized panel (< 800 px) as the Android posture, otherwise the native identity. `nyrqis.persona=` overrides all of it, and an unknown token is REPORTED and the detected identity used — the same rule `nyrqis.mode=` follows, so a typo in a boot entry cannot look like it worked.
+- **Switching is a runtime operation through one code path.** `platform_mode::switch` repaints `device_mode::render` first (so no pixel of the previous posture can survive), applies the requested identity, reads its landmark back and publishes a surface hash. Keys `1..5` drive that same function during the boot session's one-second hotkey window; releases are ignored, every switch prints its hash and its read-back verdict. `platform_mode::current()` publishes the live identity.
+- **The cycle proof.** Under `qemu_test` (or `nyrqis.persona_selftest=1`) every boot renders all five identities through that same switch, asserts each read-back, asserts the five surface hashes are genuinely distinct, and restores the selected identity — so "the identities are different pictures" and "switching works" are boot facts, not claims. The native identity deliberately draws AROUND the device renderer's landmarks (accent block, dock, FAB, shell pane) and its probe pins the shared status strip and accent block, so the existing `device_mode_test.sh` pixel contract is preserved rather than weakened.
+- **One placeholder removed, for real:** console device mode's "three completed prompt lines, as solid rule blocks (no font yet)" are gone. `device_mode::draw_text` renders through the release's own 5x7 font table (`shell::text`) and applies the loader's scan-out order to exactly the rows written, in one place; the console now draws a real prompt (`NYRQIS>`), the mode line and the session facts.
+- **The live ISO gains the identity dimension:** `tools/make_live_iso.sh` writes a GRUB submenu with one entry per identity (`nyrqis.persona=...`) beside the existing per-device-mode entries, so the disc and the kernel's parser cannot drift (both read the same five tokens).
+
+**2026-11-15 — the platform identity on the `0x84` gate (0x5d / 0x5e), proven from ring 3:**
+
+- **`PLATFORM_GET` (0x5d) and `PLATFORM_SET` (0x5e)** join the surface, numbered in its own `0x40..` range (checked disjoint from the release ledger by `tools/check_svc84_ledger.py`, now 31 served calls). GET answers `Platform::ALL`'s index of the kernel's LIVE identity; SET validates the index, repaints the device chrome and applies that identity through the same `platform_mode::switch` the hotkeys use, then reads the skin's landmark back — returning `0`, `-EINVAL` for a number no identity owns, `-ENODEV` when this machine has no bound display, or `-EIO` when the skin's own read-back failed. The successful switch never reports success it did not verify.
+- **The gate can render without owning the boot session's display.** `framebuffer::from_bound()` constructs a second handle onto the one published mapping (base, stride, geometry and the loader's scan-out order are now all published at `init`), so a trap-entered service call can repaint the surface the session is looking at. `device_mode::select` publishes the chosen form factor (`device_mode::current()`), so the switch redraws the same layout the boot chose instead of guessing.
+- **Ring-3 proof, in `prog_svc84.s` and the task-0 verdict.** A real user process reads the identity (BUF+11296), switches to the Windows posture (BUF+11304), reads it back (BUF+11312), has `SET 99` refused `-EINVAL` (BUF+11320), confirms the refusal left the identity untouched (BUF+11328), restores the ORIGINAL identity — read out of the buffer, never assumed to be 0, so a machine that auto-detected another posture still restores correctly (BUF+11336) — and reads it back again (BUF+11344). The coordinator compares all seven words against the kernel's own live identity at verdict time, with the no-display case checked as its own `-ENODEV` contract rather than skipped, folds the result into the proof's `ok`, and prints a `PLATFORM (...) , PLATFORM matches` line that `tools/svc84_proof_test.sh` now asserts.
+- **Ring-0 self-test** covers the rows' kernel side without repainting a normal boot: GET must equal the live identity, and out-of-range SETs must be refused by name. `serve_platform_set` is `#[inline(never)]` for the same measured reason `serve_region_request` is — `dispatch`'s frame is shared by every arm, and the repaint path is deep.
+
+**2026-11-15 — `PLATFORM_INFO` (0x5f), the session shape in one record:**
+
+- **One call, six words, all compared live.** `PLATFORM_INFO` (a0 = 48-byte record) validates the whole record through the user-range walker *before* writing, refuses `-ENODEV` when no display is bound, and then writes `{identity, form factor, display width, display height, status-bar height, accent RGB}` as six u64s. Nothing is copied from a boot-time snapshot: the identity and form factor come from the same `current()` values the switch and the gate use, the geometry from `framebuffer::bound_mode()`, and the status-bar height from `device_mode::layout(mode, w, h)` — so a session that switches identity or runs on a different panel cannot receive stale numbers. `DeviceMode` gained a public numeric `id()` for the form-factor word.
+- **Ring-3 proof.** `prog_svc84.s` now asks for the record at BUF+11400 (ack at BUF+11360) after the GET/SET/restore sequence; the task-0 verdict compares all six words with the kernel's own live identity, form factor, bound geometry, layout status height and skin accent, with the no-display case checked as `-ENODEV`. The result folds into the proof's `ok` and prints as `PLATFORM-INFO (...) , PLATFORM-INFO matches`, which `tools/svc84_proof_test.sh` asserts (pinning only the machine-independent words).
+- **Ring-0 self-test** covers the validator half only — a kernel-stack record pointer and a null one are both refused `EFAULT` before any write — because the served half belongs to the ring-3 proof. The ledger gate now reads **32 served calls (`0x40..0x5f`)**, still disjoint from the release's `0..28`, with every served number exercised by the proof programs.
+
+**2026-11-15 — `PLATFORM_MODE_SET` (0x60), the form factor as a runtime request:**
+
+- **`PLATFORM_MODE_SET`** (a0 = form-factor index) re-renders the DEVICE chrome at the requested layout through `device_mode::render`, then re-applies the current identity on top of it, and publishes the new mode with the new `device_mode::set_current` **only after both read-backs verify**. A render that fails its probes changes nothing and answers `-EIO`; an index no form factor owns is `-EINVAL` before anything is drawn; no bound display is `-ENODEV`. `DeviceMode` gained `from_id`.
+- **One source of truth for "which layout is on screen"**: the custom form factor, the identity switch, `PLATFORM_INFO` and a second request all read the same published value, so a record can never report a layout the display is not in.
+- **Ring-3 proof:** `prog_svc84.s` asks for the phone layout, reads the resulting `PLATFORM_INFO` record (BUF+11456), then asks for the ORIGINAL form factor — read out of the first record at BUF+11408, never assumed — and reads that back (BUF+11512). The task-0 verdict compares both records' identity, mode word, bound geometry and status-bar height against `device_mode::layout` at the mode the kernel then reports, confirms `device_mode::current()` went back to the original, checks the headless `-ENODEV` contract, folds the result into the proof's `ok`, and prints `PLATFORM-MODE (...) , PLATFORM-MODE matches`, asserted by `tools/svc84_proof_test.sh` on its machine-independent words.
+- **Ring-0 self-test** covers the refusal half (index 4 and `u64::MAX` are `-EINVAL`, before any repaint); a served request belongs to the ring-3 proof because it paints the display. The ledger gate now reads **33 served calls (`0x40..0x60`)**, still disjoint from the release's `0..28`, every served number exercised by the proof programs.
+
+**2026-11-15 — display ownership (0x61 / 0x62 / 0x63), the valve the identity rows were missing:**
+
+- **A fourth kernel module, `src/display.rs`.** Until this increment the mutating rows were a pipe with no valve: any ring-3 caller that reached the gate could repaint the display under every other process. `DISPLAY_ACQUIRE` (0x61) claims the display for the CALLER's gate session — the id `scheduler::session_identity()` recorded at the ring transition, never a number the caller supplies — `DISPLAY_OWNER` (0x63) answers the holder or `0`, and `DISPLAY_RELEASE` (0x62) gives it back. One owner at a time: a second session's claim is `-EBUSY`, a bystander's release is `-EACCES`, and ring 0's claim is `-EPERM` because the kernel is not a tenant of the display it is running on.
+- **The rows now consult the rule.** `PLATFORM_SET` (0x5e) and `PLATFORM_MODE_SET` (0x60) refuse any ring-3 session that is not the owner with `-EACCES`; unowned, anyone may mutate, which is why the earlier boot and ring-3 setup legs keep working unchanged. The authority rule is one pure function, `display::may_mutate(owner_session, caller)`, so the served path and the kernel's own test cannot drift apart.
+- **Kernel state, not pixels.** The identity and form factor live in the `platform_mode`/`device_mode` statics, so what an owner sets outlives the owner's process; the ownership itself does not — the session-withdrawal site in `CALL_CAP_EXIT` calls `display::release_if_owner`, so a dead or exiting owner can never freeze the display for everyone. Boot asserts `display::owner() == NO_OWNER` before any session exists.
+- **Ring-3 proof:** `prog_svc84.s` asks `DISPLAY_OWNER` (0 — unowned, which is why its own rows above were allowed), acquires (0x61), reads back its own session id from 0x63, then sets the Windows identity and the phone form factor INSIDE that ownership, reads both back through `PLATFORM_INFO` (BUF+11664), releases (0x62, owner answers 0 again), re-acquires, and EXITs without releasing so the withdrawal path does the clearing. At verdict time, after both processes are gone, task 0 checks that the kernel still reports the identity and form factor that owner chose (`live identity`, `live mode`) and that **no owner remains** — the two halves of "persists past the session, without leaking".
+- **Ring-0 self-test** exercises the real functions rather than fakes: acquisition from ring 0 is `-EPERM`, a session that holds the display makes `may_mutate` false for another session and true for itself, a second claim is `-EBUSY`, the owner's release succeeds and the display is free again. The ledger gate now reads **36 served calls (`0x40..0x63`)**, still disjoint from the release's `0..28`, with every served number exercised by the proof programs.
+
+**2026-11-15 — the supervised display server (0x64..0x68), per-client authority:**
+
+- **A display has a server, not a single owner.** `DISPLAY_SERVE` (0x64) makes the calling session the display SERVER and publishes a POLICY mask (`AUTH_IDENTITY` = 1 for `PLATFORM_SET`, `AUTH_MODE` = 2 for `PLATFORM_MODE_SET`, 3 for both). `DISPLAY_ATTACH` (0x65) attaches another session as a CLIENT granted `requested & policy`, returned packed as `(slot << 32) | grant`; `DISPLAY_DETACH` (0x66) frees the slot; `DISPLAY_CLIENT` (0x67) queries any session's grant (a query, never authority); `DISPLAY_STATUS` (0x68) answers `server << 32 | client count << 16 | caller grant`, the server reporting `3` for itself. Four client slots, claimed with a compare-exchange so two attaches cannot win the same one.
+- **Authority is now per call, not per session.** `PLATFORM_SET` consults `AUTH_IDENTITY` and `PLATFORM_MODE_SET` consults `AUTH_MODE` through `display::may_mutate_bit`, so a client can be allowed to switch the identity and refused the form factor in the same breath — and the refusal happens by AUTHORITY before the device is consulted, which is why it is `-EACCES` even on a machine with no display bound. Without a server the older exclusive form still rules (0x61/0x62/0x63), and the two forms refuse each other with `-EBUSY`; the server form is checked inside the claim window, so an owner appearing mid-claim is caught rather than raced.
+- **Supervision outlives its clients; the policy does not outlive its server.** `display::release_on_withdrawal` runs at the one place a gate session dies. A client's death frees its slot and leaves the server, its policy and its authority standing. A server's death stops the server, clears the policy and detaches every client — an orphaned client table would refuse every later session for the rest of the boot. The display's identity and form factor live in kernel statics, so they survive either: the authority dies, the picture stays.
+- **Ring-3 proof, two processes.** `prog_svc84.s` SERVES the display as its very first call (policy = identity only) and takes `DISPLAY_STATUS` before it ever parks: server = its session, zero clients, grant 3 — deterministic because no client can have attached yet. `prog_svc84_peer.s` then attaches as a client (retrying `-ENODEV`, bounded, with the retry count at PEN+336), asking for BOTH bits and receiving exactly 1; it switches the identity through that grant (`0`) and is refused the form factor by name (`-EACCES`), queries its own grant, detaches, and re-attaches into the same slot. After the rendezvous the server checks `DISPLAY_STATUS` again (one client, its own grant 3), attempts `DISPLAY_ACQUIRE` (`-EBUSY`: a served display is not a claimable one), `DISPLAY_RELEASE` (`-EACCES`: a client cannot unseat a server), switches the identity AND the form factor — the form factor being exactly what no client could do — reads both back through `PLATFORM_INFO`, and EXITs. The verdict then confirms that the server's withdrawal dissolved the server and detached the still-parked client, while the identity and form factor it set are still the kernel's live state.
+- **Ring-0 self-test** exercises the same functions: ring 0 can neither serve, attach, detach nor claim (`-EPERM`); attach before any server is `-ENODEV`; a second server is `-EBUSY`; an empty or unknown policy is `-EINVAL`; an exclusive claim beside a server is `-EBUSY`; a client asking for both bits gets 1; `may_mutate_bit` says yes for its granted bit, no for the other, yes for the server, no for a stranger; attaching twice is `-EBUSY`; a mask granting nothing is `-EACCES`; detaching twice is `-EACCES`; the slot is reusable; **a client's withdrawal leaves the server standing and a server's withdrawal dissolves everything it supervised**. The ledger gate now reads **41 served calls (`0x40..0x68`)**, still disjoint from the release's `0..28`, with every served number exercised by the proof programs.
+
+**2026-11-15 — client surfaces as mapped regions and server-side composition (0x69..0x6a):**
+
+- **A surface is a capability-mapped region, not a copy of one.** `DISPLAY_SURFACE` (0x69, `a1` = 32-byte record) checks that the caller is an attached client without a surface (refused BEFORE anything is requested, so a refusal never leaves a region behind), asks the release's own region path for ONE page (`caps::request_region_for`), records the region id and the minted handle in the client's slot, and writes `{base, len, rights, handle}` to the caller. The client then draws with ordinary stores into `base` — there is no per-pixel call in the surface path any more (the short-lived 0x6a `DISPLAY_SURFACE_PIXEL` row is gone, superseded by real drawing).
+- **The cross-address-space window already had a name: the mirror.** `svc84_proof::allocate_region_mapping` maps a requested region through the requester's mapper and then calls `mirror_into_other_space`, which maps the SAME frames at the SAME virtual address in the OTHER proof address space (all-or-nothing; a failed mirror unrolls the requester's mapping). That is what lets the capability handover work, and it is exactly what a compositing server needs: `DISPLAY_COMPOSE` (0x6a) reads each client surface through the window already present in the SERVER's address space, so composition involves no CR3 switch and no pixel copy. The row also checks the region is at least one tile (`-EIO` otherwise), blits in slot order, and reads its own first and last pixel back out of the framebuffer.
+- **The refusal set is unchanged in spirit:** `-EPERM` from ring 0, `-EACCES` for a non-client, `-EBUSY` for a second surface, `-EFAULT` for a bad record pointer, `-ENODEV` for compose with no display, `-EACCES` for compose by anyone but the server, `-EIO` for a blit that did not land.
+- **Ring-3 proof:** `prog_svc84_peer.s` asks for its surface (record at PEN+352), reads the base the KERNEL chose out of that record, and draws `0x224466`, `0x335577` and `0xabcdef` (at (3,2)) with three plain `movl`s. The server composes after it sets the form factor; the verdict computes the surface origin with the kernel's own placement rule and reads those three words back out of the FRAMEBUFFER, and the peer's record is checked for a non-zero base, a 4096-byte length and the READ|WRITE|GRANT rights the capability actually carries.
+- **Ring-0 self-test** covers the bookkeeping half (the region itself needs the gate's mapping source, which the ordinary boot does not install): ring 0 may neither ask nor compose (`-EPERM`); a non-client has no surface (`-EACCES`); the record lands in the caller's own slot and reads back as the same id/handle pair; a second ask is `-EBUSY`; and detaching the client empties the surface table. The ledger gate now reads **43 served calls (`0x40..0x6a`)**, still disjoint from the release's `0..28`.
+
+**2026-11-15 — the session-to-address-space registry and general surface windows (0x6b):**
+
+- **`src/experimental/space_registry.rs`** answers the question the display work kept asking with proof-only statics: *which address space does this session live in?* Eight rows of `session -> PML4`, atomic, with `register` (idempotent for the same pair, `-EBUSY` for a session already recorded against a DIFFERENT space, `-EINVAL` for zeros), `register_active` (the space the CPU is running on — the caller's own fact at the moment it starts serving), `pml4_of`, `session_of`, `unregister` and `count`. Lookups answer `None`, never a guess: a session that was never registered has no space as far as the module is concerned. Several sessions may share one space; the table is per session and does not deduplicate.
+- **Lifecycle.** The 0x84 proof registers both of its sessions when it builds their spaces (asserted with a panic, so a drift fails at the source instead of becoming a window nobody can map). A display server registers itself through `DISPLAY_SERVE` with its active CR3; if the registry refuses, the serve is UNDONE rather than left standing as a server the kernel could not locate. A session's withdrawal unregisters it alongside the display and capability teardown.
+- **`src/experimental/region_window.rs`** installs the general half of the region hooks — map, release, unmap — over the boot's own frame allocator, at a window range of its own (`0x4000_0000_0000`, one 64 KiB slot per request, eight slots). It mirrors each window into the display server's registered space at the same virtual address over the same frames, all-or-nothing: a partial map or a refused mirror is unrolled before the refusal. When the server already shares the caller's space the mirror is skipped and the same address is the window. The module is installed once during boot, BEFORE any session can serve a display; the proof boot installs its own hooks afterwards and overwrites these, so none of the proof's frame accounting changes.
+- **The row.** `DISPLAY_SPACES` (0x6b) answers `count << 32 | server-registered << 1 | caller-registered` — the facts a session needs to know whether a window can be placed for it and for its server — and hands no PML4 address to ring 3.
+- **Proof.** In the proof boot the registry holds the two processes' spaces and the caller is the display server, so the ring-3 row must answer `0x2_0000_0003`; after the server's withdrawal the verdict confirms the caller's row is GONE (`pml4_of(session).is_none()`) while the identity, form factor and composed surface pixels still stand. The boot self-test checks the table's own rules (idempotent register, conflicting re-register, zero session/space refused, lookups, duplicate-space rows for two sessions, unregister twice) and that the table is empty again afterwards, and that ring 0's row answers zero.
+- The ledger gate now reads **44 served calls (`0x40..0x6b`)**, still disjoint from the release's `0..28`.
+
+**Known limit, unchanged by this increment:** the registry says where a session's space is; it does not give a session a private space. On a plain boot the demo sessions share the boot's space, so surfaces and composition work without any mirror, and a session that later gets its own space must be registered for the mirror to be placed.
+
+**2026-11-15 (follow-on) — surface window slots are reclaimed, not consumed:**
+
+- `region_window` used to advance a slot counter and never look back: eight requested regions in one boot, and every later `DISPLAY_SURFACE` was refused `-ENOSYS` for the rest of that boot. Slots are now a reclaimed table — one bit per slot in an atomic bitmap, taken with compare-and-swap (so two sessions asking at once cannot be given the same window) and cleared by the region's releaser.
+- **A failed request costs nothing.** `window_mapping` only mints a base after a slot is held, and returns the slot on every failure path (allocation failure, partial map, refused mirror), so a refused surface no longer burns a window.
+- **Mirrors are released where they were made.** Each slot records the PML4 its mirror was placed in; the releaser unmaps that space, not whatever space the display server has since moved to or withdrawn from. Previously a release could leave a stale window in a space the server had already left while freeing the frames under it.
+- **The stride now covers the largest request.** `WINDOW_STRIDE` is derived from `MAX_PAGES` (64 pages = 256 KiB) instead of a fixed 64 KiB, so two live windows cannot overlap however many pages each claimed — the previous stride aliased any request above sixteen pages onto its neighbour.
+- **`unmap_window` (one holder dropping ITS window) still does not free the slot**, because it does not free the frames: the slot returns with the region, not with one holder's mapping.
+- **Boot coverage.** `slot_self_test()` runs during boot, before anything can ask for a window: every slot can be taken once, a full table REFUSES rather than overlapping, releasing the odd slots gives exactly those bases back in ascending order (reuse is lowest-free, not unbounded growth), bases off a slot boundary or past the last slot are nobody's window, and the table is empty afterwards. The boot transcript prints the slot table's verdict alongside issued/live counts.
+
+**2026-11-15 (follow-on) — the surface churn proof leg (0x6c):**
+
+- **Surfaces stopped borrowing the capability machine's windows.** `DISPLAY_SURFACE` used to request a region through the same mapper as every other region: on the proof boot that is the proof's MONOTONIC window table (its bases are pinned by the verdict), so every surface a client ever opened spent one of eight slots for the rest of the boot. Surfaces now map from their own reclaiming table in `region_window` (`map_surface`, `release_surface`), armed on the ordinary boot and on the proof boot alike, backed by the same frame allocator so the frame accounting still covers them.
+- **The capability is minted over a mapping the kernel made** (`caps::adopt_region_for`, `owned: false`), so a close or an exit never frees a surface's frames: the display that made the window gives it back. That split is what keeps the surface's lifetime the display's business.
+- **`DISPLAY_SURFACE_RELEASE` (0x6c)** is the release direction: the record goes first (`-ENOENT` on a second release by name), then the capability, then the window -- frames, mirror and slot -- and the answer packs `live << 32 | issued`. A withdrawal does the same for a session that dies holding a tile, so a dead client's window cannot stay mapped (or its slot spent) for the rest of the boot.
+- **The ring-3 leg.** The server attaches itself as a client (0x65), then opens and gives back a surface tile TWELVE times (0x69/0x6c against an eight-slot table), and detaches. Twelve is the point: a table that consumed slots would refuse the ninth.
+- **What the verdict pins** (from the kernel's own counters, read out of the program's results page): twelve completed open/release pairs, zero failures, a positive self-attach grant, the LIVE window count identical before and after the churn, and eleven further windows ISSUED between the first and last release answers (the first opening is already inside the "before" number because that answer is the first release's). It also requires the surface table to be EMPTY at verdict time, so every window came back. The base comparison is recorded and printed but deliberately not asserted: the peer's own surface can be given back inside the churn, which changes which free slot the churn takes without saying anything about reclamation.
+- **One release path.** The row (0x6c) and a session's withdrawal call the same `release_surface_window`: record, capability, window. Two paths would be how a tile ends up unmapped with its slot still spent, or freed twice. The withdrawal calls it BEFORE the display's own withdrawal, which drops the client slot and the surface record with it -- a tile released after that would have no window left to free.
+- **The display's surface record carries the window.** `surface_record` stores `{region, handle, base, len}` and `surface_take` answers all four, so the release frees the window it must free without asking the capability machine where it is. Taking the record first and looking the geometry up afterwards was a dropped tile with a live window whenever that lookup failed. Composition reads the same record (`surface_geometry`) instead of the capability table, so the display knows where its own windows are.
+- **The verdict's empty-table check is tied to a counter.** `surface_in_use() == 0` alone could pass on a table that never armed; it now also requires `surface_issued() == churn[4]` -- the issue count the program saw at its last release, which nothing can open a surface after -- and `churn[4] >= 12`, so "empty" means a churn's worth of windows was issued and came back.
+- **The tile teardown contract.** A client's tile is part of its client slot, and no path may drop the record while the window is live. Two paths used to: `detach` (0x66) cleared the record, and `stop` (a server's death) cleared every supervised client's record. Both leaked the window.
+  - **`detach` refuses `-EBUSY` while the caller holds a tile.** The client gives it back with 0x6c first, which frees the window in the space that maps it. Dropping the record at detach would leave a window nothing names; freeing it there would free pages this context cannot reach, and would leave the client's own capability naming a window whose slot is about to be handed to another client.
+  - **`stop` PARKS the record under its owner's session** (`SURFACE_OWNER`) instead of dropping it: a server's context cannot free a window that lives in a client's address space. `surface_take` resolves either a client's own slot or a record parked under its session, so the owner gives the tile back with 0x6c -- or its own death does.
+  - **One release path.** `release_tile` closes the capability (best effort) and gives the window back; the 0x6c row, `release_on_withdrawal`, and the fault path all end there. `release_on_withdrawal` now RETURNS the dying session's own tile instead of freeing it in place, and `abandon_gate_session` -- the fault-kill path, which previously released no display state at all -- uses it too, so a task that dies holding a tile still gives its window back in its own space.
+- The boot self-test pins the refusal: a client with a recorded tile cannot detach (`-EBUSY`), and the tile's geometry survives the round trip through `surface_geometry` and `surface_take`.
+- **The parking path has its own coverage** (it had none): an attached client records a tile at its own base, the server is stopped, and the test checks the tile was PARKED rather than dropped -- server and client slots gone, the record and its window still accounted for -- then takes it BY SESSION through `surface_take` (no client slot left to resolve it through), checks a second take is refused `-ENOENT` (consumed, not hidden), and checks the client can no longer detach (`-EACCES`: its slot went with the server). The parked base is deliberately different from the earlier tile's, so the geometry that comes back can only be the parked record's own.
+- The ledger gate now reads **45 served calls (`0x40..0x6c`)**, still disjoint from the release's `0..28`.
+
+**2026-11-20 — one shell, not a choice: Android's home screen and Windows' taskbar, styled by the HIG with none of Apple's assets:**
+
+- **The shell was half a product.** `porting/release-1-71/shell/src/ui.rs` rendered a Material 3 home screen — a status bar, a clock widget, quick settings, an app grid and a search pill — and nothing of the other desktop model the same machines run: no taskbar, no running-app surface, no window controls. A user was being made to pick a platform before they could work, which is the one thing a shell must not do.
+- **The functions are now the union.** The bottom 40/44 dp carries a taskbar (Start, one search field, running-app buttons on Expanded, a clock+battery tray); the home screen above it keeps Android's widgets, quick settings and app grid; and on Medium/Expanded the app grid is framed as a Windows window with a title bar and minimise / maximise / close. All three window controls are drawn here from rectangles — a line, an outlined square, an X — so nothing is borrowed and, deliberately, Apple's traffic-light circles are NOT reproduced: they encode three different functions in colour alone, which the HIG's own accessibility rule forbids, while line/square/X reads at any colour vision.
+- **One search field, not two.** Android's bottom search pill and Windows' taskbar search answer the same question, so the union keeps one — in the taskbar — instead of making the user learn which of two identical boxes to type in. For the same reason the gesture pill is gone: navigation and the taskbar both claim the bottom inset, and the taskbar carries functions where the pill carried only navigation.
+- **The look is the HIG's, applied as numbers.** Everything sits on the 8 dp grid (24/16 dp margins, 8 dp gaps), the taskbar and its controls are ≥ 44 dp targets once their padding is counted, one accent (primary) is the only saturated fill, and radii follow the role scale (8 controls, 12 window title, 16 window, 28 pills and widgets).
+- **Verified from outside the guest.** `tools/device_mode_test.sh` PASSes on a real boot: desktop/tablet/phone/console each render, the kernel's own read-back verifies the pane, all four screendumps differ, and the selection source is stated. The host renderer (`host/hostrender.rs`) renders the same source at 360x640, 1024x700 and 1440x900, which is how the layout was reviewed before the boot.
+- **Limit, unchanged:** the shell is still a renderer, not a session — no input routing, no owning user-space process. The committed live discs still carry the previous kernel, so the new shell reaches a bootable disc at the next `make_live_iso.sh` run.
+
+**2026-11-20 (follow-on) — one bottom bar, and a hairline shell:**
+
+- **The duplication the union exposed is gone.** The shell drew a taskbar inside the content pane while each device mode drew its own bottom chrome under it (desktop a 72 px dock, tablet a 24 px gesture inset with a pill, phone a 56 px bottom navigation strip): two bars on one edge, each a launcher or a navigation model for the same machine. The mode contracts no longer reserve a bottom strip at all — `content_pane` runs to the display's last row and the shell's taskbar is the one bottom bar, at every form factor. The shell exports `bar_height(w)` so the phone FAB (and the tests) place themselves above it instead of guessing.
+- **The gate moved with the contract, and proves the new one.** `tools/device_mode_test.sh` used to read three now-absent landmarks (desktop's dock destination, tablet's gesture pill, phone's bottom navigation). It now reads the shell bar's Start mark — the one accent fill on the bar — 22 dp above the display's last row in EVERY framebuffer mode, which is also the proof that no mode still draws chrome under the shell: a dock, a pill or a nav strip would push the bar up and the probe off the accent. The probe is PANE-relative (desktop's content starts at the rail, phone's is centred); reading it at the screen's own margin was the first version and it panicked desktop and phone on their read-back, which is how the mistake was found rather than shipped.
+- **Re-proved on a real boot:** `tools/device_mode_test.sh` PASSES — four modes render, the kernel's read-back verifies the chrome and the shell, all four screendumps differ (`88afac0c cf0ae17c f0856887 5200b869`), selection is stated with its source, the invalid token is named, and the autoload transcript is complete.
+- **The style is now MINIMAL, and it is one rule.** Structure is carried by 1 dp hairlines and whitespace instead of filled slabs: `outline()` paints a rounded rect and paints its inside back in the surface colour, and the quick-settings pills, the app icons, the window frame, the taskbar controls and the battery are all that shape. The surface is monochrome with ONE accent (the Start mark), the eight app icons stopped being eight colours (they read as decoration), and the window's minimise/maximise/close are hairlines too.
+- **The type ramp is two steps, not four.** `DISPLAY_SCALE` = 21 px is the clock and nothing else; `BODY_SCALE` = 14 px is every label, title and tray item. The face is unchanged and deliberately so: it is the tree's 5x7 bitmap generated from `tools/font5x7.txt`, the same table the display service and the console speak, so a different typeface would be a second font (and a second gate) rather than a style choice. "Lighter" here means the old shell's 42 px display scale is gone, not that the glyphs were redrawn.
+- **Everything still inside the HIG numbers:** 8 dp grid, >= 44 dp targets, radii 8/12/16/28, one accent.
+
+**2026-11-20 (follow-on) — the rest of both platforms' elements:**
+
+- **Android 17 side completed.** The status bar now carries the notification DOT beside the clock (a pending notification is a dot, not a count, in Android 17's status bar); quick settings grew from three tiles to four (`INTERNET`, `BLUETOOTH`, `TORCH`, `DO NOT DISTURB`); and the shell draws a notification STACK — card per app with its initial, a detail line and a right-aligned timestamp — below the tiles on the two-column layouts and below the grid on a phone. The clock widget is the at-a-glance element, as before.
+- **Windows side completed.** Task View joins the taskbar as two offset hairline squares (deliberately not an app initial: it is not an app), between the running-app buttons and the tray; and the Start menu panel is drawn OPEN above the taskbar under the app window — search field, six pinned apps, a recommended list with timestamps, and the account/power footer behind a hairline divider. The panel exists because a Start button that opens nothing would be the one thing this shell must not pretend to have.
+- **Where the space came from.** All of it is inside the pane the modes already reserve: the left column stacks widget -> tiles -> notifications, the right column stacks window -> Start panel. The panel is capped at 300 dp rather than stretched to the pane, because a panel padded out to fill a tall window reads as a bug, not as breathing room.
+- **Every element is still one of two primitives** — a 5x7 glyph or a rectangle this file draws — so the union adds no assets, and the single accent is still only the Start mark (plus the one status-bar dot).
+- **Re-proved on a real boot after the change:** `tools/device_mode_test.sh` PASSES, four modes distinct (`7fbc0cbc 41e80794 df9fc37a 5200b869`), kernel read-back verified in each, shell container probe intact (the clock widget stays pinned at dp 40 for exactly that reason).
+
+**2026-11-20 (follow-on) — sliders, the tray overflow flyout, and a real lock screen:**
+
+- **Quick settings now carry Android's two sliders** — volume then brightness, the order the shade uses — as hairline tracks with an accent fill to the value and a solid accent thumb at its end. The icons are drawn here (a hairline circle for brightness, a speaker body and two bars for volume); the values are constants like the rest of this renderer's state. Each slider is dropped whole, never clipped, when the height does not fit, and a dropped slider does not hide the cards below it.
+- **The Windows tray overflow flyout** is drawn above the tray, right-aligned: the hidden icons plus the row that names the tray. The Start panel yields it the space instead of stacking on top of it — two open surfaces on one edge read as a layering bug — so the panel's block list is now measured from the panel's own height and drops what will not fit. The panel is also capped at 300 dp in both branches: the first version let the flyout's presence stretch it to the pane, which left a void under its last row.
+- **The lock screen is a screen, not a panel.** `render_lockscreen` draws the accent lock glyph (hairline shackle, accent body, accent keyhole), the time and date, the notification stack it is hiding, and the gesture hint where the taskbar would be. It is reachable at boot with `nyrqis.lock=1`, which is a boot entry rather than a key because no input reaches the shell yet: the screen can be shown and verified, and unlocking is the part still waiting on a session. `device_mode::render_locked` runs it through the same chrome, layout and read-back contract, and the chrome's bottom-bar probe is INVERTED there — a locked session has no taskbar, so asserting the Start mark's presence in both states would either pass a lock screen that never drew or fail the one that did.
+- **The gate grew a fifth boot** (`device_mode_test.sh`: `lock`, cmdline `nyrqis.mode=tablet nyrqis.lock=1`) that reads the lock glyph's accent edge out of the screendump — the same pixel the kernel reads back — and asserts the home screen's Start mark is ABSENT where a taskbar would put it, so "the lock screen replaced the home screen" is a measured fact, not a claim.
+- **Re-proved on a real boot:** `device_mode_test.sh` PASSES with the lock case green (`a20bd194`), the four modes still distinct (`30bb0c6c 08c56c24 a472dca1 5200b869`), and every mode's own landmarks intact.
+
+**2026-11-21 — Tide is the shell; the kernel is adapted around it:**
+
+- **The delivered design replaces the shell, rather than being restyled into it.** `porting/release-1-71/shell/src/ui.rs` now draws the Tide layout from the supplied mock: the glass top bar (brand tile, wordmark, mode/identity badge, battery, clock) over a `--line` hairline rule; the keel dock (accent launcher tile, six app tiles with running/active dots) centred on the bottom edge; the launcher lattice (clock, date, search field, eight app tiles with accent initials, recent files); the Notes window with its 36 px title bar, three hairline controls and the snap popover (left / fill / right); the control centre (2x2 quick tiles, brightness then volume sliders, notification list); the console posture (display clock, five card row, hint bar with A/B/Y/HOME); and the phone gesture pill. Palette, radii, spacing and copy are Tide's dark and light tokens, pre-blended to opaque (this renderer cannot blend `rgba()` glass), which is stated at the token table.
+- **The kernel moved to it, and it moved in.** `device_mode::content_pane` now hands the shell the WHOLE display in every mode — no rail, status strip, app bar or bottom inset is reserved. A device mode is no longer a frame around the shell; it IS the posture the shell draws (`Posture::Desktop|Tablet|Phone|Console`). `render_with` fills Tide's paper and then calls the shell; the old chrome drawers, the FAB, and the separate console renderer are deleted, not bypassed.
+- **The five platform personas fold into Tide instead of painting over it.** `platform_mode::apply` used to paint a second chrome (top strip, dock, taskbar) over the device chrome. It now calls `device_mode::render_identity`, which renders the same Tide screen with the identity's wordmark as the top bar's solid accent badge and its accent as the shell's one accent — one shell, five names and five accents. The lock screen takes no persona: it is the session's face, not an identity's.
+- **Probes moved to Tide's facts, in the kernel and outside it.** Kernel and gate both read the top bar's glass at (0,0), the brand tile at (11,17), and one posture element: the keel's padding row `(w/2, h-13)` for desktop/tablet, the gesture pill `(w/2, h-12)` for phone, the console hint bar `(w/2, h-6)` for console. The lock case keeps the glyph's accent edge `(w/2, 66)` and now also asserts the keel is ABSENT. The first tries read the brand tile's centre — which is the apps glyph, not the accent — and the keel at `h-16`, which is a running dot: both failed the boot read-back until the pixels were actually measured, which is why the probe coordinates are now chosen off the drawing code's own numbers.
+- **The final frame is announced.** The identity repaint happens after the device-mode verdict, so `lib.rs` prints `screen: settled -- <mode> with identity <name>` once the display stops changing, and the gate waits for that line before screendumping. Before it, the dump photographed a half-painted framebuffer (paper band above a shifted window) and all four modes hashed alike. `QUIET_TIMEOUT` rose 90 -> 180 s for the same reason.
+- **Re-proved on a real boot:** `tools/device_mode_test.sh` PASSES — four modes render and verify their own pixels, all four screendumps differ (`b8cb285f 2393926a a776628d 75c6fc5f`), the lock case is green (`a2b3fea7`), the automatic selection and the named invalid token are intact, and the autoload transcript is complete. The host renderer draws the same source at 420x760 and 1024x700/768 for review.
+- **Honest substitutions, stated once:** the type is the tree's single 5x7 bitmap (`tools/font5x7.txt`) at 14 px body / 21 px display — Bricolage and IBM Plex from the mock are not in this tree, and a second font would be a second gate. Tide's translucency is pre-blended opaque. Both are limits of this renderer, not of the design.
+
+**2026-11-21 (revision) — the delivered mock itself, 1:1, renamed Nyrqis:**
+
+- **The previous entry ported the design's language; this one ports the mock.** `ui.rs` is now a measurement-for-measurement transcription of the supplied HTML/CSS: the tide-band wallpaper (`paint()`'s gradient plus four sine bands), `#top` with its brand wave, app name, `Window`/`Mode` menus, load-wave, mode chip, battery and clock; `#keel` as a glass pill with launcher tile, hairline separator and six `.tile` app buttons in their own colours (`Terminal #27414f`, `Files #c98512`, `Monitor #0e7d78`, `Notes #2f6fb0`, `Drift #cf4f38`, `Settings #566b79`); `#home .hpanel` with the 40/64 px display clock, date, search field, app lattice, console card row and recent-files list; `.win` with its 36 px `.wbar`, 18 px app icon, three `.wctl` buttons and the 12 px window body; the three start windows (`start()`: notes at 5%/30, terminal at 12%/36%, monitor at max(20,W-620)/46); `#hints` and `#gesture`. Radii, paddings, gaps, font sizes and `rgba()` glass alphas are the stylesheet's numbers.
+- **The type is the mock's type.** Bricolage Grotesque (display, 700) and IBM Plex Sans / Mono at their CSS sizes are rasterised by the new `tools/gen_font_atlas.py` into `porting/release-1-71/shell/assets/fonts.bin` (18 faces, 95 glyphs each, 310 KB) and blended per pixel at boot. This is the difference from the first port: the letterforms are Bricolage and Plex now, not the tree's 5x7 table. That table remains only for the kernel's console text.
+- **The name is Nyrqis everywhere on screen** -- brand, app-name fallback, the welcome note, the terminal banner, the file paths (`/home/nyrqis`) and the boot console. No "Tide" is rendered.
+- **Compositing is real.** The renderer gained source-over blending, so the mock's glass (`rgba(14,30,38,.76)`), hairlines (`rgba(190,225,235,.14)`) and accent-soft chip are composited exactly as the browser does over the wallpaper, rather than pre-blended to a flat token.
+- **The lock screen is now a screen the mock actually draws.** The mock has no lock; it has `#boot`, a dark console. `nyrqis.lock=1` now shows that boot console, so the locked state is part of the delivered design instead of an invention beside it.
+- **Probes follow the pixels.** The kernel and the gate now read: the top bar's glass composited over the wallpaper's lightest band at (0,0) (computed by the same `overlay()` the renderer uses), the wallpaper's lowest band at (w/2,h-6) (glass over band on console, where `#hints` covers it), the brand wave's accent presence in the bar, a `.wbar` fill on desktop and an app `.tile` colour on the other postures; the lock case reads `#boot`'s surface and its warm line.
+- **Re-proved on a real boot:** `tools/device_mode_test.sh` PASSES -- four postures render and read back, screendumps differ (`cde2e27b 07ab3ef2 ad4b9f37 4e306acd`), the boot-console lock case is green, selection/token/autoload cases intact.
+- **Limits, stated:** `backdrop-filter` blur is not reproduced (no second off-screen pass; over the smooth wallpaper its absence is invisible), motion/transitions and input are not ported (this is the mock's start frame, not a live session), the SVG icons are redrawn from their viewBox paths with primitives rather than parsed, and the control centre, menus, recents and app-local interactions remain closed/static because the boot frame of the mock shows them closed.
+
+**2026-11-21 (audit) — host render vs QEMU boot frame, and the metrics that were transcribed wrong:**
+
+- **A contact sheet now pairs the two renderers.** `artifacts/shell/contact-sheet-1024x768.png` is the 1024x768 overview; `artifacts/shell/pair-<posture>.png` are the full-resolution sheets (3072x824). Column A is the committed `ui.rs` rendered by the host driver, B is the same audited `ui.rs` exactly as the KERNEL drew it (QEMU screendump from `tools/device_mode_test.sh`), C is `|A-B|` amplified x8. Both columns are the same source, so the sheet measures the renderer against the real framebuffer -- not against an interpretation of it.
+- **The one thing the framebuffer and the renderer disagreed on was the accent.** `Platform::Nyrqis`'s palette carried `0x2eeea6` and overrode the shell's `#3cc8c0` on every accent pixel -- 4,232 of them, hard-edged at max delta 38, which is a visible wrong colour on a real panel, not an antialiasing artefact. The Nyrqis identity now uses the shell's own accent and `on_accent` (`0x052321`). After the change the host render and the QEMU frame are **pixel-identical (max delta 0)** in all five captures.
+- **`.win`'s title bar erased the window's top border.** `.wbar` was painted across the full 36px box after the 1px ring, so the left, right and bottom edges kept their hairline and the top edge had none (probe: `(250,64)` was bar fill, `(50,200)` was line). The bar is now inset by the border's pixel and the ring is stroked last; both edges read `rgba(190,225,235,.14)` over `--win`.
+- **The three `.wctl` glyphs sat 6px high.** A 12px icon centred in the 30x26 button lands at `y+12`, not at the button's top (`y+6`), which is where they were.
+- **Glass panels were being filled opaque.** `frame()` paints a ring and then repaints the interior with an opaque fill; used on `#keel`, `#home .hpanel` and the snap popover it turned the glass into glass-over-BLACK (the wallpaper's tide bands disappeared behind the dock) and composited the ring twice (alpha 0.94 against the stylesheet's 0.76). A new `edge()`/`panel()` pair strokes only the 1px perimeter, so the glass keeps the wallpaper behind it, as `rgba()` does in the browser.
+- **The dock was 6px too wide and hung off centre.** Its width added a gap after the last tile: 7px padding on the left against 13px on the right, with all six tiles shifted left. `#keel` is 351px now, 7px on both sides.
+- **The running/active dot spilled out of the dock.** 4px below a 42px tile plus a 5px height exceeded the 7px bottom padding by 2px. It is 4px tall at a 2px offset, inside the glass.
+- **The phone lattice outran its own panel.** Four columns were laid out against `inner = w - 28` while `panel_w` was the 880px tablet panel, so the grid and the right-aligned recent files' column were pushed past the screen edge. The phone is full-bleed like the console (no panel is painted when `full`), and the first/last column margins are 111/112px.
+- **Glyph advances were truncated per glyph.** `atype` advanced by `adv/16` for each character, so a 20-character run lost up to a pixel per character relative to the browser's sub-pixel pen; every right-aligned, centred and packed run drifted. The pen now accumulates in 16ths, which is what the browser does.
+- **One suspected bug was not one.** `#hints` looked 18px left of centre in the pixel probe, but the old width expression was algebraically identical to the corrected one -- the probe was measuring the accent circles' edges, not the ink box. The bar was, and is, centred; the code is clearer now, nothing else changed.
+- **Re-proved on a real boot after the audit:** `./build.sh` succeeds and `tools/device_mode_test.sh` PASSES -- four postures render, verify and differ (`3f31ebee 060f6eed 2de5e61b 23758a4c`), the lock case is green (`50dc7ba9`), selection, rejected-token and autoload cases intact.
+- **Still unverifiable until the mock's stylesheet is back in the tree:** the wallpaper's band constants (`base 0.34+i*0.15`, `amp 12+7i`, `f 0.0042/(1+0.18i)`) are approximations of `paint()`; the search field's `min(320)` width cap, the console row drawing 4 of 6 cards without an affordance, the terminal's 8x15 block caret, and the per-widget baseline offsets (`by+5`, `y+11`, `cy+2`) are guesses that only the CSS line-heights can settle.
+
+**2026-11-21 (tablet panel, grid rows, tile highlight, boot log grid):**
+
+- **The tablet posture now paints the panel it was sized for.** `render_named` called `home(..., full = true)` for the tablet, and `home` skips the glass whenever `full` is set while still sizing the lattice and header to the 880px panel -- so the launcher floated bare on the wallpaper with two empty columns of margin and the tide bands running straight through `RECENT FILES` (fg2 over the brightest band measured 2.9:1). The tablet passes `full = false`, and `panel_w` is the 880px panel for every posture that is not phone or full-bleed console (the unreachable 700px desktop branch is gone -- desktop renders windows, not `home`). The panel runs from the same `t + 22` the lattice starts at down to one content gutter above the dock, so the two glass surfaces never overlap.
+- **The dock's box is now one function, not two copies of its constants.** `dock_metrics` is what `keel` paints with and what `dock_top` computes the panel's stop from; a 88%-of-content vertically centred panel would have run ~37px under the dock.
+- **The tablet lattice is centred.** Eight columns fall out of the 104px minimum for six apps, so the tiles hugged the left gutter (`112..700`) and left a 252px dead band on the right. The row is centred as a block -- `218..806` inside `72..952`, 146px each side. A phone keeps CSS grid's left-aligned partial row (its last row is two of four), which is what the stylesheet's `repeat(4, 1fr)` does.
+- **`RECENT FILES` is positioned from the rows the grid drew.** `rec_y = gy + 2*(tile+46) + 10` reserved two rows unconditionally; on the tablet, which draws one row, the heading sat a phantom 151px below the labels. It is `gy + grid_rows*(tile+46) + 10` now, so the phone (two rows) is unchanged and the tablet heading sits directly under the labels.
+- **The tile highlight no longer floats off the corners.** `round_a(tile_x+2, cy+1, tile-4, 2, 1, ...)` painted a 2px bar straight across the corner radius: at the 20px corners its ends hung 1-3px outside the fill on a row of background, which is the dashed "hanger" that showed above every icon (and above every dock tile). `top_edge` paints the box's first inside pixel per column, so the highlight follows the radius and is 1px, which is what `inset 0 1px 0 rgba(255,255,255,.28)` is.
+- **The panel exposed a compositing bug in the rounded-rect primitive.** `round_a` painted bands plus four corner DISCS; a disc lies inside the box as well as in the corner square, so any translucent fill composited its corners twice. On the new 24px panel that was a visibly darker disc in each corner (measured `(14,34,41)` against `(15,46,52)`). `round_a` is a scanline now -- one inset span per row, measured with the same `inside` that `edge` strokes with, so fill and border cannot disagree by a pixel. Opaque windows and cards are unchanged in shape; the dock's glass corners lose their own double composite.
+- **The boot log's columns are a grid, not hand-padded literals.** `compositor` is two characters wider than `init`, so its `ok` sat 23px left of every other row's and the widest labels ran into the figure. `boot_screen` composes each row from its parts: label in columns 0-9, figure right-aligned in 11-12, `MB` at 14, `ok` at 20. Every row's `MB` now inks at 134-147 and its `ok` at 181-194.
+- **Re-proved on a real boot:** `./build.sh` succeeds and `tools/device_mode_test.sh` PASSES -- four postures render, verify and differ (`23fd11b4 482ae68c 5723410c 58b06916`), the lock case is green (`bc9b2af1`), auto-selection and the rejected-token cases still select tablet and name the bad token, and the autoload transcript is intact. The regenerated `artifacts/shell/pair-*.png` now show host render and QEMU frame at **max delta 0** in all five captures.
+- **The report cannot drift from the layout.** `Info` re-derived its columns from the width (`w / 104` gave the tablet nine while the lattice drew eight) and hardcoded two rows and six tiles for every posture. `home` now returns the lattice it composed -- tablet 8 columns / 1 row / 6 tiles, phone 4 / 2 / 6, console 4 / 1 / 4 (the two cards that do not fit are not counted) -- and the desktop, which arranges windows, reports none. `full` is gone as a parameter as well: it only ever restated the posture, and passing it wrong is what cost the tablet its panel.
+- **The rounded-rect primitive is one rule, not two bands plus discs.** `inside` was a middle-band test plus a corner-circle test; it is now the distance into each corner square against the radius, with the same pixel convention, so `round_a`'s scanline, `edge`'s ring and `top_edge`'s highlight all measure the shape one way. The simplification renders **byte-identical** frames in all five captures (same surface hashes before and after: `0xdb9f1474 0x2aa407cd 0xb3c7c1e7 0x3d65f7ce 0x98054fec`).
+- **Still guesses until the mock is back in the tree:** the panel's stop (one 22px gutter above the dock) and its top `t + 22`; the centred tablet row (the stylesheet may centre the grid, or use fewer, wider columns); the 1px highlight height; and the boot log's exact column widths.
+
+## The Win32 API surface, v0: four kernel32 exports, performed by the kernel (2026-11-21)
+
+The repo's own scope notes call real Windows application compatibility
+its largest gap, and this increment does **not** close it. What it
+closes is the specific mechanical gap named in every one of those
+notes: "no Win32 API surface". Four Win32 functions now exist, done
+the way a real one has to be done -- a Windows-format DLL whose export
+bodies are ring-3 trap stubs, a Windows-format console program that
+imports them the ordinary way, and a kernel that performs each
+operation and hands back a Windows-typed result.
+
+- **The provider is a real DLL, not a shim in the kernel's own image.**
+  `userprog/prog_win32_kernel32.s` links to
+  `userprog/kernel32.dll` (`ld -m i386pep --shared --enable-auto-import
+  --image-base=0x190000000000`), declaring the DLL name `kernel32.dll`
+  and exporting exactly `GetStdHandle`, `WriteFile`, `GetTickCount`,
+  `ExitProcess` (RVA `0x1000`, `0x101c`, `0x104d`, `0x1062`). The
+  client's import descriptor is synthesized by GNU `ld` itself from
+  that DLL -- nothing in this repo hand-writes an import directory for
+  this link.
+- **The arguments travel in a fixed call block**, because an `int` gate
+  saves no general-purpose registers (the CPU pushes only RFLAGS, CS,
+  RIP, RSP and SS on a privilege change). Each stub parks RCX/RDX/R8/R9
+  in `.data` (RVA `0x2000`, magic `0x4e59525733325f31`), writes its own
+  function index at `+48`, traps `int $0x90`, reads the kernel's result
+  back from `+40` into RAX and returns. The kernel pins those addresses
+  (`experimental::win32::{TEXT_RVA, BLOCK_RVA, BLOCK_MAGIC}`) and the
+  build refuses a fixture whose `.text`/`.data` moved -- checked with
+  `objdump -h` inside `build.sh`, so layout drift fails at link time
+  rather than becoming a kernel reading whatever now lives at the old
+  RVA.
+- **Nothing ring 3 says is trusted, and the evidence is typed.** The
+  block is ring-3-writable, so `win32::dispatch` checks: the index is
+  one of the four; the trapping RIP lies inside kernel32's own `.text`
+  window (`+0x1000..+0x1098`) -- the index is a claim, the address is
+  evidence, so a client cannot fake a kernel32 call by trapping
+  directly; `WriteFile`'s handle is the one `GetStdHandle` issued
+  (`0xb`); its buffer and out-parameter lie inside the client image or
+  the client's private report page; its length is under the surface's
+  cap (96 bytes); and its bytes are text. `GetStdHandle` reads its
+  argument as the `DWORD` Windows declares it to be -- the first boot
+  of this link refused its own valid `GetStdHandle(STD_OUTPUT_HANDLE)`
+  because the stub parks the full RCX and a C caller only ever sets
+  the low half, which is exactly the kind of mistake a boot transcript
+  catches and a design document does not.
+- **`GetTickCount` is honest about its clock.** It is
+  `idt::timer_ticks() * 55`: this kernel's PIT runs at its default
+  ~18.2 Hz, so the value advances in 55 ms steps. Two calls inside one
+  tick return the same number, and the proof asserts monotonicity
+  rather than pretending to millisecond resolution.
+- **Five refusals are exercised every boot, kernel-side, before ring 3
+  runs** (index 9, a trap at `kernel32+0x8`, an unissued handle, a
+  buffer at `0x10`, a 97-byte length, an out-parameter at `0x10`), and
+  the client's own run must raise none -- the self-test prints the
+  count.
+- **Proved on a real boot, transcript kept:** `kernel32.dll` loaded at
+  its own ImageBase with its export table declaring `kernel32.dll` and
+  four names all inside `.text`; the call block's magic found at
+  `+0x2000`; two typed negative refusals of the import walk (empty
+  registry -> `MissingDllImport`, kernel32's name bound to the client's
+  own empty export table -> `MissingImport`); four imports resolved
+  against the client's REAL `.idata` with every slot reading back its
+  export address; then, in ring 3,
+  `WriteFile returned 1 and wrote 44 byte(s)`, the console received
+  `nyrqis: hello from a Win32 console program\r\n`, `GetTickCount`
+  read `205975` then `205975` (monotonic), `ExitProcess recorded
+  Some(7)`, `refusals 0`, and the existing chain continued through
+  `isolation_demo` to a clean guest exit (`isa-debug-exit` code 33).
+
+**Stated limits, not hidden ones.** Four functions out of the tens of
+thousands kernel32 exports; no NT system-call layer beneath them (no
+`NtWriteFile`, no object manager, no handles table -- `0xb` is a
+constant this surface issues and accepts); no user32/gdi32/kernelbase;
+no Microsoft code; `ExitProcess` records its code and returns, because
+v0 has no task teardown to switch to -- the client's next instruction
+is this link's own completion trap, which asserts the recorded code;
+and the client's console output goes to the serial line, which is this
+headless kernel's console, not a windowed terminal.
+
+**Gate note.** `tools/qemu_boot_test.sh` pins three of these lines. Its
+120 s wall-clock cap turned out to be too short for a shared cloud VM
+under pure TCG: the same ISO timed out mid-boot with and without this
+increment (verified by stashing the change and re-running), so the cap
+-- not this increment -- was what failed the gate. The cap is now
+600 s (`timeout 600`), with the measurement and the reasoning recorded
+in the script next to it, and the gate is green end to end on this
+increment: `PASS: kernel reached BootPhase::Ready and exited cleanly`,
+`GATE_EXIT=0`, with all three new win32 lines matched in that same run
+(`resolved 4 import(s) ... -- OK`, `-Werror`-clean build, and the
+`WriteFile returned 1 and wrote 44 byte(s) ... refusals 0` self-test).
+A hang still fails the gate; it just now takes longer than this host
+needs (measured ~3.5 minutes for the whole boot leg).
+
+## The Win32 API surface v0.1: files, and the read-only volume behind them (2026-11-22)
+
+The v0 tranche above proved the mechanism with four console functions.
+This increment adds the three calls a program needs before the console
+matters -- `CreateFileA`, `ReadFile`, `CloseHandle` -- and the smallest
+thing they can act on: `experimental::win32_fs`, a read-only in-memory
+volume of three files in the kernel image (`C:\nyrqis\hello.txt`,
+`C:\nyrqis\bytes.bin`, `C:\nyrqis\empty.txt`).
+
+**Why a separate module.** `win32` owns Win32 *semantics* (which
+arguments are legal, what each refusal is called, what a Windows-typed
+result looks like); `win32_fs` owns *state* (which files exist, which
+handles are open, where each read cursor is). The dispatcher never
+reaches into a file table and the volume never has to know what an
+`int $0x90` is.
+
+**What the volume decides, stated.** A path must be fully qualified
+(`C:\...`): a relative path is refused, because there is no current
+directory to resolve it against and guessing one would be a silent lie.
+Only `C:` is mounted, so `D:` is a typed `UnknownVolume`. Comparison is
+ASCII case-insensitive with `\` and `/` interchangeable, which is what
+Win32 path parsing and NTFS do. `CreateFileA` hands out `0x100 + 4*slot`
+for the first FREE slot of four, so a handle is a capability: a value
+the volume never issued is `NotAFileHandle`, a value it issued and then
+closed is `ClosedHandle`, and slots are reused in order after a close --
+the boot asserts the reuse by value (`0x100` three times) rather than
+assuming it. `ReadFile` is byte-oriented (no text decoding, no
+translation), advances the cursor, and reports EOF as a successful read
+of zero bytes, as Windows does.
+
+**Three things the first two boots of this link caught, kept here
+because the transcript is the point.** (1) The volume's negative
+controls wrote their paths into the client's report page, but that page
+was mapped further down the function -- a page fault at
+`0x4d0000001000`, which is what happens when a "harmless" assertion
+runs before the mapping it needs. The mapping now happens before any
+control, with a comment saying why. (2) The helper that NUL-terminates
+those paths appended the NUL past the last byte of the page -- a second
+fault, at exactly one byte beyond the mapping, in the control that
+proves an unterminated path is refused at the region's edge. That one
+byte is now written without a terminator, on purpose. (3) The first run
+of the client itself failed `refusals 0`: the program deliberately uses
+a closed handle twice, and the surface correctly refused both. The
+expectation is now `EXPECTED_REFUSALS = 2` with the reason written
+beside it, instead of an assumption that a real program never probes
+an error path.
+
+**The fifth argument, and the word that was reserved for it.** V0's
+`+56` was reserved so the block's `0x40` size (and its RVA pin) could
+not move. `CreateFileA` and `ReadFile` both declare five parameters, and
+Microsoft's x64 convention passes the fifth on the stack, so those two
+stubs now fetch `0x28(%rsp)` and park it at `+56`: the reserved word
+became load-bearing without a layout change, and the kernel can refuse a
+non-NULL `lpOverlapped` and a `dwCreationDisposition` other than
+`OPEN_EXISTING` instead of silently dropping what the client asked for.
+
+**The same DWORD lesson, twice more.** `GetStdHandle` already had to
+read its argument as the 32-bit value Windows declares; `CreateFileA`'s
+`dwDesiredAccess` is now read the same way (a C caller sets only `EDX`),
+and both out-parameters (`lpNumberOfBytesWritten`,
+`lpNumberOfBytesRead`) are written as a `DWORD`, not a qword. The first
+version of `WriteFile` wrote eight bytes into a four-byte out-parameter,
+which would have clobbered the variable next to it in any real client;
+that is fixed here rather than carried forward.
+
+**Proved on a real boot, transcript kept** (`./build.sh --qemu-test`
+green, then `tools/qemu_boot_test.sh` -> `GATE_EXIT=0`):
+
+```
+experimental win32-demo: kernel32.dll loaded at its own ImageBase 0x190000000000; export table declares "kernel32.dll" with 7 name(s), all inside .text (+0x1000..+0x1130); call block magic 0x4e59525733325f31 at +0x2000 -- OK
+experimental win32-demo: resolved 7 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (GetStdHandle, WriteFile, GetTickCount, ExitProcess, CreateFileA, ReadFile, CloseHandle), every slot reading back its export address -- OK
+experimental win32-demo: negative control 6 -- the read-only volume refused a relative path (PathNotAbsolute), drive D: (UnknownVolume), a control byte in a path (PathNotText), a path with no NUL inside the client's page (PathTooLong), a pointer outside the client (PathOutsideClient), GENERIC_WRITE (UnsupportedAccess), disposition 2 (UnsupportedDisposition), a non-NULL lpOverlapped (OverlappedNotSupported), the console handle as a file (InvalidHandle / NotAFileHandle) and a 5th open (OutOfHandles); a missing file returned INVALID_HANDLE_VALUE as Windows does, and every handle was closed again -- OK
+nyrqis: hello from the read-only volume
+experimental win32-demo self-test: WriteFile returned 1 and wrote 33 byte(s); the console received "hello from the read-only volume\x0d\x0a"; hello.txt opened as handle 0x100, read 5+28 byte(s) then 0 more at EOF, closed -> 1 and the client's own copy of the bytes matches; bytes.bin read back byte-identically (not text: 0x00/0x80/0xfe), empty.txt read TRUE with 0 byte(s); a closed handle was refused by ReadFile (0) and by a second CloseHandle (0); a missing file returned 0xffffffffffffffff; GetTickCount read 226160 then 226160 (monotonic); ExitProcess recorded Some(7); 0 file handle(s) still open; refusals 2 (the program's two deliberate uses of a closed handle) -- OK, a real Windows-format console program called seven kernel32 exports through a real PE32+ DLL's export table and the kernel performed them in ring 0 against a read-only in-memory volume -- a real Win32 API surface, not Windows compatibility (no NT syscall layer, no directories or writes, ExitProcess records and returns)
+```
+
+The gate pins six of those lines by substring (`resolved 7 import(s)`,
+`negative control 6`, the self-test's `wrote 33 byte(s)`,
+`bytes.bin read back byte-identically`, `empty.txt read TRUE with 0
+byte(s)`, `a missing file returned 0xffffffffffffffff`), so the file
+tranche cannot silently stop running while the boot still exits 33.
+
+**Stated limits, not hidden ones.** Read-only: there is no write path, so
+`CreateFileA` refuses `GENERIC_WRITE` and there is no `WriteFile` to a
+file. Three files, no directories, no current directory, no dates, no
+security descriptors, no sharing semantics (the share mode is accepted
+and ignored, and the surface says so). Four handles. Synchronous only:
+`lpOverlapped` must be NULL. `GetLastError`/`SetLastError` do not exist
+yet, so a client that sees `INVALID_HANDLE_VALUE` cannot ask *why* --
+that is the next thing a real binary would need, and it is missing.
+Handle values are this surface's own, not NT's. And all of the v0 limits
+still stand: no NT system-call layer, no user32/gdi32, no Microsoft
+code, `ExitProcess` records and returns, and the console is the serial
+line.
+
+## The Win32 API surface v0.2: GetLastError, and the codes behind every refusal (2026-11-22)
+
+The v0.1 section above ends by admitting the gap this increment closes:
+a client that receives `INVALID_HANDLE_VALUE` could not ask *why*.
+`GetLastError` and `SetLastError` now exist, and -- this is the part
+that makes the pair worth having -- the codes they answer come from the
+same typed refusals the surface already raises.
+
+**One table, not a number at each call site.** `Win32Error::code()` maps
+every variant (and every `FsError` inside `Win32Error::File`) to the
+value Windows itself uses: `ERROR_INVALID_FUNCTION` (1) for an index no
+export answers, `ERROR_FILE_NOT_FOUND` (2), `ERROR_PATH_NOT_FOUND` (3),
+`ERROR_TOO_MANY_OPEN_FILES` (4), `ERROR_ACCESS_DENIED` (5),
+`ERROR_INVALID_HANDLE` (6), `ERROR_INVALID_DRIVE` (15),
+`ERROR_NOT_SUPPORTED` (50), `ERROR_INVALID_PARAMETER` (87),
+`ERROR_INVALID_NAME` (123), `ERROR_FILENAME_EXCED_RANGE` (206),
+`ERROR_INVALID_ADDRESS` (487) and `ERROR_NOACCESS` (998). A code written
+next to the `return Err(..)` that raised it drifts the moment a check is
+reused, and the drift is invisible because the client still gets a
+plausible number; deriving it from the variant means a refusal can only
+report the code of the condition it actually detected.
+
+**Two kinds of failure, kept distinct.** A REFUSAL (the call was not
+performed) records its code and returns `FALSE`/0 to the stub. A
+Windows-style FAILURE VALUE is not a refusal but still a failure:
+`CreateFileA` on a missing file returns `INVALID_HANDLE_VALUE` *and*
+records `ERROR_FILE_NOT_FOUND`, which is the exact case the boot
+client asks about. A SUCCESSFUL call leaves the cell alone, as Windows
+does -- the code is only meaningful immediately after a failure, and a
+surface that cleared it would hide a client checking in the wrong place.
+`dispatch` is the single gate that records, so no path can refuse
+without its code being stored (the boot's kernel-side controls go
+through it too, which is how they assert the mapping).
+
+**Proved on a real boot, transcript kept** (`./build.sh --qemu-test`
+green, then `tools/qemu_boot_test.sh` -> `GATE_EXIT=0`):
+
+```
+experimental win32-demo: resolved 9 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (GetStdHandle, WriteFile, GetTickCount, ExitProcess, CreateFileA, ReadFile, CloseHandle, GetLastError, SetLastError), every slot reading back its export address -- OK
+experimental win32-demo: negative control 7 -- the last-error cell started at ERROR_SUCCESS (0), every one of the 19 typed refusals answered its pinned Windows code (unknown function 1, trap outside .text 487, invalid handle 6, out-of-region buffer/out-parameter/path 998, oversized length 87, unterminated path 206, non-text path 123, write access 5, bad disposition 87, overlapped I/O 50, relative path 3, unknown drive 15, missing file 2, exhausted table 4), a successful open left the code alone, and SetLastError(0x1234) read back through GetLastError -- OK
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f5=0xffffffffffffffff f6=0x0; closes 1 1 1 1; reads 1/1/1/1/1/0
+experimental win32-demo self-test: ... a missing file returned 0xffffffffffffffff and GetLastError answered ERROR_FILE_NOT_FOUND (2), the closed handle answered ERROR_INVALID_HANDLE (6 then 6), GENERIC_WRITE was refused with ERROR_ACCESS_DENIED (5), SetLastError(0x1234) read back as 0x1234, and a successful GetTickCount left the code at 5; ... refusals 3 (the program's closed-handle pair and its refused write-access open) -- OK, a real Windows-format console program called nine kernel32 exports ...
+```
+
+The gate pins the count (`resolved 9 import(s)`), control 7, the three
+codes the client reads back, and now the self-test's own `-- OK`
+verdict, so a MISMATCH line cannot satisfy the gate.
+
+**Three things the boots of this link caught, kept because the
+transcript is the point.** (1) The first boot after adding the two
+exports died with a `DOUBLE FAULT` and no panic message at all. The
+frame put RSP page-aligned in `kernel_stack`'s region: this stage had
+never run on its own stack, it rode the inherited one (already carrying
+every earlier demo's frames), and the tranche's few hundred bytes
+crossed the guard page. The guard did its job -- zero corruption, no
+guesswork -- and the fix is the rule every sibling follows: the win32
+stage now allocates its space with `WIN32_STACK_PAGES = 8` and jumps
+onto it with `chain::run_on_fresh_stack`. (2) The next boot printed a
+perfect console line and still said MISMATCH: the new report fields were
+numbered from `+208` and the last landed on `+0x100`, on top of the
+buffer holding the file bytes the client writes to the console -- the
+console write had already copied them, the read-back had not. They are
+now at `0x210..0x240`, and a `const` assertion refuses at COMPILE time
+any layout where they overlap the read buffers or the `0x300` control
+paths. (3) The gate passed that MISMATCH boot, because every needle was
+a substring of a line that was present either way; the `-- OK` verdict
+is a needle now.
+
+**Stated limits, not hidden ones.** The last error is one cell for the
+kernel, not one per thread: Windows keeps it in a TEB this kernel does
+not have, and v0 has a single ring-3 client. Codes exist only for the
+conditions this surface can detect -- there is no `FormatMessage`, no
+`ERROR_*` catalogue beyond the 19 rows the refusals produce, and
+`SetLastError` accepts any DWORD. All v0/v0.1 limits stand: no NT
+system-call layer, no directories or writes, four handles, synchronous
+I/O only, `ExitProcess` records and returns, and the console is the
+serial line.
+
+## The Win32 API surface v0.3: a refused call returns what Windows returns (2026-11-22)
+
+v0.2 made every refusal explainable through `GetLastError`. It left the
+other half of the pair wrong: the RESULT. A refused call answered 0 for
+every export, so a client that opens a file and tests the answer the way
+Windows' prototype tells it to --
+
+```c
+HANDLE h = CreateFileA(...);
+if (h == INVALID_HANDLE_VALUE) { DWORD why = GetLastError(); ... }
+```
+
+-- would have compared 0 against all-ones, concluded the open had
+succeeded, and gone on to `ReadFile` a handle that was never issued.
+This increment returns the failure value of the export's own return
+type instead: `INVALID_HANDLE_VALUE` from a refused `CreateFileA` and
+`GetStdHandle` (both `HANDLE`), 0 from `WriteFile`, `ReadFile` and
+`CloseHandle` (`BOOL`), 0 from `GetTickCount` and `GetLastError`
+(`DWORD`) and from `ExitProcess` / `SetLastError` (`void`, or never
+returning). An index that names no export has no prototype to borrow
+from and answers 0.
+
+**Two tables, because they answer two questions.** `Win32Error::code()`
+answers *why* and depends on the condition that refused; the new
+`win32::failure_value(index)` answers *what did the call return* and
+depends only on the function. Merging them would force a code-shaped
+result, and keying the value on the error would mean a `CreateFileA`
+refused for a relative path returned 0 while one refused for write
+access returned all-ones -- neither of which any Windows client can
+reason about. The value is applied in exactly one place, `service`, the
+`int $0x90` handler, where a refused dispatch's typed error has already
+been recorded; `dispatch` keeps returning `Err` so the kernel-side
+controls still assert the reason.
+
+**Proved in the same boot gate, with the pins updated.** The client asks
+for `GENERIC_WRITE` on the read-only volume as before; the refusal now
+returns `INVALID_HANDLE_VALUE`, and the client performs Windows' own
+test on it (`cmpq $-1`) and stores the verdict, so the transcript shows
+the client -- not the kernel -- reading the value. A new kernel-side
+control pins the value for all nine exports plus an index outside the
+table, so an export added with the wrong row fails the boot.
+
+```
+experimental win32-demo: negative control 8 -- a refused call answers with its export's own Windows failure value: INVALID_HANDLE_VALUE from GetStdHandle and CreateFileA (HANDLE), 0 from WriteFile, ReadFile and CloseHandle (BOOL), 0 from GetTickCount and GetLastError (DWORD), 0 from ExitProcess and SetLastError (void), and 0 from an index that names no export -- OK, so the client's handle test reads a refusal exactly as Windows writes it
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f5=0xffffffffffffffff f6=0xffffffffffffffff; closes 1 1 1 1; reads 1/1/1/1/1/0
+experimental win32-demo self-test: ... GENERIC_WRITE was refused with ERROR_ACCESS_DENIED (5), returned 0xffffffffffffffff rather than 0 and passed the client's own INVALID_HANDLE_VALUE handle test (1), SetLastError(0x1234) read back as 0x1234 ... -- OK, a real Windows-format console program called nine kernel32 exports ...
+```
+
+The gate pins control 8, the handle-test verdict and the self-test's
+`handle_test=1` field, alongside the existing `resolved 9 import(s)`,
+control 7, code and `-- OK` needles. `f6` in the checks line moved from
+`0x0` to `0xffffffffffffffff`, which is the change stated in one number.
+
+**Limits.** The mapping is a claim about the declared return type, not
+about Windows' internals: it does not model `GetLastError`'s
+"no error is not success" subtlety beyond leaving the cell alone, it
+does not translate NT `STATUS_*` codes, and it does not make an
+unissued handle safe to use -- the refusal is still counted and still
+reported. Every v0/v0.1/v0.2 limit stands.
+
+## The Win32 API surface v0.4: the startup pair a CRT calls first (2026-11-22)
+
+v0.3 made a refusal read the way Windows writes one. It still left a
+program unable to START the way a Windows program does: a CRT's first
+two calls are not console or file calls at all, they are
+`GetCommandLineA()` and `GetModuleHandleA(NULL)` -- where was I told to
+go, and where am I? Without them a client can only be a hand-written
+stub that already knows both answers, which is exactly the crutch the
+previous three tranches were supposed to remove. Both are now exports
+of the same `kernel32.dll` stub table (eleven, up from nine), and both
+are asked from ring 3 by the client in the boot proof, in the order a
+CRT asks them.
+
+**Loader state, not constants -- which is the whole point.** Neither
+answer is about the call; both are about the PROCESS. So neither is
+computed here:
+
+- `GetCommandLineA` returns the pointer the new
+  `win32::install_cmdline` recorded after writing the string into the
+  client's own mapped page. A kernel static would be the obvious
+  shortcut and would be a lie: its page is supervisor-only, so a ring-3
+  CRT reading the returned `LPSTR` would fault on an address this
+  surface told it to use. The install also refuses, by name, text that
+  is not printable ASCII, and a string that runs past the client's
+  region -- the one failure mode the client could not diagnose for
+  itself. Two calls answer the same address, so a CRT may cache it, as
+  on Windows.
+- `GetModuleHandleA(NULL)` returns the base the client was actually
+  mapped at, which the surface already owns from `install`. The client
+  proves it is not a constant by checking its own `_start` lies inside
+  `[hmod, hmod + SizeOfImage)`.
+- Both refuse with the new `LoaderStateMissing` (`ERROR_NOT_READY`)
+  when the loader state does not exist yet, instead of answering `Ok(0)`
+  -- a starting CRT handed a NULL would dereference it. The proof's
+  control fires that refusal BEFORE the install, so the ordering is a
+  fact of the boot rather than a claim about a branch.
+- A NAMED module is refused with `ModuleNameNotSupported`
+  (`ERROR_MOD_NOT_FOUND`): v0 has no module table, and "that module is
+  not loaded in this process" is exactly true. The client asks only the
+  NULL form, which succeeds.
+
+**The failure-value table was keyed on the wrong thing, and this
+tranche is where that shows.** v0.3 mapped "HANDLE-returning export" to
+`INVALID_HANDLE_VALUE`. `GetModuleHandleA` returns `HMODULE` -- a handle
+type -- but its documented failure is NULL, and `GetCommandLineA`
+(`LPSTR`) also fails with NULL. Returning all-ones as a module base
+would send a CRT walking address `0xffffffffffffffff` for its own
+headers. So the row is now "the failure result the prototype
+DOCUMENTS", both new exports answer 0, and control 8 pins that row
+beside the two that really do answer `INVALID_HANDLE_VALUE`.
+
+**Three new typed refusals, one new table row each.** `Win32Error`
+grew `LoaderStateMissing` (21), `ModuleNameNotSupported` (126) and
+`CommandLineInvalid` (87, the loader-side argument check), so the
+last-error table control went from 19 pinned rows to 22 -- adding a
+variant without deciding its Windows code still fails the boot.
+
+**Pins moved, deliberately, and the build refuses the drift first.**
+Two stubs appended for a stable layout: `.text` `0x158` -> `0x188`
+(`TEXT_SIZE`, and the `build.sh` objdump gate that checks it),
+`GetCommandLineA` at `0x1137`, `GetModuleHandleA` at `0x114c`; the call
+block, the DLL `ImageBase` and the client's `SizeOfImage 0x4000` are
+unchanged. Because the index space is now `0..=10`, the
+`UnknownFunction` control moved from index 9 to index 11 -- a
+negative control that still asked index 9 would now be answered by
+`GetCommandLineA` and would have silently stopped testing anything.
+
+**Proved from both sides in the same boot.** Kernel-side, control 9
+pins the refusal before the install, both bad installs, pointer
+stability across two calls, the bytes plus their NUL at the answered
+address, the module base, and the named-module refusal. From ring 3 the
+client compares the string at the returned pointer byte-for-byte
+against its own copy (NUL required), re-asks for the pointer and
+compares the two, and tests the module handle against its own `_start`.
+
+```
+experimental win32-demo: resolved 11 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (GetStdHandle, WriteFile, GetTickCount, ExitProcess, CreateFileA, ReadFile, CloseHandle, GetLastError, SetLastError, GetCommandLineA, GetModuleHandleA), every slot reading back its export address -- OK
+experimental win32-demo: negative control 9 -- GetCommandLineA was refused with the typed LoaderStateMissing before any loader placed a string; a non-text install and one running past the client's page were refused as CommandLineInvalid and published nothing; the real install then answered the SAME pointer twice (0x4d00000002a0) with "C:\nyrqis\win32_console.exe" plus its NUL readable there; and GetModuleHandleA(NULL) answered the client's own image base 0x1a0000000000 while a named module was refused as ModuleNameNotSupported -- OK, the startup pair reads loader state rather than inventing it
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true; handles f1=0x100 ...
+experimental win32-demo self-test: GetCommandLineA answered 0x4d00000002a0 on both calls with the client's own byte-and-NUL compare 1 it, and GetModuleHandleA(NULL) answered the client's image base 0x1a0000000000 with the client's _start-inside-image test 1 it; WriteFile returned 1 and wrote 33 byte(s); ... -- OK, a real Windows-format console program started the way a CRT does -- its command line and its own image base, both read from loader state -- then called eleven kernel32 exports ...
+```
+
+The gate pins control 9, the `startup=true` field, and both ring-3
+clauses, alongside the moved `resolved 11 import(s)` and `-- OK`
+needles. The client's own run still raises exactly three refusals -- the
+closed-handle pair and the refused `GENERIC_WRITE` open -- so the new
+calls add no refusals of their own: they are the first successful calls
+in the transcript.
+
+**Limits.** The command line carries no arguments (nothing passes any)
+and there is no environment block: `GetEnvironmentStrings`,
+`GetCommandLineW`, `GetStartupInfo` and `__getmainargs` are not here,
+so a real CRT's startup would still stop at the third call. There is no
+module table, so a named `GetModuleHandleA` is refused rather than
+resolved, and no `GetProcAddress`. Every v0/v0.1/v0.2/v0.3 limit stands
+unchanged.
+
+## The Win32 API surface v0.5: GetProcAddress and a real module table (2026-11-22)
+
+v0.4 let a program START the way a Windows program starts: it could ask
+where its image is and what it was told on the command line. It could
+not BIND. Every address it used had been patched into its IAT before
+its first instruction, which makes its imports a link-time fact -- and
+that is not how a Windows program behaves the moment it does anything
+interesting: a plugin, a late-loaded library, or a CRT resolving its own
+helpers by name all ask a module for an export AFTER the loader is done.
+The gap was visible in v0.4 itself: `GetModuleHandleA("kernel32.dll")`
+could only be refused, because a name had nothing to resolve against.
+
+So this tranche adds the other half of that pair -- `GetProcAddress`,
+twelfth export of the same `kernel32.dll` stub table -- and the thing it
+needs to be honest: a MODULE TABLE filled by the loader, one row per
+module it mapped, each row carrying that module's own parsed
+`IMAGE_EXPORT_DIRECTORY`. A named `GetModuleHandleA` now resolves
+(case-insensitively, as Windows compares a file name), and
+`GetProcAddress` answers out of the row's real export table rather than
+out of a list kept beside the dispatcher.
+
+**Why the table, and not a name->address list.** The cheapest way to
+pass a boot proof here would have been a `match name { b"GetTickCount"
+=> 0x19000000104d, ... }` inside `win32`. It would answer correctly for
+this fixture and prove nothing: it would answer just as correctly for a
+DLL that exported nothing, and the client's comparison against its
+loader-bound IAT slot would still pass, because both sides would be
+reading the same hand-typed number. Answering from the EAT means the
+answer is the FILE's claim: `DllExportTable::lookup` walks the mapped
+image's name pointer table, ordinal table and export address table, so a
+name resolves exactly when the loaded provider says it does. The proof
+is then structural rather than textual: a `(name, address)` literal has
+nothing to disagree with, and an EAT lookup disagrees the moment the
+fixture's table and the kernel's idea of it drift.
+
+**Why a row is certified at install time.** `install_module(name, base,
+image_size, exports)` is loader-side code, so a wrong argument is a bug
+here -- but one of those bugs has teeth. `lookup` returns an RVA the
+export header merely POINTS AT; it never asks whether that RVA is inside
+the image. For the import walk that was tolerable (a wrong address
+traps in the client, where the crash is attributable); once an address
+is handed to ring 3 as a function to CALL, an uncertified EAT entry is a
+pointer into whatever is mapped next, kernel text included. So the new
+`pe::DllExportTable::every_export_within` walks every EAT slot once, and
+a row that fails it is refused WHOLE (`ModuleInstallInvalid`) instead of
+being published and re-checked on every call. A refused registration
+leaves the table exactly as it was, so the rows a client's calls see are
+always certified rows.
+
+**Two comparison rules, deliberately different.** Module names are
+compared ASCII case-insensitively; export names byte-exactly. That
+asymmetry is Windows': `GetModuleHandleA("KERNEL32.DLL")` and
+`("kernel32.dll")` name one module because a module name is a file name,
+while `GetProcAddress(h, "gettickcount")` fails because a PE export name
+is a string compared exactly. Both rules are pinned -- the kernel-side
+control asks the uppercase spelling and requires the same base, and asks
+an export name in the wrong case and requires `ERROR_PROC_NOT_FOUND` --
+because a description of an asymmetry is worth nothing if only one half
+of it is exercised.
+
+**Seven new typed refusals, each with the code Windows uses for that
+condition.** `ModuleNotFound` (126) is "that module is not loaded in this
+process" and `ProcNotFound` (127) is "that module has no such export" --
+two different questions a client must be able to tell apart, because one
+means it named the wrong library and the other the wrong function.
+`ModuleNotLoaded` (6) is a base that is not a row -- the same
+`ERROR_INVALID_HANDLE` every other unissued handle answers.
+`ModuleTableFull` (14) is the table's cap: a resource condition, not a
+bad argument. `ModuleInstallInvalid` (87) is an unusable row (empty,
+non-text or over-long name; duplicate; zero base; zero image; an export
+outside the image). `NameInvalid` (87) is a name argument ring 3 made
+unreadable (NULL, outside its pages, not text, unterminated) -- one
+variant where a path has three, because for a NAME there is only one
+thing the client can do about it. `OrdinalNotSupported` (50) is
+`GetProcAddress` in its low-word-ordinal form: `ERROR_NOT_SUPPORTED`
+says "this request form is not served", which is true, rather than
+`ERROR_PROC_NOT_FOUND`, which would claim the ordinal does not exist.
+The table `GetLastError` answers from is now 28 rows, and control 7
+pins every one of them as a literal.
+
+**Pins moved, deliberately, and the build refuses the drift first.**
+`GetProcAddress` is appended last in the fixture so every earlier RVA
+stayed put: `.text` `0x188` -> `0x1b0` (`TEXT_SIZE`, and the `build.sh`
+objdump gate that checks it), the new stub at `0x1168`, the DLL's
+`ImageBase`/call block and the client's `SizeOfImage 0x4000` unchanged.
+The client's import count is now twelve, and because the index space is
+now `0..=11` the `UnknownFunction` control moved from index 11 to index
+12 -- a control that still asked 11 would now be ANSWERED by
+`GetProcAddress` and would have silently stopped testing anything. The
+client's report page grew nine fields, and the compile-time assert that
+keeps them from overlapping the read buffers, the installed command
+line, the `0x300` control-path area or each other was tightened to
+cover the new ranges -- the collision it guards against really happened
+once (see the v0.3 section) and produced a green-looking console line
+beside a failed read-back.
+
+**Proved from both sides in the same boot.** Kernel-side, control 10
+walks the whole table surface before ring 3 runs: an empty table (where
+"nothing loaded" and "no such module" must be different answers), five
+unusable registrations, a duplicate row, the two-row cap, all twelve
+exports BY NAME, the wrong-case export name, the client's exportless
+image, an unregistered base, the ordinal form and a NULL name. From
+ring 3 the client asks what a real program asks: `GetModuleHandleA`
+by name in both cases, `GetProcAddress` for `GetTickCount`, a compare
+of that answer against the IAT slot the loader filled (two independent
+paths to one export), and then a CALL through the pointer it was
+handed -- so the runtime-bound address is proved callable, not merely
+equal. It also asks for a module that is not loaded and an export that
+module does not have, and reads back 126 and 127.
+
+```
+experimental win32-demo: resolved 12 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (GetStdHandle, WriteFile, GetTickCount, ExitProcess, CreateFileA, ReadFile, CloseHandle, GetLastError, SetLastError, GetCommandLineA, GetModuleHandleA, GetProcAddress), every slot reading back its export address -- OK
+experimental win32-demo: negative control 10 -- with no module registered, GetProcAddress was refused as LoaderStateMissing and a named GetModuleHandleA as ModuleNotFound; five unusable rows (empty name, non-text name, zero base, zero image, an image too small for the exports it names) were refused as ModuleInstallInvalid and published nothing; kernel32.dll and win32_console.exe then registered, both spellings of the provider's name answered 0x190000000000, a duplicate and a third row were refused (ModuleInstallInvalid, ModuleTableFull at 2 rows), all 12 exports resolved BY NAME from the provider's own export directory, a lowercase export name and the client's exportless image answered ProcNotFound, an unregistered base ModuleNotLoaded, an ordinal request OrdinalNotSupported and a NULL name NameInvalid -- OK, GetProcAddress answers from a module table the loader built and then certified
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f5=0xffffffffffffffff f6=0xffffffffffffffff; closes 1 1 1 1; reads 1/1/1/1/1/0
+experimental win32-demo self-test: GetCommandLineA answered 0x4d00000002a0 on both calls with the client's own byte-and-NUL compare 1 it, and GetModuleHandleA(NULL) answered the client's image base 0x1a0000000000 with the client's _start-inside-image test 1 it; GetModuleHandleA("kernel32.dll") answered the provider's own base 0x190000000000 in either case, and GetProcAddress named GetTickCount at 0x19000000104d -- the very address the loader bound into the IAT (1) -- which the client then CALLED through, reading 220055 (>= 220055); a module that is not loaded answered 0x0 with ERROR_MOD_NOT_FOUND (126) and a name that module does not export answered 0x0 with ERROR_PROC_NOT_FOUND (127); WriteFile returned 1 and wrote 33 byte(s); ... refusals 5 (the program's closed-handle pair, its refused write-access open, its absent-module and absent-export probes) -- OK, a real Windows-format console program started the way a CRT does -- its command line and its own image base, both read from loader state -- then resolved kernel32.dll by name, bound GetTickCount through GetProcAddress out of that module's own export directory and called twelve kernel32 exports through a real PE32+ DLL's stubs, which the kernel performed in ring 0 against a read-only in-memory volume, explaining every failure through GetLastError -- a real Win32 API surface, not Windows compatibility (no NT syscall layer, no directories or writes, ExitProcess records and returns)
+```
+
+The gate pins control 10, the `bindings=true` field, the runtime-binding
+clause of the self-test sentence and both of its error codes, alongside
+the moved `resolved 12 import(s)` needle. The client's own run raises
+exactly five refusals -- the closed-handle pair, the refused
+`GENERIC_WRITE` open, and this tranche's two deliberate negative probes,
+which are visible in the transcript as `service refusal ModuleNotFound`
+and `service refusal ProcNotFound` -- so every refusal the surface counts
+is one the program asked for.
+
+**Limits.** The table holds two rows (this process's image and the one
+provider) and a third registration is a typed refusal; there is no
+`LoadLibrary`/`FreeLibrary`, so a module is never unloaded and a row's
+base and table can never go stale. `GetProcAddress` serves the name form
+only (the ordinal form is refused by name), does not chase forwarded
+exports (a forwarder is `ERROR_PROC_NOT_FOUND`), and matches a BARE
+module name -- a path-qualified name is not matched against a basename,
+because nothing here searches. The startup pair still carries no
+arguments and no environment block (`GetEnvironmentStrings`,
+`GetCommandLineW`, `GetStartupInfo`, `__getmainargs` are absent), there
+is still no TEB, so the last error remains one cell per kernel rather
+than per thread. Every v0/v0.1/v0.2/v0.3/v0.4 limit stands unchanged.
+
+## The Win32 API surface v0.6: a second provider, and rows that are per-module (2026-11-22)
+
+**The question this tranche answers.** v0.5 gave the loader a module table, but
+every row it could hold was either this process's own image or `kernel32.dll` --
+the one provider the client imports from. A table with a single provider cannot
+be distinguished from a special case: a lookup that ignored the handle entirely
+would still answer every question correctly, because every answer would come out
+of the same export directory. So this tranche adds a SECOND provider and makes
+the walk observable: `userprog/nyrqis.dll` exports two ordinary ring-3 functions
+(`NyrqisBuild`, returning 6, and `NyrqisMode`, returning 1) that `kernel32.dll`
+does not export, and the boot asks each provider for the other's name. A name
+must resolve in exactly one row and answer `ERROR_PROC_NOT_FOUND` in the other,
+from ring 3 as well as from the kernel-side controls.
+
+**Why the second provider's exports are not trap stubs.** A `kernel32.dll` stub
+exists to enter this kernel (`int $0x90`), and the service gate accepts a trap
+only from `kernel32.dll`'s `.text`. An export served by the module table has no
+such restriction -- it is just code in a mapped image -- so the second provider
+is built as real function bodies that run entirely in ring 3. That also makes
+the runtime binding a cleaner proof than the first provider could give: the
+client has NO import descriptor for `nyrqis.dll`, so there is no IAT slot and no
+link-time address, and the only route to those functions is the pointer
+`GetProcAddress` returned. The client calls through it and reads 6 and 1.
+
+**What changed.** `MAX_MODULES` is now 3 (this image + two providers), and a
+fourth registration is still a typed refusal (`ModuleTableFull`, 14) rather than
+a truncation. `win32::SECOND_IMAGE_BASE` pins the new image at
+`0x190100000000`; the client's `GetModuleHandleA("nyrqis.dll")` must answer that
+base and must NOT answer kernel32's. The client gained a tranche 6 and nine
+report fields above `0x700` (past the `0x300` area the kernel controls write
+their test paths into and past the export-name strings at `0x500`), and
+`EXPECTED_REFUSALS` rose from 5 to 7: the absent export probe plus the two
+cross-module probes, each of which is a question a Windows client is entitled to
+an answer for.
+
+**Pins moved, deliberately, and the build refuses the drift first.** The new
+fixture is pinned in `build.sh` (`nyrqis.dll` `.text` `0000190100001000
+00000030`) and in the demo (`EXPECTED_NYRQIS_EXPORTS`: `0x1000` and `0x1006`,
+both inside that window). `kernel32.dll` is untouched: its `.text` stays
+`0x1b0`, its call block `.data 0x40`, and the client's `SizeOfImage 0x4000` and
+`.idata 0x1fc` (twelve imports) are unchanged -- the second provider is loaded
+and registered by the loader, not linked into the client. The client's `.text`
+grew from `0x5c8` to `0x6a8`, which no pin covers.
+
+**Proved from both sides in the same boot.** Kernel-side, control 10 now
+registers kernel32, nyrqis and the client as three rows, resolves all twelve
+kernel32 exports and both nyrqis exports BY NAME out of their OWN export
+directories, asks each provider for the other's name (`ProcNotFound` both ways),
+and still refuses a duplicate, a fourth row, the wrong-case export name, an
+unregistered base, the ordinal form and a NULL name. From ring 3 the client does
+the same with its own strings and its own handles, calls through both runtime
+pointers, and leaves the two refusals the proof is about visible on the serial
+line.
+
+```
+experimental win32-demo: second provider nyrqis.dll loaded at its own ImageBase 0x190100000000; export table declares "nyrqis.dll" with 2 name(s) (NyrqisBuild, NyrqisMode), all inside .text (+0x1000..+0x1030) -- OK, a second image with its own export directory for the module table to serve
+experimental win32-demo: negative control 10 -- with no module registered, GetProcAddress was refused as LoaderStateMissing and a named GetModuleHandleA as ModuleNotFound; five unusable rows (empty name, non-text name, zero base, zero image, an image too small for the exports it names) were refused as ModuleInstallInvalid and published nothing; kernel32.dll, nyrqis.dll and win32_console.exe then registered as three rows, both spellings of kernel32.dll's name answered 0x190000000000 and nyrqis.dll answered its own 0x190100000000, a duplicate and a fourth row were refused (ModuleInstallInvalid, ModuleTableFull at 3 rows), all 12 kernel32 exports and both nyrqis exports resolved BY NAME from their OWN export directories (12+2), a lowercase export name and the client's exportless image answered ProcNotFound, kernel32.dll asked for NyrqisBuild answered ProcNotFound and nyrqis.dll asked for GetTickCount answered ProcNotFound (so the rows are per-module), an unregistered base ModuleNotLoaded, an ordinal request OrdinalNotSupported and a NULL name NameInvalid -- OK, GetProcAddress answers PER MODULE from a module table the loader built and then certified
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true; handles f1=0x100 ...
+experimental win32-demo self-test: ... a second provider, nyrqis.dll, answered its own row's base 0x190100000000 (different from kernel32's), and its NyrqisBuild and NyrqisMode exports resolved there at 0x190100001000 and 0x190100001006, which the client CALLED through, reading 6 and 1; kernel32.dll asked for NyrqisBuild answered 0x0 with ERROR_PROC_NOT_FOUND (127) and nyrqis.dll asked for GetTickCount answered 0x0 the same (127); ... refusals 7 (the program's closed-handle pair, its refused write-access open, its absent-module and absent-export probes, and its two cross-module probes) -- OK, a real Windows-format console program started the way a CRT does ...
+```
+
+The gate pins the new provider's load line, the three-row registration, the
+per-module clause of control 10, `modules=true`, the two runtime-bound nyrqis
+addresses with the values 6 and 1 they returned, and both cross-module
+`ERROR_PROC_NOT_FOUND (127)` answers. The client's own run raises exactly seven
+refusals, and the transcript shows them: two `File(ClosedHandle)`, one
+`UnsupportedAccess`, one `ModuleNotFound`, and three `ProcNotFound` -- the
+absent-export probe plus the two directions of the per-module proof.
+
+**Limits.** The table now holds three rows (this image and two providers) and a
+fourth registration is a typed refusal; there is still no
+`LoadLibrary`/`FreeLibrary`, so a module is never unloaded and a row's base and
+table can never go stale. `GetProcAddress` still serves the name form only, does
+not chase forwarded exports, and matches a BARE module name. The second
+provider is a fixture, not a second API surface: its two functions exist to make
+the module table's per-module claim testable, and no kernel operation is
+dispatched on their behalf. The startup pair, the error table, the TEB limit and
+every v0/v0.1/v0.2/v0.3/v0.4/v0.5 limit stand unchanged.
+## The Win32 API surface v0.7: GetProcAddress's ordinal form, out of the file's own OrdinalBase (2026-11-22)
+
+**The question this tranche answers.** v0.6's `GetProcAddress` served names only: a
+low-word argument -- Windows' documented ordinal form, `(LPCSTR)(ULONG_PTR)n` --
+was refused with `ERROR_NOT_SUPPORTED` because the module table had never read
+an ordinal. But the ordinal is not a second table's question. `IMAGE_EXPORT_DIRECTORY`
+declares `OrdinalBase`, an ordinal names EAT slot `n - OrdinalBase`, and the
+table the named form already walks is the same EAT the ordinal indexes. So the
+refusal was a gap in the surface, not a missing file fact, and this tranche closes
+it: `pe::DllExportTable::lookup_ordinal` resolves the form from the provider's
+own directory, and `Win32Error::OrdinalNotSupported` is gone from the enum and
+from the 28-row error-code table (which is now 27 rows).
+
+**Why the second provider now declares OrdinalBase 10.** With the linker's
+default base of 1, "ordinal N" and "EAT index N-1" are the same number for every
+export, so a boot that asked ordinal 2 would pass whether or not the
+implementation read the base at all -- the proof would be decorative. So
+`userprog/nyrqis.def` states `NyrqisBuild @10` and `NyrqisMode @11`, making the
+provider's exports ordinals 10 and 11. `build.sh` pins the linked DLL's own
+`Export Address Table -- Ordinal Base 10`, so a DEF file this ld stopped honoring
+fails the build before a boot can weaken. The two export RVAs and `.text` are
+unchanged (`0x1000`, `0x1006`, `0x30`) -- only the numbering the directory
+declares is different.
+
+**What changed.** `DllExportTable` gained `lookup_ordinal` (absent for ordinal 0,
+below the base, past `OrdinalBase + NumberOfFunctions`, a null EAT slot, or a
+forwarder -- never a guessed slot) and an `ordinal_base()` accessor. Arm 11 of
+`dispatch` now decides on the VALUE: below `ORDINAL_LIMIT` it resolves through
+the selected row's own base, at or above it it reads a name pointer as before.
+The client gained a tranche 7 with seven report fields at `0x748..0x778`: the
+ordinal answer for 11, whether it equals the NAME answer, the value read by
+CALLING through it, and the two out-of-range probes. `EXPECTED_REFUSALS` rose
+from 7 to 9 -- ordinals 9 and 12, from ring 3 -- while the kernel-side control
+grew the same probes from the other side: ordinals 10 and 11 equal their named
+answers, kernel32's slot 0 (ordinal 1 under base 1) is CloseHandle, and 9 and 12
+answer `ProcNotFound`.
+
+**Pins moved, deliberately, and the build refuses the drift first.** `nyrqis.def`
+is new and pinned through `objdump -p` (`Ordinal Base 10`); `nyrqis.dll`'s
+`.text` stays `0000190100001000 00000030`, and its `.edata` is still `0x5e`.
+`kernel32.dll` is untouched. The client's `.text` grew from `0x6a8` to `0x758`;
+its `.idata` stays `0x1fc` (twelve imports) and `SizeOfImage` stays `0x4000`.
+
+**Proved from both sides in the same boot.** Kernel-side, control 10 now states
+the ordinal facts beside the named ones; from ring 3 the client asks the second
+provider for ordinal 11, compares that address with the one the NAME answered,
+CALLS through it and reads 1, then asks for 9 and 12 and gets NULL with
+`ERROR_PROC_NOT_FOUND` both times.
+
+```
+experimental win32-demo: negative control 10 -- with no module registered, GetProcAddress was refused as LoaderStateMissing and a named GetModuleHandleA as ModuleNotFound; five unusable rows (empty name, non-text name, zero base, zero image, an image too small for the exports it names) were refused as ModuleInstallInvalid and published nothing; kernel32.dll, nyrqis.dll and win32_console.exe then registered as three rows, both spellings of kernel32.dll's name answered 0x190000000000 and nyrqis.dll answered its own 0x190100000000, a duplicate and a fourth row were refused (ModuleInstallInvalid, ModuleTableFull at 3 rows), all 12 kernel32 exports and both nyrqis exports resolved BY NAME from their OWN export directories (12+2), a lowercase export name and the client's exportless image answered ProcNotFound, kernel32.dll asked for NyrqisBuild answered ProcNotFound and nyrqis.dll asked for GetTickCount answered ProcNotFound (so the rows are per-module), an unregistered base ModuleNotLoaded, a NULL name NameInvalid, and the ORDINAL form answered from the same directories -- nyrqis.dll's declared OrdinalBase 10 made its first two exports ordinals 10 and 11 (both answered the addresses their NAMES did), kernel32.dll's first slot answered ordinal 1 under the ordinary base 1, and ordinals 9 and 12 (below that base and past its last slot) answered ProcNotFound rather than an index guess -- OK, GetProcAddress answers PER MODULE from a module table the loader built and then certified
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f5=0xffffffffffffffff f6=0xffffffffffffffff; closes 1 1 1 1; reads 1/1/1/1/1/0
+experimental win32-demo self-test: ... kernel32.dll asked for NyrqisBuild answered 0x0 with ERROR_PROC_NOT_FOUND (127) and nyrqis.dll asked for GetTickCount answered 0x0 the same (127); asked in Windows' ordinal form, the second provider's base-11 ordinal 11 answered 0x190100001006 -- the same address its NAME did (1) -- which the client CALLED through, reading 1; ordinals 9 and 12 (below the base, past the last slot) answered 0x0 and 0x0 with ERROR_PROC_NOT_FOUND (127) and (127); ... refusals 9 (the program's closed-handle pair, its refused write-access open, its absent-module and absent-export probes, and its two cross-module probes, and its two out-of-range ordinal probes) -- OK, a real Windows-format console program ...
+```
+
+The gate pins the ordinal clause of control 10 (`OrdinalBase 10 ... ordinals 10
+and 11`, the 9/12 refusals), `ordinals=true` on the checks line, and the ring-3
+self-test sentence -- the ordinal-11 address `0x190100001006`, equal-to-name
+`1`, and both `ERROR_PROC_NOT_FOUND (127)` answers. The client's run raises
+exactly nine refusals: two `File(ClosedHandle)`, one `UnsupportedAccess`, one
+`ModuleNotFound`, and five `ProcNotFound` -- the absent-export probe, the two
+cross-module probes, and the two out-of-range ordinals.
+
+**Limits.** The ordinal form is answered per module from the same three-row table,
+so it inherits every v0.5/v0.6 limit: no `LoadLibrary`/`FreeLibrary`, no
+forwarder chase (a forwarded ordinal answers `ERROR_PROC_NOT_FOUND`, exactly as a
+forwarded name does -- the import walk still chases them), and bare module names.
+It adds no ordinal cache and no second name list: the answer is still the mapped
+file's EAT. The startup pair, the error table, the TEB limit and every
+v0/v0.1/v0.2/v0.3/v0.4/v0.5/v0.6 limit stand unchanged.
+
+## The Win32 API surface v0.8: GetProcAddress chases forwarded exports (2026-11-22)
+
+**The question this tranche answers.** v0.7 closed the gap between the name table
+and the EAT, but both forms still stopped at an EAT slot whose value lies INSIDE
+the export directory. That is a forwarded-export STRING (`other.dll.other_fn`),
+and Windows' `GetProcAddress` follows it into the named module's own export
+directory rather than failing. The module table already IS the list of loaded
+modules, so answering `ERROR_PROC_NOT_FOUND` for such a slot was a missing
+chase, not a fact about the file. This tranche adds it: a forwarder's answer is
+the TARGET module's real address, and only a chain that cannot land stays
+`ERROR_PROC_NOT_FOUND`.
+
+**Why the fixture needs a real forwarder.** A proof cannot be built from a
+string the demo invents: the linker must write the string into the EAT. So
+`userprog/nyrqis.def` now declares two forwarded exports beside its two
+functions: `NyrqisTick = kernel32.dll.GetTickCount @12` and
+`NyrqisGhost = kernel32.dll.NoSuchExport @13`. The first names a real export of
+the OTHER provider, so its answer must be kernel32's own code -- an address
+outside `nyrqis.dll`; the second names an export kernel32 does not have, so the
+same chase must end in `ERROR_PROC_NOT_FOUND`. With four contiguous EAT slots
+(ordinals 10..13), the "past the last slot" probe moves from 12 to 14, and 12
+becomes the forwarder's own ordinal: the boot asks it as a POSITIVE probe, which
+proves the ordinal form chases through the same table.
+
+**What changed.** `pe::DllExportTable::resolve_export` classifies one EAT slot as
+`ExportAnswer::Address` or `ExportAnswer::Forward { dll, symbol }`; `lookup` and
+`lookup_ordinal` are now built on it, so the name form and the ordinal form
+share ONE classification instead of each re-deriving "is this RVA inside the
+directory". `pe::DllRegistry::chase` uses the same method, so the import walk
+and the module table cannot disagree about what a forwarder is.
+`win32::resolve_proc` performs the row-to-row walk: it matches the forwarder's
+module with the same case-insensitive rule every module question uses, retries
+`<name>.dll` when the string omits the extension (forwarder strings
+conventionally do), caps the chain at `FORWARDER_DEPTH_LIMIT` (8, the import
+walk's own cap), and maps every failure -- absent target module, absent target
+export, malformed string, a chain that only forwards -- to `ERROR_PROC_NOT_FOUND`,
+Windows' single answer for an export that cannot be produced. The three-row
+table, its install-time certification, and every error code are unchanged (no
+new `Win32Error` variant, still a 27-row code table).
+
+**A collision the first boot caught.** The kernel-side forwarder probes write
+their names into the client report page. The first placement put `NyrqisTick` at
+`0x660` -- exactly the twelfth export-name slot the twelve-kernel32-name loop
+writes -- so the loop overwrote it with `WriteFile` before the probe and the
+surface correctly refused a name `nyrqis.dll` does not export. The boot failed
+on the new assertion rather than passing for the wrong reason. The forwarder
+names now sit at `0x680`/`0x6A0`, above the loop and below the client's fields
+at `0x700`, with the reason recorded in the fixture.
+
+**Pins moved, deliberately, and the build refuses the drift first.** `build.sh`
+now pins both forwarder strings out of `objdump -p`
+(`kernel32.dll.GetTickCount` and `kernel32.dll.NoSuchExport`) beside the existing
+`Ordinal Base 10` pin, so a linker that stopped writing forwarders fails the
+build before a boot can weaken. `nyrqis.dll`'s `.text` stays
+`0000190100001000 00000030`; its `.edata` grows from `0x5e` to `0xbd` (the two
+strings). `kernel32.dll` is untouched. The client's `.text` grows from `0x758`
+to `0x7e8`; its `.idata` stays `0x1fc` (twelve imports) and `SizeOfImage` stays
+`0x4000`.
+
+**Proved from both sides in the same boot.** Kernel-side, the second-provider
+pin asserts that each forwarder's `lookup` answers nothing out of its OWN image
+and that `resolve_export` names exactly `kernel32.dll` +
+`GetTickCount`/`NoSuchExport`; the surface then answers `NyrqisTick` with
+kernel32's own `GetTickCount` address, BY NAME and BY ORDINAL 12, and refuses
+`NyrqisGhost` with `ProcNotFound`. From ring 3 the client asks for `NyrqisTick`,
+compares the answer with the address kernel32's row gave `GetTickCount`, CALLS
+through it and reads a live tick, then asks for `NyrqisGhost` and gets NULL with
+`ERROR_PROC_NOT_FOUND`.
+
+```
+experimental win32-demo: second provider nyrqis.dll loaded at its own ImageBase 0x190100000000; export table declares "nyrqis.dll" with 4 name(s) (two functions, two forwarded exports), the functions inside .text (+0x1000..+0x1030) -- OK, a second image whose EAT the module table serves, forwarders included
+experimental win32-demo: forwarded exports -- nyrqis.dll's NyrqisTick (a forwarder to kernel32.dll.GetTickCount) answered 0x19000000104d, the very address kernel32.dll's own row gives GetTickCount, BY NAME and BY ORDINAL 12; NyrqisGhost (a forwarder to kernel32.dll.NoSuchExport) answered ProcNotFound with ERROR_PROC_NOT_FOUND (127) because the target module has no such export -- OK, a forwarder is chased through the module table into the target row's own export directory, not answered out of the forwarder's image
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f5=0xffffffffffffffff f6=0xffffffffffffffff; closes 1 1 1 1; reads 1/1/1/1/1/0
+experimental win32-demo self-test: ... ordinals 9 and 14 (below the base, past the last slot) answered 0x0 and 0x0 with ERROR_PROC_NOT_FOUND (127) and (127); its forwarded export NyrqisTick (kernel32.dll.GetTickCount) answered 0x19000000104d BY NAME and BY ORDINAL 12 -- the same address kernel32.dll's own row gave GetTickCount (1) -- which the client CALLED through, reading 230340; a forwarder to an export kernel32.dll does not have answered 0x0 with ERROR_PROC_NOT_FOUND (127); ... refusals 10 (the program's closed-handle pair, its refused write-access open, its absent-module and absent-export probes, its two cross-module probes, its two out-of-range ordinal probes, and its forwarder-to-an-absent-export probe) -- OK, a real Windows-format console program ...
+```
+
+The gate pins the `4 name(s) ... forwarders included` load line, the full
+forwarder line above, `forwarders=true` on the checks line, the ring-3
+`NyrqisTick ... BY NAME and BY ORDINAL 12` clause and the ghost's
+`ERROR_PROC_NOT_FOUND (127)`, and the updated 9/14 ordinal clause. The client's
+run raises exactly ten refusals: two `File(ClosedHandle)`, one
+`UnsupportedAccess`, one `ModuleNotFound`, and six `ProcNotFound` -- the
+absent-export probe, the two cross-module probes, the two out-of-range ordinal
+probes, and the forwarder whose target export is absent.
+
+**Limits.** The chase is bounded by the same three-row table as v0.5-v0.7: no
+`LoadLibrary`/`FreeLibrary`, so a forwarder can only land in a module the loader
+already registered; bare module names for the handle argument; eight forwarder
+hops; and Windows' one failure code for every way the chase can fail. A
+forwarder string is read and split by the provider's own directory, but it is
+not validated at install time -- `GetProcAddress` reports a malformed one as
+`ERROR_PROC_NOT_FOUND`, while the import walk keeps its typed
+`MalformedForwarder`. The startup pair, the error table, the TEB limit and every
+v0/v0.1/v0.2/v0.3/v0.4/v0.5/v0.6/v0.7 limit stand unchanged.
+
+
+## The Win32 API surface v0.9: LoadLibraryA/FreeLibrary -- the module table grows at runtime (2026-11-23)
+
+Every module-table row before this increment was installed by this kernel's own
+loader before ring 3 started, so a table that could never change answered every
+question exactly like a table that could: the property "the module table is a
+LOADER's table" was untestable. This increment adds kernel32's 13th and 14th
+exports, `LoadLibraryA` and `FreeLibrary`, and with them the first rows a
+program creates and destroys itself.
+
+`LoadLibraryA(path)` reads the FILE the path names out of the read-only volume
+(`win32_fs::file_bytes` -- the same path rules `CreateFileA` applies), hands its
+bytes to a loader hook installed beside the surface (`win32::install_dynamic_loader`),
+and only then adds a row. The hook lives with the address space and frame
+allocator (`win32_demo::load_dynamic_module`) because those are the caller's,
+exactly where Windows draws the line between kernel32!LoadLibraryA and the
+loader behind it; it maps the image at its own `ImageBase`, refuses to return
+any other base, and parses the export table out of the MAPPED bytes -- the same
+discipline every other row follows. A name already in the table answers THAT
+row's base and increments a reference count (`Module::refs`), because `HMODULE`
+identity is per image and two rows for one file would make `FreeLibrary`'s
+count meaningless. `FreeLibrary` decrements, and at zero removes the row
+(`remove_module_at`, keeping rows a prefix with no holes). A base that is not a
+live row is `ERROR_INVALID_HANDLE`.
+
+The proof's target is a forwarder that only a runtime row can satisfy. The new
+`nyrqis_dyn.dll` is a real PE32+ file that lives on the volume as file content
+(`win32_fs::FILES[3]`, `include_bytes!`), never as a kernel symbol, and
+`nyrqis.def` gained a third forwarded export, `NyrqisDyn = nyrqis_dyn.dll.NyrqisDynValue @14`.
+So one `GetProcAddress(nyrqis.dll, "NyrqisDyn")` question has three answers,
+decided only by what is loaded: `ERROR_PROC_NOT_FOUND` before the load, the
+dynamic image's real export at `+0x1000` while the row exists (which the client
+calls, reading 42 from code it never linked against), and
+`ERROR_PROC_NOT_FOUND` again after `FreeLibrary` dropped the row.
+
+`MAX_MODULES` is now four -- the process image, the two link-time providers,
+and ONE runtime module -- and the cap is proved REACHABLE: the fourth row is
+live when a fifth registration is asked for, and it is `ERROR_OUTOFMEMORY`
+(`ModuleTableFull`). A DLL the volume does not have answers NULL with
+`ERROR_MOD_NOT_FOUND`, a failure VALUE rather than a refusal, because a program
+probing for an optional DLL is entitled to a value it can test; a file that is
+present and not a loadable image is the typed refusal `ImageLoadFailed`
+(`ERROR_BAD_EXE_FORMAT`, 193), the 28th row of the error table. `LoadLibraryA`
+and `FreeLibrary` answer 0 when refused, the documented failure of `HMODULE`
+(NULL) and `BOOL`.
+
+**What the unload does NOT do**, stated rather than implied: this kernel's PE
+loader has no unmap, so `FreeLibrary` removes the ROW and leaves the image's
+pages mapped. A later `LoadLibraryA` of the same file therefore re-registers the
+image at the base it already occupies instead of failing on a present page --
+the row is what comes and goes. That is a limit of the mapping layer, not a
+claim about a Windows unload.
+
+**Two bugs the first boots caught.** (1) A stack budget: with fourteen imports
+in the client's `.idata` and this stage's added lifecycle block, the stage's
+eight-page RSP0 stack ran out at the REAL import resolution -- one frame later
+than the new code. QEMU's `-d int` log named the first fault precisely: a
+supervisor WRITE to `CR2=0x140000affe0`, the guard page below the region, whose
+`#PF` the fault handler turned into the printed `#DF`. `WIN32_STACK_PAGES`'s budget
+is now twelve pages, stated with the measurement rather than grown one page at
+a time. (2) The same string-slot collision as v0.8, one slot later: the
+export-name loop now writes FOURTEEN names at `0x500 + i*0x20`, whose 13th slot
+is `0x680` -- where this tranche's first draft had put `"NyrqisTick"`. The
+surface then correctly refused a name `nyrqis.dll` does not export, and the
+forwarder names moved to `0x6C0`/`0x6E0`, above the loop and below the client's
+fields.
+
+**Last verified boot transcript** (`tools/qemu_boot_test.sh`, passing):
+
+```
+  experimental win32-demo: kernel32.dll loaded at its own ImageBase 0x190000000000; export table declares "kernel32.dll" with 14 name(s), all inside .text (+0x1000..+0x11e8); call block magic 0x4e59525733325f31 at +0x2000 -- OK
+  experimental win32-demo: resolved 14 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (GetStdHandle, WriteFile, GetTickCount, ExitProcess, CreateFileA, ReadFile, CloseHandle, GetLastError, SetLastError, GetCommandLineA, GetModuleHandleA, GetProcAddress, LoadLibraryA, FreeLibrary), every slot reading back its export address -- OK
+  experimental win32-demo: negative control 7 -- ... a successful open left the code alone, and SetLastError(0x1234) read back through GetLastError -- OK
+experimental win32-demo: runtime modules -- nyrqis.dll's forwarder NyrqisDyn answered ProcNotFound with no nyrqis_dyn.dll row; LoadLibraryA("C:\nyrqis\nyrqis_dyn.dll") answered the image's own base 0x190200000000 and made it a fourth row, a SECOND load of the same file answered the same base with no new row, a fifth registration was refused as ModuleTableFull (4 rows), the module's name and the forwarder both answered 0x190200001000 (its own export, at the RVA its file states, and the client's own row answered the same), one FreeLibrary left it loaded with the forwarder still resolving, the second dropped the row so the name answered ERROR_MOD_NOT_FOUND (126) and the forwarder ERROR_PROC_NOT_FOUND (127), and FreeLibrary of the released base was refused as ModuleNotLoaded; a DLL the volume does not have answered NULL with ERROR_MOD_NOT_FOUND (126) -- OK, the module table grows and shrinks while a program runs
+; BEFORE LoadLibraryA, nyrqis.dll's forwarder NyrqisDyn (naming nyrqis_dyn.dll.NyrqisDynValue) answered 0x0 with ERROR_PROC_NOT_FOUND (127), LoadLibraryA("C:\nyrqis\nyrqis_dyn.dll") then answered the runtime image's own base 0x190200000000, the file name GetModuleHandleA("nyrqis_dyn.dll") answered the same base 0x190200000000 (a row for a module the client never linked against), the SAME forwarder then answered 0x190200001000 -- the dynamic row's own export at +0x1000 -- which the client CALLED through, reading 42, FreeLibrary answered 1 and the forwarder went back to 0x0 with ERROR_PROC_NOT_FOUND (127), and a DLL the volume does not have answered 0x0 with ERROR_MOD_NOT_FOUND (126)
+-- OK, a real Windows-format console program started the way a CRT does -- its command line and its own image base, both read from loader state -- then resolved kernel32.dll and a second provider, nyrqis.dll, by name AND by Windows' ordinal form (the second provider's declared OrdinalBase 10 making its exports ordinals 10 and 11, never bare indices), bound GetTickCount through GetProcAddress out of each module's own export directory (every name resolving only in the row that exports it), chased a forwarded export into the module it names (nyrqis.dll's NyrqisTick answering kernel32.dll's real GetTickCount, by name and by ordinal), then LOADED A MODULE AT RUNTIME -- LoadLibraryA mapping nyrqis_dyn.dll out of the read-only volume into a new row, the same forwarder resolving into it (NyrqisDyn answering the dynamic image's own export, which the client called for 42), and FreeLibrary dropping that row so the name and the forwarder failed again -- and called fourteen kernel32 exports plus two nyrqis exports through real PE32+ DLLs, which the kernel performed in ring 0 for the kernel32 half against a read-only in-memory volume, explaining every failure through GetLastError -- a real Win32 API surface, not Windows compatibility (no NT syscall layer, no directories or writes, ExitProcess records and returns)
+experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f5=0xffffffffffffffff f6=0xffffffffffffffff; closes 1 1 1 1; reads 1/1/1/1/1/0
+```
+
+The gate pins the `14 name(s)` and `resolved 14 import(s)` load lines, the v0.8
+forwarder lines unchanged, the full `runtime modules` line above (the
+`ProcNotFound` before the load, the `0x190200000000` base and fourth row, the
+same base for a second load with no new row, `ModuleTableFull (4 rows)`, the
+freed row's `126`/`127` pair, the `NULL` + `126` missing-DLL answer), the
+client's own clauses for the same sequence, `dynamic=true` on the checks line,
+the 9/15 ordinal clause, and `refusals 12`. The client's run raises exactly
+twelve refusals: two `File(ClosedHandle)`, one `UnsupportedAccess`, one
+`ModuleNotFound`, and EIGHT `ProcNotFound` -- the absent-export probe, the two
+cross-module probes, the two out-of-range ordinal probes, the
+forwarder-to-an-absent-export probe, and the two `NyrqisDyn` probes that bracket
+the runtime load.
+
+**Measured.** Client `.text` `0x7e8 -> 0x908`, `.idata` `0x1fc -> 0x244`,
+`SizeOfImage 0x4000` (unchanged); `kernel32.dll` `.text` `0x1b0 -> 0x1e8` (the
+two stubs appended at the end, so all twelve earlier RVAs are unchanged --
+`GetProcAddress` is still `0x1168`); `nyrqis.dll` `.edata 0xbd` with three
+forwarder strings; new `nyrqis_dyn.dll` `.text` `0x1000..0x1028`, `ImageBase
+0x190200000000`, `SizeOfImage 0x4000`, one export `NyrqisDynValue @1`.
+
+**Limits.** One runtime slot (a second dynamic DLL is `ERROR_OUTOFMEMORY`); no
+unmap on `FreeLibrary` (the row goes, the pages stay); `LoadLibraryA` takes a
+fully qualified volume path rather than a bare name searched along a load path,
+and does not resolve the loaded image's own imports (the dynamic DLL has none);
+the loader hook is kernel-installed state, not a service ring 3 can point
+somewhere else. The v0.8 limit list stands otherwise: bare module names for the
+handle argument, eight forwarder hops, one code for every way a chase can fail,
+no forwarder-string validation at install time, one last-error cell and no TEB.
+
+## The Win32 API surface v1.0: GetModuleFileNameA -- a handle says which FILE it came from (2026-11-23)
+
+A module handle was still an address with no history: `GetProcAddress` used it
+to pick a row, `FreeLibrary` to drop one, and neither could tell a program
+which file the code behind it came from. kernel32's 15th export fixes that, and
+the fix changed the SHAPE of a row rather than adding a lookup on top of it.
+
+`install_module` now takes the PATH and derives the module NAME from it
+([`module_name_from_path`]) instead of the other way round -- the direction
+Windows' loader works in -- so a row literally cannot answer "where did I come
+from" and "what am I called" with two strings that name different files. The
+row stores the path through the volume's own bound (`MAX_MODULE_PATH` = 260
+bytes, `path_len: u16`), and `GetModuleFileNameA` answers out of that record:
+`NULL` is the executable (this process's own row), any other handle must be a
+LIVE row (`ERROR_INVALID_HANDLE` otherwise, the same evidence rule
+`FreeLibrary` applies), and the copy is Windows' truncation contract --
+`nSize` counts the NUL, a path that does not fit is cut to `nSize - 1` bytes
+and still terminated, and the return is `nSize` with
+`ERROR_INSUFFICIENT_BUFFER`; `nSize == 0` writes nothing and answers 0 with the
+same code. The destination is validated as a WRITE over its whole `nSize`
+range, so the kernel can never be made to write across a mapping edge.
+
+The interesting row is the one `LoadLibraryA` created. Its path is the string
+the client handed the loader at runtime -- no byte of it exists in the client's
+image, and nothing in the kernel's own data but that row -- so the boot asks
+for it while the row is live, twice: once from the kernel, comparing against
+the recorded path byte for byte, and once from ring 3, where the client
+compares the answer against its own copy.
+
+**Five things the first boots caught**, each with the fix stated:
+
+1. Index 14 had been the "unknown function" negative control; it is now an
+   export. Control 3 moved to index 15 (one past the last export) and its
+   transcript line says so.
+2. Fifteen export names made the name loop write through `0x6C0..0x6E0`, which
+   was where the v0.8 forwarder names sat. They moved to `0x4E0`/`0x4F0` (the
+   gap above the second provider's own names, below the loop), with the reason
+   in the comment -- this block has now moved three times for one cause.
+3. The kernel-side scratch buffer for the new control first sat at `0x900`,
+   which is where the runtime module's own path string lives; it moved to the
+   free `0x6E0` gap (32 bytes: enough for the 27-byte client path plus NUL).
+4. `LoadLibraryA` was registering its row under the module NAME it had just
+   derived, not the path -- so the runtime row answered 14 bytes instead of 24
+   and the kernel-side assertion named it. Arm 12 now passes `path`, which is
+   also the more honest thing to store.
+5. The client's truncation prefix was written as 8 bytes where an 8-byte buffer
+   holds 7, and the NUL check compared a one-byte slice against `b""` (a
+   zero-length slice). Both are the kind of off-by-one a boot finds and a
+   reading does not.
+
+**Last verified boot transcript** (`tools/qemu_boot_test.sh`, passing):
+
+```
+  experimental win32-demo: module files -- GetModuleFileNameA(NULL) answered "C:\nyrqis\win32_console.exe" (27 bytes) for this process's own row, kernel32.dll's handle answered "C:\nyrqis\kernel32.dll" and nyrqis.dll's "C:\nyrqis\nyrqis.dll" -- the paths the loader installed them under, each compared byte for byte; the RUNTIME row answered the path LoadLibraryA was given while it was loaded, an 8-byte buffer cut that 27-byte path to 7 bytes plus NUL and answered 8 with ERROR_INSUFFICIENT_BUFFER (122), nSize 0 wrote nothing and answered 0 with the same code, and the freed row's base was refused as ModuleNotLoaded -- OK, a module handle answers which file it came from
+  experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true; handles f1=0x100 f2=0x100 f3=0x100 f4=0x100 f ...
+resolved 15 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (GetStdHandle, WriteFile, GetTickCount, ExitProcess, CreateFileA, ReadFile, CloseHandle, GetLastError, SetLastError, GetCommandLineA, GetModuleHandleA, GetProcAddress, LoadLibraryA, FreeLibrary, GetModuleFileNameA), every sl ...
+```
+
+The gate pins the new `module files` line in three pieces (the three startup
+paths, the runtime row's provenance and the truncation pair, and the freed
+base's refusal), the client's own clause for the same sequence
+(`asked WHICH FILE each handle came from`), `files=true` on the checks line,
+the 15-name and 15-import load lines, and the runtime-modules line's new
+sentence about `GetModuleFileNameA` answering that row. Needle count 59, all
+matched against a real boot.
+
+**Measured.** `kernel32.dll` `.text` `0x1e8 -> 0x210` with the new stub appended
+last (`GetModuleFileNameA` at RVA `0x11C3`, so every earlier RVA is unchanged);
+client `.text` `0x7e8 -> 0xb48`, `.idata` `0x1fc -> 0x270`, `SizeOfImage
+0x4000` and ImageBase unchanged; kernel32 declares 15 exports; the client
+imports all 15. The client's run raises 13 refusals (the twelfth tranche's 12
+plus its own `GetModuleFileNameA` probe on a base that names no row, which
+answers 0 with `ERROR_INVALID_HANDLE`).
+
+**Limits.** The SHORT path form only (no `\\?\` prefixes, no 8.3 aliases, no
+case normalisation: the bytes are the loader's, returned verbatim); the three
+provider images are embedded in this kernel rather than read from the volume,
+so their recorded path is the load path this boot installed them under and
+nothing re-checks it against `win32_fs::FILES`; there is no `GetModuleFileNameW`
+and no long-path API; and the truncation terminates the copy, which is the
+kinder half of the documented Windows behaviour (older Windows leaves a
+truncated buffer unterminated) and is stated rather than assumed. Everything
+the v0.9 limit list says about the table itself still holds: one runtime slot,
+no unmap on `FreeLibrary`, bare names for the handle argument of
+`GetModuleHandleA`, eight forwarder hops, one code per failure family, no
+forwarder-string validation at install time, one last-error cell and no TEB.
+
+## The Win32 API surface v1.1: the process heap -- the first memory a Windows program owns (2026-11-24)
+
+Everything the surface had given a Windows console program until now was a
+handle to something the kernel owned: a console, a file, a module, a last-error
+cell. `HeapAlloc` is the first call whose result the PROGRAM owns -- a pointer
+ring 3 writes through -- and that changes what the surface has to know. The
+kernel's own heap is supervisor-only, so a block out of it would fault the
+moment a Windows program stored to it. So the heap here is a client-writable
+REGION: the boot proof maps two pages at `0x4D00_0010_0000`, `install_heap`
+records the range, and `HeapAlloc` carves 16-byte-aligned blocks out of it. That
+is the same split `LoadLibraryA` already uses -- the surface owns the
+bookkeeping, the loader owns the address space.
+
+Three exports, eighteen in all:
+
+- `GetProcessHeap()` answers one stable handle (`0x48`). A call before a region
+  is registered is the typed `HeapNotInstalled` (`ERROR_NOT_READY`), never an
+  invented handle.
+- `HeapAlloc(hHeap, dwFlags, dwBytes)` accepts `HEAP_ZERO_MEMORY` and
+  `HEAP_NO_SERIALIZE`; `HEAP_GENERATE_EXCEPTIONS` is REFUSED because this
+  kernel has no Windows exception dispatcher to raise into, and an unknown bit
+  is a bad argument. A zero-byte request gets a distinct, freeable address
+  (Windows documents that shape, and a CRT's `malloc(0)` can reach it), so one
+  alignment unit is reserved for it. A freed block is offered to the next
+  request that fits, which is what makes `HeapFree` a RETURN of memory rather
+  than a flag; a reused block keeps its original size (no splitting -- stated,
+  not hidden). A request larger than the region, a full block table, or an
+  overflowing size is `HeapExhausted` (`ERROR_NOT_ENOUGH_MEMORY`).
+- `HeapFree(hHeap, dwFlags, lpMem)` requires a LIVE block of this heap. A
+  double free, an address never issued, or a value the client invented is
+  `HeapBlockNotLive` (`ERROR_INVALID_ADDRESS`) instead of a corrupted table --
+  Windows leaves this undefined, so refusing it is the honest half of the
+  contract.
+
+**The ring-3 proof** (a real PE32+ console client, through real trap stubs):
+`GetProcessHeap` answered `0x48`; `HeapAlloc(h, 0, 64)` and
+`HeapAlloc(h, HEAP_ZERO_MEMORY, 32)` answered `0x4d0000100020` and
+`0x4d0000100000` -- 16-byte aligned, inside the region, disjoint, and the zeroed
+block read back zero; the client WROTE `0x41` through its own allocation and
+read it back (a kernel-heap-backed allocator would fault there); `HeapFree`
+answered 1 and the second free 0 with `ERROR_INVALID_ADDRESS` (487); the next
+16-byte allocation answered the freed address, so Free returned memory; a
+foreign handle answered 0 with `ERROR_INVALID_HANDLE` (6),
+`HEAP_GENERATE_EXCEPTIONS` 0 with `ERROR_INVALID_PARAMETER` (87), a 1 MiB
+request 0 with `ERROR_NOT_ENOUGH_MEMORY` (8), and a free of an address never
+issued 0 with 487 again. The kernel-side control (`3b`) checks the region,
+alignment and zeroing before ring 3 runs; the refusal shapes are the client's
+own probes.
+
+**Last verified boot transcript** (a live BIOS ISO boot; the Win32 chain entered
+directly for this run because of the unrelated `elf_dyn_demo` limit below):
+
+```
+  experimental win32-demo: kernel32.dll loaded at its own ImageBase 0x190000000000; export table declares "kernel32.dll" with 18 name(s), all inside .text (+0x1000..+0x1260); call block magic 0x4e59525733325f31 at +0x2000 -- OK
+  experimental win32-demo: negative control 3b -- GetProcessHeap answered the surface's handle; a 32-byte HEAP_ZERO_MEMORY block landed 16-byte aligned inside the 8192 byte region and read back zero; HeapFree answered TRUE for it -- OK, the ring-3 client below exercises the refusal shapes
+  experimental win32-demo: the process heap -- GetProcessHeap answered 0x48; HeapAlloc(0, 64) and HeapAlloc(HEAP_ZERO_MEMORY, 32) answered 0x4d0000100020 and 0x4d0000100000, both 16-byte aligned inside the region and disjoint (1), the zeroed block read back zero (1), and the client WRITING and reading a byte through its own allocation 1; HeapFree answered 1 then 0, with ERROR_INVALID_ADDRESS (487) on the double free; the next 16-byte allocation answered 0x4d0000100020 -- the freed address, so Free returned memory (1); a foreign handle answered 0x0 with ERROR_INVALID_HANDLE (6), HEAP_GENERATE_EXCEPTIONS answered 0x0 with ERROR_INVALID_PARAMETER (87), a 1 MiB request answered 0x0 with ERROR_NOT_ENOUGH_MEMORY (8), and a free of an address never issued answered 0x0 with ERROR_INVALID_ADDRESS (487) -- OK, a real Windows program can allocate and free its own memory through this kernel
+  experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true; ...
+```
+
+`tools/qemu_boot_test.sh` pins the control-3b line, the heap self-test line's
+opening and its "both remaining blocks freed (1 and 1)" clause, the new
+`heap=true` on the checks line, and the 18-name/18-import load lines.
+
+**Measured.** `kernel32.dll` `.text` `0x210 -> 0x260` (three stubs appended last:
+`GetProcessHeap` at RVA `0x11ED`, `HeapAlloc` `0x1202`, `HeapFree` `0x122C`, so
+every earlier RVA is unchanged); the client's `.idata`/`.text` grew to import
+all three; kernel32 declares 18 exports; the client imports all 18 and raises
+18 refusals (the previous 13 plus double free, foreign handle, exceptions flag,
+oversize request and unissued free).
+
+**Two build defects this increment exposed, both fixed:**
+
+1. binutils 2.45's PE linker emits the synthesized `.idata` as READONLY, so the
+   loader correctly refused the client with `ImportSectionNotWritable` (2.42 set
+   the flag). `tools/patch_pe_idata.py` restores `IMAGE_SCN_MEM_WRITE` -- the
+   section the loader writes at load time SHOULD declare it -- and the build
+   runs it after the client link, so the artifact is correct on either ld. The
+   loader's rule was not loosened.
+2. The PIE fixture's RELRO premise ("a default `ld -pie` build always has one")
+   is true of a Linux-targeted ld and false of the generic `x86_64-elf` target
+   on a Windows host; `build.sh` now states `-z relro` explicitly instead of
+   inheriting a host-dependent default.
+
+**Limits.** One heap, one handle, a bump allocator with an eight-entry live-block
+table, first-fit reuse without splitting, no coalescing, no `HeapReAlloc`,
+`HeapSize`, `HeapValidate` or `HeapCreate`, no low-fragmentation-heap API, and
+no per-thread last error (still one cell per kernel, as v0.2 stated). The region
+is mapped by the boot proof rather than requested by the program, so there is no
+growable heap yet. `HEAP_GENERATE_EXCEPTIONS` is refused by design; a client
+that needs it needs the exception dispatcher this kernel does not have.
+**The whole chain on a non-Linux linker target.** Two host-dependent
+assumptions kept the real `tools/qemu_boot_test.sh` gate from reaching the
+Win32 proof on this Windows host, and both were layout assumptions rather
+than kernel behavior:
+
+1. The generic `x86_64-elf` ld does not emit PT_GNU_RELRO for `ld -shared`
+   by default, while four demos treat that region as their premise -- and
+   the loader's relocation pass ran only inside the RELRO grant window, so
+   a relro-less provider's GOT stayed zeroed and its own code faulted at
+   0x0. `build.sh` now states `-z relro` on every shared-object fixture
+   those demos load, and `elf::load` applies relocations for an object with
+   no RELRO region too (no grant/revoke needed: its segments are mapped
+   exactly as the file declared, and an unsatisfiable entry is a load
+   failure, not a silent zero slot).
+2. The demos pinned the slot offsets only a Linux-targeted linker produces
+   (0x2fe0/0x3008, 0x2fd8, 0x2fe8, 0x1016). They now locate slots through
+   `elf::find_symbol_slots` (symbol + relocation KIND, including
+   DT_JMPREL's JUMP_SLOT), read a slot's linker-baked initial value from the
+   FILE's own PT_LOAD bytes (`elf::read_file_u64_at_vaddr`), and take
+   `.got.plt` from DT_PLTGOT. On this host the dependent's measured layout
+   is RELRO 0x1000..0x2000, GLOB_DAT slots 0x1170/0x1178, flat slot 0x2008,
+   and JUMP_SLOT 0x2000 -- just outside the region, so lazy binding stays
+   possible.
+
+`tools/qemu_boot_test.sh` also assembles its ISO with `grub-mkimage` +
+`xorriso` when the host has no `grub-mkrescue` (the route `make_live_iso.sh`
+already used); `gate_env.sh` already classed that as a usable fallback. With
+these, the real gate runs on this host and reaches the Win32 proof
+(`heap=true`), `PASS`.
+
+**A direct pin on the relocation rule.** The RELRO-less relocation path is
+now checked on its own artifact, not only as a side effect of other demos'
+providers: `build.sh` links `prog_dyn.s` a second time WITHOUT `-z relro`
+(`userprog/userprog_dyn_norelro.elf`, verified to carry no PT_GNU_RELRO),
+and `elf_dyn_demo` loads it at 0x64000080000 with no resolver and checks
+all three kinds it carries -- GLOB_DAT, R_X86_64_64 and the symbol-less
+R_X86_64_RELATIVE. Every boot prints:
+
+  experimental elf-dyn-demo: the same .so linked WITHOUT -z relro loaded at
+  0x64000080000: GNU_RELRO outcome absent (None), GLOB_DAT slot
+  0x64000081380 == 0x640000813a0 and R_X86_64_64 slot 0x640000813a8 ==
+  0x640000813a0 (resolved dyn_value), RELATIVE slot 0x640000813b0 ==
+  0x640000813b8 (base + addend) -- OK, relocations are not gated on a
+  RELRO region
+
+and `tools/qemu_boot_test.sh` requires that line.
+
+**The matching negative control.** `build.sh` also links
+`userprog/prog_norelro_bad.s` WITHOUT `-z relro`: a relro-less object whose
+only dynamic relocation is a GLOB_DAT against a symbol it does not define.
+`elf_dyn_demo` offers it to `elf::load` with no resolver and requires the
+typed refusal -- a loader that skipped relocations whenever RELRO was absent
+(the old shape) would have returned success with the slot left zero. Every
+boot prints:
+
+  experimental elf-dyn-demo: the relro-less NEGATIVE CONTROL (one GLOB_DAT
+  against an undefined symbol, loaded with no resolver) was refused with
+  UndefinedSymbol -- OK, an unsatisfiable relocation inside a relro-less
+  object fails the load instead of leaving a zeroed slot
+
+and `tools/qemu_boot_test.sh` requires that line too.
+
+## The DEX string/type/class tables: what a class is called, and seven refusals (2026-11-25)
+
+The parser could describe a DEX file's SHAPE -- the header's section counts and a
+`map_list` that names itself -- but not read anything the file contained: every
+fixture had to have zero strings, zero types and zero classes for the proof to
+pass. This increment adds the three tables an app's identity lives in, and a
+fixture that actually has them.
+
+`userprog/classes_hello.dex` (294 bytes, sha256
+`1b1c2acf331ca7b688912b51e32fd366a5f93e917e2077553b62fa70917bf439`, regenerated
+byte-identically by `tools/make_dex_fixture.py`): three strings
+(`Lnyrqis/hello/Hello;`, `Ljava/lang/Object;`, `Hello.java`), two type ids, one
+class def (public, superclass type 1, source-file string 2), the required
+`map_list` with six entries, and correct Adler-32 + SHA-1. The generator writes
+the signature BEFORE the checksum because the checksum's range (`bytes[12..]`)
+contains the signature field; the first run computed them the other way round and
+produced a file whose checksum no reader would accept. That is the same order the
+kernel's `verify` checks, and it is why the fixture script asserts both fields
+before it writes.
+
+`dex::string` reads one `string_data_item`: a ULEB128 UTF-16 length (bounded to
+five bytes and to `u32`, with the accumulator in `u64` so an over-range value is
+detected rather than truncated), MUTF-8 bytes validated against the format's
+actual shapes (one-byte ASCII, the two-byte NUL, two-byte `C2..DF`, three-byte
+`E0..EF` including surrogates), a NUL terminator required inside the file, and
+the decoded code-unit count matched against the declared length.
+`type_descriptor` resolves a `type_ids` entry through the string pool (checking
+the string index before it uses it), `class_def` resolves a class's own type,
+superclass and source-file string (`NO_INDEX` is the only "none"), and
+`class_descriptor` requires the class's descriptor to be shaped like one
+(`L...;`).
+
+Every malformed-table shape is a permanent boot check on a copy of the real
+fixture with exactly one field broken, so a rejection cannot be explained by any
+other check. The first gate run caught that one of them was aimed at the wrong
+byte: overwriting the LAST string's terminator does not leave the string
+unterminated, because the scan runs on into the `map_list` and finds a NUL there
+(refusing with `StringLengthMismatch`, not `StringNotTerminated`). The control
+now truncates the file at the terminator, which is the case it claims to test.
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing):
+
+<!-- transcript-at: 2026-11-25 -- these lines were printed before the id tables were held to sorted order, so they read the old declaration order -->
+```
+  experimental dex-demo: class tables -- a 294 byte DEX with 3 string(s), 2 type(s), 1 class(es): string 0/1/2 answer "Lnyrqis/hello/Hello;"/"Ljava/lang/Object;"/"Hello.java", type 0/1 resolve them as descriptors, and class 0 is Lnyrqis/hello/Hello; (public, flags 0x1) extending Ljava/lang/Object; with source file Hello.java -- OK
+  experimental dex-demo: table refusals -- a string_data offset past EOF refused StringDataOutOfBounds, an over-long ULEB128 refused BadUleb128, a declared UTF-16 length of 19 for 20 units refused StringLengthMismatch, an unterminated string refused StringNotTerminated, a type index past the table refused TypeIndexOutOfBounds, a class index past the table refused ClassIndexOutOfBounds, and a class descriptor that does not start with L refused BadTypeDescriptor -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK -- OK
+```
+
+The gate pins those three lines. **Scope is unchanged and stated rather than
+implied:** these are the tables' CONTENTS. There is still no `class_data`, no
+proto/field/method table, no annotation, no APK (ZIP) unwrapping and no
+bytecode execution of any kind -- each of those is the next table, not a hidden
+part of these.
+
+## The Win32 API surface v1.2: HeapSize and HeapReAlloc -- a CRT's realloc (2026-11-25)
+
+The heap could allocate and free, but a C runtime's `realloc` had no path: a
+program could not ask how large a block was, nor change one's size while keeping
+its bytes. kernel32's 19th and 20th exports close that gap, and the interesting
+part is not the two stubs but what the allocator honestly does.
+
+- `HeapSize(hHeap, dwFlags, lpMem)` answers the BLOCK's size, not the requested
+  size. This allocator rounds to 16 bytes and does not split a reused block, so
+  the answer can be larger than the request that produced it -- Windows
+  documents the same ("may be larger than requested"). A freed or never-issued
+  address is `ERROR_INVALID_ADDRESS`, by the same evidence rule `HeapFree`
+  applies: a returned block is no longer a block.
+- `HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes)` has the two shapes Windows has.
+  A request that fits the block answers the SAME pointer (no split, no move);
+  a request that needs more takes a new block (a freed one that fits, else the
+  bump pointer), copies the old block's bytes, frees the old block, and -- with
+  `HEAP_ZERO_MEMORY` -- clears the bytes beyond it, the part the caller has
+  never seen. `HEAP_REALLOC_IN_PLACE_ONLY` refuses the move instead of making
+  it, which is the one thing that flag exists to prevent, and reports
+  `ERROR_NOT_ENOUGH_MEMORY`. `HEAP_GENERATE_EXCEPTIONS` stays refused for the
+  same reason `HeapAlloc` refuses it. The shared `heap_take`/`heap_live_block`
+  helpers keep `HeapAlloc`, `HeapReAlloc` and `HeapSize` from drifting apart
+  about the block table and the region.
+
+**A wrong expectation the gate caught, and why the allocator was right.** The
+first ring-3 proof asked for 48 bytes from a 32-byte block and asserted the new
+block's `HeapSize` was 48. It is 128: the reallocation reused a freed 128-byte
+block left by the kernel-side control, and a reused block keeps its own size --
+the allocator's stated no-split limit. The transcript's prose said "answered 48"
+while the boolean was false, so the checks line read `realloc=false` and the gate
+failed on the needle. The fix was to the EXPECTATION and the prose, not to the
+allocator: the client now asserts 128, and the line says why. This is the
+failure mode the checks-line boolean exists to expose.
+
+**Verified from both sides in the same boot.** Kernel-side control 3c checks the
+region, the copy and the refusal without ring 3; the ring-3 client repeats the
+sequence with its own addresses, writes a byte through the old block and reads it
+back through the new one, proves a shrink answers the same pointer, and asks for
+every refusal shape.
+
+```
+  experimental win32-demo: negative control 3c -- a 64-byte block's HeapSize answered 64, HeapReAlloc(128) moved it and kept the byte written through it, the new block's HeapSize answered 128, an in-place-only grow was refused as HeapExhausted with ERROR_NOT_ENOUGH_MEMORY (8) leaving the block at 128, and HeapSize of the moved-from address was refused as HeapBlockNotLive -- OK, size and reallocation are the heap's own bookkeeping
+  experimental win32-demo: the heap's size and reallocation -- HeapSize of the live 32-byte block answered 32 (1); the client wrote 0x5a through it and HeapReAlloc(48) answered a DIFFERENT block 0x4d0000100060 with the byte kept (1), whose HeapSize answered the REUSED block's own size 128 rather than 48, the stated no-split limit (1); a shrink to 16 answered the same pointer (1); an in-place-only grow to 4096 answered 0x0 with ERROR_NOT_ENOUGH_MEMORY (8), HEAP_GENERATE_EXCEPTIONS answered 0x0 with ERROR_INVALID_PARAMETER (87), and HeapSize of the moved-from block answered 0x0 with ERROR_INVALID_ADDRESS (487) -- OK, a CRT's malloc/realloc/free triple now runs through this kernel
+  experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true realloc=true; ...
+```
+
+`tools/qemu_boot_test.sh` pins the control-3c line, the heap line's new clauses,
+`realloc=true`, and the 20-name/20-import load lines; the client's run raises 21
+refusals (the previous 18 plus the in-place grow, the exceptions flag and the
+moved-from `HeapSize`).
+
+**Measured.** `kernel32.dll` `.text` `0x260 -> 0x2c0` (two stubs appended last:
+`HeapSize` at RVA `0x1256`, `HeapReAlloc` at `0x1280`, so every earlier RVA is
+unchanged); `.edata` `0x1fb` with 20 names; client `.text` `0xef0`, `.idata`
+`0x31c`, 20 imports, `SizeOfImage 0x4000` and ImageBase unchanged;
+`build.sh` pins the new `.text` window in both linker layouts.
+
+**Limits, unchanged and extended by one.** One heap, one handle, a bump allocator
+with an eight-entry live-block table, first-fit reuse WITHOUT splitting or
+coalescing (so a reused block keeps its size and a shrink does not release
+anything), no `HeapCreate`/`HeapValidate`/`HeapSize` for a foreign heap, no
+growable heap, and a single process-wide last-error cell. `HeapReAlloc`'s grow
+path copies and frees rather than extending in place -- which is why
+`HEAP_REALLOC_IN_PLACE_ONLY` is a real refusal here instead of a promise.
+
+## The DEX method tables: proto_ids, method_ids and class_data (2026-11-25)
+
+The parser could name a class but not read what it declares: `class_data_off`
+was reported as a number and nothing followed it, so every method in an app was
+invisible. This increment resolves the three tables a method lives in, which is
+the first point at which the parser answers a signature.
+
+**The fixture.** `userprog/classes_methods.dex` (436 bytes, sha256
+`29841a535c4d9d7a7877dc4e1b1b49aa5a2bc1d60cd4af0d1f4bdc1a9bab6491`,
+checksum `0xc1c23458`, SHA-1
+`132dd01e43b68ba6078377d26634746ce856833d`,
+regenerated byte-identically by `tools/make_dex_fixture.py`): seven strings,
+four types, one `proto_id`, one `method_id`, one class, a `type_list` and a
+`class_data`. The class is still `Lnyrqis/hello/Hello;` and now declares
+`main([Ljava/lang/String;)V` as `ACC_PUBLIC|ACC_STATIC|ACC_NATIVE` (0x109) --
+native so that `code_off == 0` is a CORRECT file rather than a malformed one,
+since this increment is about signatures and there is no `code_item` parser yet.
+The map_list grew to ten entries, each asserted to start at a 4-byte-aligned
+offset before the file is written.
+
+**What each resolver proves, not just reads.**
+
+- `proto_id` resolves the shorty string, the return type and the parameter list,
+  and then checks the three against each other: the shorty must have exactly one
+  character per return value plus one per parameter (`ShortyLengthMismatch`), and
+  every character must be a shorty descriptor (`BadShortyDescriptor`). A proto
+  whose string and type list disagree is refused rather than reported, which is
+  the difference between copying three indices and proving a signature.
+- `method_id` reads the record at its real widths -- `u2 class_idx`, `u2
+  proto_idx`, `u4 name_idx` -- and resolves all three: the declaring class's
+  descriptor, the proto, and the name. Reading it as three `u32`s (the first
+  version of the fixture generator did) is off by four bytes and is the mistake
+  this width-by-width read exists to make impossible.
+- `type_list` bounds the declared size against the file BEFORE allocating, then
+  resolves every entry through `type_descriptor`.
+- `class_data` parses the four ULEB128 counts in the format's order (static
+  fields, instance fields, direct methods, virtual methods) and then checks each
+  group's count against the bytes actually left -- two per member minimum --
+  before allocating, refusing `ClassDataTruncated` rather than trusting a count
+  it cannot fill. Method indices are resolved through `method_id`; field indices
+  are range-checked against `field_ids_size` (`FieldIndexOutOfBounds`) but NOT
+  name-resolved, because `field_ids` is still absent and this module says so.
+
+**Nine malformed method-table shapes are permanent boot controls**, each on a
+copy of the real fixture with exactly one field broken. The gate's first run of
+this increment caught a real mislabel rather than a code defect: the fixture
+declared its parameter as `Ljava/lang/String;` while the proof (and the gate
+needle) claimed `[Ljava/lang/String;`, so the composed signature came out
+`main(Ljava/lang/String;)V` and the line said FAILED. The fixture now declares
+the array descriptor and the signature is `main([Ljava/lang/String;)V`. That is
+the checks-line boolean doing its job: the prose read plausibly either way.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-25 -- the self-test list grew when the id-table ordering rules landed -->
+```
+  experimental dex-demo: method tables -- a 436 byte DEX with 1 proto(s) and 1 method(s): proto 0's shorty "VL" matches return type V and 1 parameter [Ljava/lang/String;, method 0 is main on Lnyrqis/hello/Hello; with signature main([Ljava/lang/String;)V (flags 0x109, ACC_PUBLIC|ACC_STATIC|ACC_NATIVE), listed in class_data with 0 static / 0 instance field(s) and 1 direct / 0 virtual method(s) -- OK
+  experimental dex-demo: method refusals -- a proto index past the table refused ProtoIndexOutOfBounds, a method index past the table refused MethodIndexOutOfBounds, a class_data offset past EOF refused ClassDataOutOfBounds, a class_data whose counts overrun the file refused ClassDataTruncated, a parameter list offset past EOF refused TypeListOutOfBounds, a parameter type past the type table refused TypeIndexOutOfBounds, a shorty disagreeing with its parameter count refused ShortyLengthMismatch, a class_data field index past field_ids refused FieldIndexOutOfBounds, and a class_data method index past method_ids refused MethodIndexOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK -- OK
+```
+
+`tools/qemu_boot_test.sh` pins that line's fixture size, shorty clause, composed
+signature and flags, three of the refusal clauses, and the self-test line's new
+tail, so a regression in any of them fails the gate instead of passing quietly.
+
+**Then absent, and named:** `field_ids` names and `code_item` -- both added the
+next day (below). Annotations, encoded arrays, static values and the string
+pool's de-duplication rules remain absent, and the MEANING of a code_item's
+words is still out of scope: `class_data` answers WHICH methods exist and what
+they look like, not what they do.
+
+## The Win32 file cursor: GetFileSize and SetFilePointer (2026-11-26)
+
+The read-only volume could stream a file but could not say how long it was or let
+a program choose where to read. Two exports close both gaps, and neither invents
+state: `GetFileSize(hFile, lpFileSizeHigh)` answers the byte count of the volume
+entry the handle is open on (writing the optional high dword, because a caller
+that passed a pointer reads it), and `SetFilePointer(hFile, lDistanceToMove,
+lpDistanceToMoveHigh, dwMoveMethod)` moves the VERY cursor `ReadFile` advances --
+by a signed distance from the file's start, the current position, or its end --
+and answers where it now is.
+
+The signed distance is the part a hand-written reader gets wrong first.
+`lDistanceToMove` is a `LONG`, so with `lpDistanceToMoveHigh == NULL` the low
+dword is read as an `i32` before widening; read as unsigned, `-4` from `FILE_END`
+would seek to 4294967292 instead of four bytes back. With a pointer, the two
+halves are reassembled as a signed 64-bit value and the new high dword is written
+back on success. The volume owns the arithmetic in `i128`, refuses a result
+before the first byte with `NegativeSeek` (Windows' `ERROR_NEGATIVE_SEEK`) and
+leaves the cursor UNTOUCHED, and allows a position past the end, where the next
+read answers zero bytes. That last case closed a latent panic in `read`, which
+used to slice `data[start..]` and would have faulted for `start > len`.
+
+What makes it a proof rather than two more arms is that the client's reads
+change with the cursor. `tools/qemu_boot_test.sh` pins:
+
+```
+  experimental win32-demo: resolved 22 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (CloseHandle, CreateFileA, ExitProcess, FreeLibrary, GetCommandLineA, GetFileSize, GetLastError, GetModuleFileNameA, GetModuleHandleA, GetProcAddress, GetProcessHeap, GetStdHandle, GetTickCount, HeapAlloc, HeapFree, HeapReAlloc, HeapSize, LoadLibraryA, ReadFile, SetFilePointer, SetLastError, WriteFile), every slot reading back its export address -- OK
+  experimental win32-demo: a file's size and cursor -- GetFileSize(hello.txt) answered 33 byte(s) with the high dword written as 0 (true), SetFilePointer(3, FILE_BEGIN) answered 3 and the read there answered 4 byte(s) reading "lo f" (true), a zero move from FILE_CURRENT answered 7 -- where the read left it (true), a MOVE OF -4 FROM FILE_END answered 29 and the read there answered "me..." (true), a seek to -100 answered 0xffffffff with ERROR_NEGATIVE_SEEK (131) leaving the cursor at 33 (true), an unknown move method answered 0xffffffff with ERROR_INVALID_PARAMETER (87), and GetFileSize of the console handle answered 0xffffffff with ERROR_INVALID_HANDLE (6) -- OK, a program can ask a file how big it is and read from a position it chose
+  experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true realloc=true cursor=true; ...
+```
+
+The three seek shapes are deliberately different questions: `FILE_BEGIN` places
+the cursor absolutely, `FILE_CURRENT` with a zero distance reads back where the
+PRECEDING READ left it (7), and `FILE_END` with `-4` counts backwards from the
+length -- so a cursor that only pretended to move changes what the program sees.
+The two failure shapes are Windows': a negative result is a VALUE
+(`INVALID_SET_FILE_POINTER`, `0xffffffff`) plus `ERROR_NEGATIVE_SEEK`, with the
+cursor still at 33, while a move method this volume does not implement is a
+typed refusal (`ERROR_INVALID_PARAMETER`) and `GetFileSize` of the console
+handle is refused as `ERROR_INVALID_HANDLE`. `EXPECTED_REFUSALS` therefore rose
+from 21 to 23, and every refusal still asserts the code it maps to.
+
+Three things the boot caught, each fixed at cause:
+
+- The existing "index 20 is not an export" control became false the moment
+  `GetFileSize` was the 21st export. The control now derives the index from
+  `EXPECTED_EXPORTS.len()`, so the next appended stub cannot make it wrong
+  again -- the same class of drift the gate has caught before.
+- `win32_console.exe`'s `SizeOfImage` grew from `0x4000` to `0x6000` (two
+  imports and their call sites), so `build.sh`'s pin and the demo's
+  `APP_IMAGE_SIZE` moved with it.
+- The import listing in the transcript was HARD-CODED in usage order, while the
+  client's `.idata` is alphabetical. Nothing compared the two, so the line was
+  quietly wrong. It is now built from the import walk itself, and the mismatch
+  showed up immediately (the gate's needle refused the old order).
+
+Stated limits: a successful seek to exactly `0xFFFFFFFF` is indistinguishable
+from the failure sentinel -- on Windows too, which is why `SetFilePointer` is
+always followed by a `GetLastError` check; this volume's files are far too small
+to reach it. `dwShareMode`, the security attributes, the flags/template of
+`CreateFileA` and `lpOverlapped` remain as stated before: accepted-and-ignored
+or refused, never pretended.
+
+## The DEX field and code tables: field_ids, code_item, and the deltas that make them reachable (2026-11-26)
+
+The method tables answered signatures but not FIELDS, and had no way to reach a
+method's body. This increment adds `field_id` (declaring class, type, name) and
+`code_item` (the register frame and the raw 16-bit code units), and in doing so
+fixes two format rules the earlier fixture was too small to expose:
+
+- **`class_data` indices are DELTAS.** Each `field_idx_diff`/`method_idx_diff` is
+  a delta from the previous entry in the SAME list, and every list restarts from
+  its own. `class_members` now accumulates them (saturating, so an overflow
+  lands outside the table and is refused) and reports ABSOLUTE indices. A
+  reader that treated a delta as an index is right only while the deltas are 0
+  or 1; a reader that forgot to reset between lists adds one list's last index
+  to the next list's first delta -- both produce plausible numbers, which is why
+  the new fixture has three members per group and an instance field whose delta
+  is 2 (the static list ends at 1, so a non-resetting reader computes 3 and is
+  refused).
+- **An `encoded_method` is THREE ULEB128s** -- `method_idx_diff`,
+  `access_flags`, `code_off` -- while an `encoded_field` is two. The earlier
+  fixture wrote two per method, which parsed only because nothing followed it.
+  The reader now takes all three, refuses a method whose flags and `code_off`
+  disagree (`MethodCodeMismatch`: a native or abstract method must have no body,
+  and an ordinary method must have one -- checked in BOTH directions), and parses
+  every non-zero `code_off` immediately so an entry cannot carry a body nothing
+  validated.
+
+A fourth real fixture, `userprog/classes_fields.dex` (604 bytes, sha256
+`f383404edfffd3d8ab44c2a61a1a7a9cfbd7b440f5899dccb44ba75713340def`, built
+deterministically by `tools/make_dex_fixture.py`), declares three fields
+(`COUNT:I`, `DEPTH:I` static; `name:Ljava/lang/String;` instance), three direct
+methods (`size()I` and `run()V` with real `code_item`s, `make()V` native with
+`code_off` 0), and two code items whose words are hand-checkable: `0x0012` is
+`const/4 v0, #0` and `0x000f`/`0x000e` are `return v0`/`return-void`. The older
+`classes_methods.dex` is unchanged byte for byte (its added `code_off` zero
+replaced padding the map already needed), and `classes_hello.dex` keeps its
+pinned digest.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-26 -- the member-refusals sentence and the self-test list grew with the 2026-11-28 duplicate rules -->
+```
+  experimental dex-demo: field and code tables -- a 604 byte DEX with 3 field(s), 3 method(s) and 2 code_item(s): field 2 composes to Lnyrqis/hello/Fields;.name:Ljava/lang/String;, class_data answers static field indices [0, 1], instance [2] (its own delta, not the static list's accumulator) and direct method indices [0, 1, 2], size()I carries a 2-word code_item at 0x194 reading [0x0012, 0x000f] (const/4 v0, #0; return v0) and run()V one at 0x1a8 writing and returning void, while make()V is ACC_NATIVE with code_off 0 -- OK
+  experimental dex-demo: member refusals -- a field index past field_ids refused FieldIndexOutOfBounds, a static delta landing past it refused FieldIndexOutOfBounds, a native method carrying a non-zero code_off refused MethodCodeMismatch before the offset was resolved, an ordinary method with none refused MethodCodeMismatch, an ABSTRACT method carrying one refused MethodCodeMismatch (while a native method without one is accepted OK), a code_off past EOF refused CodeItemOutOfBounds, a method delta landing past method_ids refused MethodIndexOutOfBounds, a code_item whose words run past EOF refused CodeItemTruncated, one whose ins_size exceeds its registers refused CodeItemRegisterMismatch, an entry that stops before its code_off refused ClassDataTruncated, a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule, and code_item(0) refused CodeItemOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK -- OK
+```
+
+The gate caught the ordering consequence of the new flag rule: the older control
+`method_index_past` corrupts an INDEX and leaves the flags alone, so with
+"flags and code_off disagree" checked first it answered `MethodCodeMismatch`
+instead of `MethodIndexOutOfBounds`. The index is the more fundamental question
+-- an entry that names no method is malformed whatever its flags say -- so
+`method_id` is now resolved BEFORE the flags/code rule, and the old control
+passes again for the reason it names.
+
+**The controls now state their own width.** `fields_class_data` returns
+`Option<Vec<u8>>`: it refuses an encoding that grew past the fixture's 22-byte
+`class_data` span and otherwise pads to exactly that length, and
+`with_class_data` refuses any replacement that is not exactly the span. Before
+this, the splice cut a longer encoding with `min()` and padded a shorter one, so
+a control whose variant did not fit was still tested -- against a file that was
+malformed for a second, unstated reason. Two of them were in that state: "a
+native method carrying a code_item" and its `ACC_ABSTRACT` twin each put a
+two-byte body offset on top of two-byte flags and a one-byte delta, which is 23
+bytes, and both were running on a 22-byte cut. They now carry a one-byte
+non-zero `code_off` (1): the same rule, at the fixture's own width, and it pins
+the ORDER of that rule -- offset 1 is inside the file but is not a `code_item`,
+so a reader that resolved the offset before the flags would answer
+`CodeItemTruncated` instead of `MethodCodeMismatch`. The span rule is itself a
+boot control (a replacement one byte short, one byte long, or an encoding grown
+past the span is refused), and a clause that does not refuse now prints "NOT
+refused" rather than "ACCEPTED", since with the span rule in place "the file
+was never built" and "the parser took it" are both `false` and the word must not
+claim the second.
+
+The gate caught exactly the state this rule exists to make audible: the first
+run with it printed "a native method carrying a code_item NOT refused" and
+FAILED the line (and the DEX self-test with it), before either control had been
+re-expressed at the right width.
+
+**Still absent, and named:** the MEANING of the code units `code_item` returns
+(decoding, verification and execution are an interpreter or an AOT compiler -- a
+different undertaking, not a table this module forgot), annotations, encoded
+arrays, static values, and the string pool's de-duplication rules. `class_data`
+and `code_item` answer what a method's body IS, not what it does.
+
+## The DEX annotations tables and encoded arrays: two item families, one header byte (2026-11-26)
+
+A `class_def_item` names two more item families beyond its member table, and both
+were still at zero in every fixture: `annotations_off` and `static_values_off`.
+They are now resolved.
+
+**The annotation tables are three levels deep, and the parser reads all of them.**
+`class_def.annotations_off` names an `annotations_directory_item` -- a
+`class_annotations_off` plus three counts (fields, methods, parameters) and then
+that many `(member_idx, annotations_off)` rows. Each of those names an
+`annotation_set_item` (a count plus item offsets), and each of THOSE names an
+`annotation_item`: a visibility byte plus an `encoded_annotation` (type index,
+element count, then `(name_idx, encoded_value)` pairs). `annotations_directory`
+returns the annotations themselves, so no caller ever holds an offset it must
+remember to resolve; along the way the visibility byte is checked against the
+format's three values (BUILD/RUNTIME/SYSTEM), the annotation's type index through
+`type_ids`, every element name through the string pool, and a field row's index
+through `field_ids` and a method or parameter row's through `method_ids` -- so a
+directory cannot annotate a member the file's own tables do not have.
+
+**`encoded_array_item` is a count plus `encoded_value`s, and every value form the
+format defines is decoded**: `byte`, `short`, `char`, `int`, `long`, `float`,
+`double`, `method_type`, `method_handle`, `string`, `type`, `field`, `method`,
+`enum`, `array`, `annotation`, `null` and `boolean`. The index forms are resolved
+through the table they name before the value is returned. Two are deliberately
+raw: floats keep their bit pattern (a parser has no business rounding a value it
+only validates, and it keeps `Eq`), and `method_handle` keeps its index because
+this module has no method-handle table to check it against.
+
+**The byte that matters is the value header**, which packs the value type in its
+low five bits and `width - 1` in its top three -- and the width is what says how
+many bytes to read, so it is checked against the type's own maximum before it is
+used. Two types do not follow `width - 1`, and both are stated in their own
+match arms: `byte` is fixed at one byte, and `VALUE_BOOLEAN`'s header field IS
+its byte count (0 = false, 1 = a byte holding true).
+
+**Nesting is inline, so depth is a property of the bytes.** A `VALUE_ARRAY`'s
+value is an `encoded_array` written in place, not an offset, so a reader that
+recursed without a bound could be driven off its stack by a small file. The
+format states no limit; this parser states its own (`MAX_ENCODED_VALUE_DEPTH = 8`)
+and refuses past it, the same kind of decision as refusing a ULEB128 longer than
+five bytes.
+
+A fifth real fixture, `userprog/classes_annotations.dex` (744 bytes, sha256
+`13dd4b450d6902c4af7614a5dbd8de6abaefbf0abbf182e3174dfde8274c8cf9`, built
+deterministically by `tools/make_dex_fixture.py`), carries one class whose
+annotation is `VISIBILITY_RUNTIME` on `Lnyrqis/hello/Marker;` with three elements
+-- `count` = 7 (an `int`), `name` = `"hello"` (a `string`), and `flags` =
+`[true, false, ["hello"]]` (two levels of nested array) -- plus one annotation
+each on a field (BUILD), a method (SYSTEM) and that method's parameters
+(RUNTIME), and a `static_values` array giving the class's two static fields their
+initial values (`SEED` = 1000, stored as a TWO-byte `VALUE_INT`, and `label` =
+`"hello"`). Its four annotation sets and four annotation items are laid out
+contiguously, because a `map_list` names ONE offset and a count per item type --
+interleaving them would make the file non-conformant in a way the map check does
+not catch. The four earlier fixtures regenerate byte for byte.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-26 -- this run printed the 724-byte annotations fixture; the 2026-11-27 section below quotes the 744-byte one -->
+```
+  experimental dex-demo: annotation tables -- a 724 byte DEX whose class Lnyrqis/hello/Annotated; names an annotations directory with 1 class, 1 field, 1 method and 1 parameter row(s): its class annotation is VISIBILITY_RUNTIME on Lnyrqis/hello/Marker; with elements count=7 (an int), name="hello" (a string) and flags=[true, false, ["hello"]] (nested arrays two deep), its field/method/parameter rows resolve to a BUILD item, a SYSTEM item and a RUNTIME item on member 0, and its static_values encoded array reads SEED=1000 -- the two-byte VALUE_INT whose width field a reader that ignored it would have read as 232 -- then label="hello"; classes_fields.dex, whose class names no directory and no static values, answers None and an empty array -- OK
+  experimental dex-demo: annotation refusals -- a class_def annotations_off past EOF refused AnnotationsDirectoryOutOfBounds, a directory whose field count overruns the file refused AnnotationsDirectoryTruncated, a class_annotations_off past EOF refused AnnotationSetOutOfBounds, a set asked at offset zero refused AnnotationSetOutOfBounds, a set whose size overruns the file refused AnnotationSetTruncated, an annotation item past EOF refused AnnotationItemOutOfBounds, a visibility byte of 3 refused BadAnnotationVisibility, a value type 0x07 refused BadEncodedValueType, an int value claiming seven bytes refused BadEncodedValueArg, an annotation type index past type_ids refused TypeIndexOutOfBounds, a string value naming string 127 refused StringIndexOutOfBounds, a directory row naming field 5 refused FieldIndexOutOfBounds, a static_values_off past EOF refused EncodedArrayOutOfBounds, an array whose count overruns the file refused EncodedArrayTruncated, and arrays nested nine deep refused EncodedValueTooDeep -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK -- OK
+```
+
+**What the first run caught, and why it is recorded here.** The increment's first
+boot printed `annotation tables -- ... -- FAILED` and `3` clauses of the refusal
+line as `ACCEPTED`, and the kernel panicked on the failing self-test. One real
+parser bug and two mis-built controls were behind it:
+
+- The `VALUE_BOOLEAN` arm read `width + 1` bytes instead of `width`, so a
+  `[true, false, ...]` array consumed the NEXT value's header as a payload byte
+  and then hit `0x05` -- an undefined type -- a few bytes later. The refusal that
+  fired was `BadEncodedValueType`, naming the wrong table entirely. Fixed by
+  reading `width` bytes for booleans, which is the format's own rule, and stated
+  in the module doc as the exception it is.
+- "an array whose count overruns the file" claimed 64 values where 551 bytes were
+  left. A count of 64 is one the file CAN hold, so the parse went on and failed
+  later for a different reason. The control now claims 639 (`0xff 0x04`) against
+  those 551 bytes.
+- "arrays nested nine deep" was passed offset 0, and `encoded_array(0)` is the
+  format's "no static values" -- it answers an empty array. The control was
+  measuring the absent case. It now reads at offset 1 behind a pad byte.
+
+Because a boot is the expensive way to find that out, the parser was also built
+against a host harness (`nykernel-package/target/dexhost`, a throwaway binary that
+`#[path]`-includes the same `src/experimental/dex.rs` and stubs the two crypto
+calls), which reproduced all three failures in seconds and then confirmed all 21
+positive and control cases before the next boot. It is in a gitignored `target/`
+directory and is not part of the build.
+
+**Still absent, and named:** an annotation's MEANING (a `VALUE_ENUM`'s field is
+resolved as a field, not proven to be an enum constant; `VALUE_METHOD_HANDLE` is
+carried raw for want of a method-handle table; a parameter annotation's element
+count is not compared to a proto's parameter list) and the string pool's
+de-duplication rules.
+
+*Superseded in part by the 2026-11-27 increment below: `VALUE_METHOD_HANDLE` now
+resolves through the method-handle table, the parameter row goes through an
+`annotation_set_ref_list`, and the annotations fixture is 744 bytes. The
+transcript above is the run it was taken from.*
+
+## The DEX map as a table of contents, and the three sections only it names (2026-11-27)
+
+`parse` used to walk the `map_list` only to find its own entry. The map is now
+read as DATA -- a `map_list` resolver returning typed `MapEntry`s -- and that
+reading is what makes three of the format's sections reachable at all:
+`call_site_ids` and `method_handles` have no header field (they arrived in
+version 038), and a parameter row's `annotation_set_ref_list` is a section in
+its own right.
+
+**Every entry is checked against the file, not just counted.** A type outside
+the format's twenty (`UnknownMapItemType`); offsets that do not strictly
+increase (`MapNotSorted`); a fixed-size section whose `size * item size` runs
+past EOF (`MapSectionOutOfBounds`); a `header_item` entry other than one item at
+offset zero, a `map_list` entry other than this one, or a header-declared table
+described at another offset or with another count (`MapSectionMismatch`); and a
+map that stops describing itself (`NoMapListEntry`). The formula in the format's
+"Item Size In Bytes" column is the extent of ONE list of `size` entries, so it
+is used ONLY for the nine fixed-size id tables; for the list-shaped data items
+(`type_list`, both annotation-set forms, `map_list`) a map entry counts ITEMS,
+and a section of four one-entry sets is legal -- applying the formula there
+would refuse a conformant file.
+
+**The two map-only id tables now resolve.** `method_handle_item` is
+`(handle_type, unused, field_or_method_id, unused)`, and the type is the rule:
+0x00..=0x03 are field accessors and 0x04..=0x08 method invokers, so the id is
+resolved through `field_ids` or `method_ids` accordingly. `call_site_id_item`
+names an `encoded_array_item`, which must be the three-element definition the
+format gives -- `(method handle, method name, method type)` -- and each element
+is resolved by the existing value reader, which means `VALUE_METHOD_HANDLE` is
+no longer carried raw: it now resolves through the method-handle table.
+
+**The parameter row was a level short.** `annotations_directory` read a
+parameter row's `annotations_off` as an `annotation_set_item`; the format says
+it names an `annotation_set_ref_list` -- one annotation SET per parameter -- so
+the row is now resolved through that level and the answer is
+`AnnotatedParameter { member_idx, parameter_sets }`. A control pins the
+difference: pointing the row at zero is refused as
+`AnnotationSetRefListOutOfBounds`, where the old reading would have answered
+`AnnotationSetOutOfBounds`.
+
+**`debug_info_item` has no length; it has a state machine.** The reader walks
+the header (`line_start`, `parameters_size`, `uleb128p1` parameter names) and
+then the bytecode to `DBG_END_SEQUENCE`, reading each operand at its own width
+(ULEB128, SLEB128, `uleb128p1`), resolving every string and type index,
+refusing the undefined opcodes 0x05..=0x08, and producing the positions the
+special opcodes emit and the locals `DBG_START_LOCAL` introduces. A sequence
+that stops before its terminator is `DebugInfoTruncated`, not a short listing --
+and an operand that is present but encoded over-long is `BadUleb128`, because
+there the bytes are there and the encoding is what is wrong (see the note at the
+end of this section).
+
+A sixth real fixture, `userprog/classes_map.dex` (748 bytes, sha256
+`efcb355a44b1ceffe53e928dfc724d096f5ec013460b199b0ce552797886b073`), carries all
+of it: `Lnyrqis/hello/Mapped;` with a static int `SEED` and one method
+`run(int)V`, two method handles (a `STATIC_GET` of FIELD 0 and an `INVOKE_STATIC`
+of METHOD 0), one call site `[handle 1, "handler", proto 0]`, a parameter row
+through a one-entry ref list to a RUNTIME `Tag` annotation with `note = 5`, and
+a `debug_info_item` stating line 1, the parameter `count`, positions (0,1) and
+(1,2) and one local. Its map lists 20 entries in ascending offset order and is
+compared entry by entry in the boot.
+
+The minimal fixture was rebuilt to be conformant and reproducible: the
+hand-built 128-byte `classes.dex` listed only its `map_list`, but the format
+requires every DEX's map to describe its `header_item`, so the new map check
+would have refused the repository's own smallest file. It is now written by
+`tools/make_dex_fixture.py` as 140 bytes with `[header_item, map_list]` (and the
+positive proof expects the two entries). The annotations fixture grew from 724
+to 744 bytes for the parameter ref list and its item offsets moved; its earlier
+transcript above is the run it was taken from.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-27 -- the map-refusals sentence and the self-test list grew after this run -->
+```
+  experimental dex-demo: annotation tables -- a 744 byte DEX whose class Lnyrqis/hello/Annotated; names an annotations directory with 1 class, 1 field, 1 method and 1 parameter row(s): its class annotation is VISIBILITY_RUNTIME on Lnyrqis/hello/Marker; with elements count=7 (an int), name="hello" (a string) and flags=[true, false, ["hello"]] (nested arrays two deep), its field/method/parameter rows resolve to a BUILD item, a SYSTEM item and a RUNTIME item on member 0, and its static_values encoded array reads SEED=1000 -- the two-byte VALUE_INT whose width field a reader that ignored it would have read as 232 -- then label="hello"; classes_fields.dex, whose class names no directory and no static values, answers None and an empty array -- OK
+  experimental dex-demo: map sections -- a 748 byte DEX whose map lists 20 entries in ascending offset order (header, the six header-declared tables, call_site_ids at 0xf4, method_handles at 0xf8, string_data, type_list, class_data, code_item, debug_info at 0x1b0, encoded_array, annotation_set_ref_list at 0x1c8, annotation_set, annotation_item, annotations_directory, map): handle 0 is a STATIC_GET of field 0 and handle 1 an INVOKE_STATIC of method 0, call site 0 reads the three-element array [handle 1, "handler", proto 0], the parameter row resolves through one ref-list entry to a RUNTIME Lnyrqis/hello/Tag; with note=5, and the debug_info item states line 1, one parameter "count", positions (0,1) and (1,2), and one local -- the class fixture's six-entry map reads back too -- OK
+  experimental dex-demo: map refusals -- a map item type 0x0009 refused UnknownMapItemType, an entry stepping back to offset 0 refused MapNotSorted, a method_handles section claiming 8192 items past EOF refused MapSectionOutOfBounds, a string_ids count of 12 against the header's 13 refused MapSectionMismatch, a header_item of two items refused MapSectionMismatch, a map_list entry of size 2 refused MapSectionMismatch, a map whose entry is retagged so it no longer describes itself refused NoMapListEntry, a file with NO method_handles asked for one refused MethodHandleSectionMissing, handle index 2 past a two-handle section refused MethodHandleIndexOutOfBounds, handle type 0x09 refused BadMethodHandleType, a file with NO call_site_ids asked for one refused CallSiteSectionMissing, call-site index 1 refused CallSiteIndexOutOfBounds, a call site whose array holds two values refused BadCallSiteShape, a ref list past EOF refused AnnotationSetRefListOutOfBounds, one asked at zero refused AnnotationSetRefListOutOfBounds, one whose size overruns the file refused AnnotationSetRefListTruncated, one naming a set past EOF refused AnnotationSetOutOfBounds, a directory parameter row naming zero instead of a list refused AnnotationSetRefListOutOfBounds, a debug_info past EOF refused DebugInfoOutOfBounds, one asked at zero refused DebugInfoOutOfBounds, an undefined debug opcode 0x05 refused BadDebugInfoOpcode, a debug item cut before its parameter name refused DebugInfoTruncated, and one naming string 126 refused StringIndexOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
+```
+
+**What the fixture work caught before the boot.** The host harness
+(`nykernel-package/target/dexhost`, gitignored, which `#[path]`-includes the real
+`dex.rs` AND `dex_demo.rs` with only Adler-32/SHA-1 implemented locally) ran the
+whole demo in seconds. Two mistakes were found there rather than in QEMU: the
+map fixture's `debug_info_item` first sat at an unaligned offset, which failed
+the generator's own 4-alignment assertion for every map entry (real DEX files
+put debug info wherever it lands, but the fixture keeps sections word-aligned so
+a control's patch is a word); and the minimal fixture's map had to grow its
+`header_item` entry before the new check could accept it, which is the check
+working rather than a workaround.
+
+**Still absent, and named:** ART's private `hiddenapi_class_data_item` is
+recognised as a known map entry and left unread -- its layout is outside the
+public `dex-format` document, so guessing it would be worse than naming it; the
+MEANING of the emitted positions and of annotations is still not checked; and
+the string pool's de-duplication rules remain unread.
+
+**A truncated `debug_info_item` and an over-long one are different answers.**
+The item's operand readers mapped EVERY `read_uleb128`/`read_sleb128` failure
+to `DebugInfoTruncated`, so five continuation bytes in a row -- bytes that are
+present, but not a legal encoding -- were reported as a file that ended early.
+The other LEB helpers in the module already split that case (`member_uleb`,
+`annotation_uleb`): check that a byte is there, then let `BadUleb128` through.
+`debug_uleb` now does exactly that, and the new `debug_sleb` does it for the
+`DBG_ADVANCE_LINE` operand, which had the same collapse at its call site.
+
+Two permanent boot controls pin the difference, five continuation bytes patched
+into the fixture's real operands -- the parameter's `uleb128p1` name and the
+`DBG_ADVANCE_LINE` delta -- each required to be refused as `BadUleb128`. Both
+were `DebugInfoTruncated` before the change, so neither control can pass for the
+truncation control's reason. No fixture byte changed; the two controls patch the
+748-byte file at run time like every other map control.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-27 -- the self-test list gained table order and order refusals after this run -->
+```
+  experimental dex-demo: map refusals -- a map item type 0x0009 refused UnknownMapItemType, an entry stepping back to offset 0 refused MapNotSorted, a method_handles section claiming 8192 items past EOF refused MapSectionOutOfBounds, a string_ids count of 12 against the header's 13 refused MapSectionMismatch, a header_item of two items refused MapSectionMismatch, a map_list entry of size 2 refused MapSectionMismatch, a map whose entry is retagged so it no longer describes itself refused NoMapListEntry, a file with NO method_handles asked for one refused MethodHandleSectionMissing, handle index 2 past a two-handle section refused MethodHandleIndexOutOfBounds, handle type 0x09 refused BadMethodHandleType, a file with NO call_site_ids asked for one refused CallSiteSectionMissing, call-site index 1 refused CallSiteIndexOutOfBounds, a call site whose array holds two values refused BadCallSiteShape, a ref list past EOF refused AnnotationSetRefListOutOfBounds, one asked at zero refused AnnotationSetRefListOutOfBounds, one whose size overruns the file refused AnnotationSetRefListTruncated, one naming a set past EOF refused AnnotationSetOutOfBounds, a directory parameter row naming zero instead of a list refused AnnotationSetRefListOutOfBounds, a debug_info past EOF refused DebugInfoOutOfBounds, one asked at zero refused DebugInfoOutOfBounds, an undefined debug opcode 0x05 refused BadDebugInfoOpcode, a debug item cut before its parameter name refused DebugInfoTruncated, one whose parameter name is an over-long ULEB128 refused BadUleb128, one whose advance-line delta is an over-long SLEB128 refused BadUleb128, and one naming string 126 refused StringIndexOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
+```
+## The DEX member lists: a repeat is not a member (2026-11-28)
+
+`class_data_item` states four counts and then four lists, and the format
+requires each list sorted by member index with no duplicates. Every entry
+carries an unsigned `field_idx_diff`/`method_idx_diff`, so no entry can name an
+index BELOW its predecessor: a backwards step is not encodable at all. The one
+way a list can break the rule is a delta of zero after the first entry, which
+names the previous member again, and the reader now refuses that as
+`ClassDataDuplicateMember`.
+
+The check sits immediately after the delta is read and BEFORE the repeated
+index is resolved, and that order is the finding: the index a repeat names is a
+perfectly valid one that `field_id`/`method_id` will happily answer, so a reader
+that validated the member first accepted the file. The first entry is exempt
+because its delta is its absolute index, which may legally be zero -- which is
+also why the fixture with a one-member method list still parses.
+
+Two permanent boot controls pin the rule, both built by the fixture's own
+`class_data` builder and spliced into its 22-byte span: a static list whose
+second field delta is zero (index 0 twice) and a direct list whose third method
+delta is zero (index 1 twice). Each repeated entry carries valid flags, a valid
+`code_off` and a valid table index on its own, so only the delta is broken. No
+fixture byte changed.
+
+The host harness (`nykernel-package/target/dexhost`) found nothing to correct
+this time; the boot gate below is the confirmation that the same two refusals
+reach a real boot.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-28 -- the member-refusals line grew when the cross-list rule landed later the same day -->
+```
+  experimental dex-demo: member refusals -- a field index past field_ids refused FieldIndexOutOfBounds, a static delta landing past it refused FieldIndexOutOfBounds, a native method carrying a non-zero code_off refused MethodCodeMismatch before the offset was resolved, an ordinary method with none refused MethodCodeMismatch, an ABSTRACT method carrying one refused MethodCodeMismatch (while a native method without one is accepted OK), a code_off past EOF refused CodeItemOutOfBounds, a method delta landing past method_ids refused MethodIndexOutOfBounds, a static list that repeats its field refused ClassDataDuplicateMember and a direct list that repeats its method refused ClassDataDuplicateMember, a code_item whose words run past EOF refused CodeItemTruncated, one whose ins_size exceeds its registers refused CodeItemRegisterMismatch, an entry that stops before its code_off refused ClassDataTruncated, a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule, and code_item(0) refused CodeItemOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
+```
+## The DEX id tables are held to their ordering and uniqueness rules (2026-11-28)
+
+The five id tables are not bags. `string_ids` must be sorted by UTF-16 code
+point values with no duplicates, `type_ids` by string index, `proto_ids` by
+(return type, then parameter list), `field_ids` by (class, name, type) and
+`method_ids` by (class, name, proto). None of those is a property of any single
+lookup, and the parser had never checked one. That mattered more than a missing
+check usually does: the repository's own fixtures were not valid DEX files.
+Every pool was in DECLARATION order -- "Lnyrqis/hello/Hello;" first and
+"Hello.java" last -- and `classes_methods.dex` additionally numbered its class
+type before its superclass, so its `type_ids` was out of order too. A reader
+that resolves entries one at a time accepts all of that; the platform's
+verifier does not.
+
+`dex::table_order` now checks all five rules, and `parse` calls it, so no
+resolver is ever handed a file whose tables cannot be valid. Sortedness is
+decided by ADJACENT pairs -- a sequence is nondecreasing exactly when every
+neighbour is -- and an equal pair is reported as the duplicate it is, so "out of
+order" and "repeats an entry" stay different typed refusals:
+`StringIdsNotSorted`/`StringIdsDuplicate`, `TypeIdsNotSorted`/`TypeIdsDuplicate`,
+`ProtoIdsNotSorted`/`ProtoIdsDuplicate`, `FieldIdsNotSorted`/`FieldIdsDuplicate`
+and `MethodIdsNotSorted`/`MethodIdsDuplicate`. Strings compare as MUTF-8 bytes,
+which for well-formed MUTF-8 IS UTF-16 code unit order: the encoding has no
+four-byte form, and both smaller forms order their leading bytes by value --
+and `string` has already validated the encoding and the declared length before
+the comparison uses it.
+
+**The fixtures were canonicalized, not worked around.**
+`tools/make_dex_fixture.py` now computes each pool's canonical order and the
+type order it implies, and looks indices up by content (`H_S`, `M_S`, `F_S`,
+`A_S`, `MP_S`) instead of writing numbers the format's rule would contradict.
+Only the `string_ids` TABLE is permuted: the `string_data` blob keeps its
+declaration order, so every offset the demo pins stayed exactly where it was and
+all six files kept their sizes. What changed is what the format decides. In
+`classes_fields.dex` the class descriptor is type 3 and `I` type 0; in
+`classes_methods.dex` the class is type 1 because "Ljava/lang/Object;" sorts
+before "Lnyrqis/hello/Hello;"; and `method_ids` sorts by name, so the fields
+fixture's direct methods are make (0, native), run (1) and size (2) instead of
+the order the file used to declare them. The demo and its controls follow the
+files' own numbering, and the class_data builder's canonical call changed with
+them.
+
+Ten permanent boot controls, one per table per rule: a swapped adjacent pair
+must be refused as `...NotSorted`, a copied entry as `...Duplicate`. Every entry
+in all ten files still resolves -- the offsets, type indices, prototypes, field
+and method records are all individually valid -- so a reader that answered
+entries one at a time would accept all ten.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-29 -- the self-test list gained the third-party DEX and refusals verdicts after this run -->
+```
+  experimental dex-demo: table order -- all six fixtures satisfy the format's rules: classes_fields.dex's 12 strings are sorted by content and unique, its 5 types sorted by string index, its 2 protos by (return type, param list), its 3 fields by (class, name, type) and its 3 methods by (class, name, proto) -- classes_methods.dex shows the order is not declaration order, its class descriptor being type 1 because "Ljava/lang/Object;" sorts first -- and the minimal file's empty tables pass too -- OK
+  experimental dex-demo: order refusals -- a swapped string pair refused StringIdsNotSorted, a duplicated string refused StringIdsDuplicate, a swapped type pair refused TypeIdsNotSorted, a duplicated type refused TypeIdsDuplicate, a swapped proto pair refused ProtoIdsNotSorted, a duplicated proto refused ProtoIdsDuplicate, a swapped field pair refused FieldIdsNotSorted, a duplicated field refused FieldIdsDuplicate, a swapped method pair refused MethodIdsNotSorted, and a duplicated method refused MethodIdsDuplicate -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
+```
+
+The regenerated fixtures, same sizes, new digests: `classes_hello.dex` 294
+bytes `1b1c2acf331ca7b688912b51e32fd366a5f93e917e2077553b62fa70917bf439`,
+`classes_methods.dex` 436 `29841a535c4d9d7a7877dc4e1b1b49aa5a2bc1d60cd4af0d1f4bdc1a9bab6491`,
+`classes_fields.dex` 604 `f383404edfffd3d8ab44c2a61a1a7a9cfbd7b440f5899dccb44ba75713340def`,
+`classes_annotations.dex` 744 `13dd4b450d6902c4af7614a5dbd8de6abaefbf0abbf182e3174dfde8274c8cf9`,
+`classes_map.dex` 748 `efcb355a44b1ceffe53e928dfc724d096f5ec013460b199b0ce552797886b073`;
+the minimal `classes.dex` is byte-identical to before, since it has no ids to
+order. Still absent and named: the string pool's de-duplication ACROSS different
+files (this is one file's own pool), ART's `hiddenapi_class_data_item`, and the
+meaning of positions and annotations.
+
+## The DEX member lists: an index declared in two lists is refused (2026-11-28)
+
+`class_data_item`'s four lists are sorted by member index and free of duplicates
+INSIDE each list, and `ClassDataDuplicateMember` has enforced that from the delta
+since the deltas arrived: a zero delta after a list's first entry names the
+previous member again. That rule cannot see the other shape -- the same index in
+two lists of the same kind, a field declared both static and instance or a
+method declared both direct and virtual -- because each list is sorted and
+unique on its own, a list's first entry is exempt from the delta rule, and the
+repeated index names a perfectly valid table entry. Every check the parser had
+accepted such a file.
+
+`class_data` now compares the two FIELD lists with each other and the two METHOD
+lists with each other once all four have parsed, and refuses an overlap as
+`ClassDataDuplicateAcrossLists`. The comparison is a merge walk over the
+absolute indices (`lists_share_index`): both slices arrive ascending because
+`class_members` has already refused any non-advancing delta, so this is one pass
+over each list -- no nested loop and no allocation, whatever the class's size.
+A field index is compared only with field indices and a method index only with
+method indices: `field_ids` and `method_ids` are different namespaces, and
+refusing equal NUMBERS across them would reject files the format allows.
+
+The rule sits next to the one it completes -- a repeat inside a list is
+`ClassDataDuplicateMember`, a repeat across lists is
+`ClassDataDuplicateAcrossLists` -- which is the same split the debug-info
+increment made between a truncated stream and an over-long encoding: the shape
+of the record versus the bytes that spell it.
+
+**The controls** run on `classes_fields.dex` without changing a byte of it. Two
+variants state the same three-entry item with one index in two of its lists: the
+instance list's single entry takes delta 0, which is legal as a first entry
+because it IS its absolute index, and names static field 0 again; the virtual
+list's single entry takes delta 1 and names direct method 1 (`run`) again. Both
+repeated entries carry valid flags and a real `code_off`, so only the pairing is
+broken. A third variant is the rule's other side: the same three methods split
+2+1 across the direct and virtual lists with distinct indices are ACCEPTED,
+which is what makes the check "an overlap is refused" rather than "two non-empty
+lists of a kind are refused". `fields_class_data_full` now derives the four
+counts from the lists it is handed, so each variant states its own lists and the
+item still has to be exactly the fixture's 22-byte span -- an item that is not
+is refused by the span rule like every other control, never fitted or cut.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-29 -- the self-test list gained the third-party DEX and refusals verdicts after this run -->
+```
+  experimental dex-demo: member refusals -- a field index past field_ids refused FieldIndexOutOfBounds, a static delta landing past it refused FieldIndexOutOfBounds, a native method carrying a non-zero code_off refused MethodCodeMismatch before the offset was resolved, an ordinary method with none refused MethodCodeMismatch, an ABSTRACT method carrying one refused MethodCodeMismatch (while a native method without one is accepted OK), a code_off past EOF refused CodeItemOutOfBounds, a method delta landing past method_ids refused MethodIndexOutOfBounds, a static list that repeats its field refused ClassDataDuplicateMember and a direct list that repeats its method refused ClassDataDuplicateMember, a code_item whose words run past EOF refused CodeItemTruncated, one whose ins_size exceeds its registers refused CodeItemRegisterMismatch, an entry that stops before its code_off refused ClassDataTruncated, a class_data replacement one byte short, one byte long or an encoding grown past the span refused by the span rule, code_item(0) refused CodeItemOutOfBounds, a field index declared both static and instance refused ClassDataDuplicateAcrossLists, a method index declared both direct and virtual refused ClassDataDuplicateAcrossLists (while the same three methods split 2+1 across direct and virtual, with distinct indices, are accepted OK) -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK -- OK
+```
+
+Still absent and named: the string pool's de-duplication across different files,
+ART's `hiddenapi_class_data_item`, and the meaning of positions and annotations.
+
+## The DEX demo's quoted transcript lines are checked against the boot (2026-11-29)
+
+A transcript is evidence about ONE build, and this file is not compiled: every
+DEX increment appends to the demo's lines, so a section written earlier keeps
+quoting a sentence the boot no longer prints. That had already happened twice --
+the two older sections above still carry a `member refusals` line that ends
+`and code_item(0) refused CodeItemOutOfBounds -- OK`, which is what the demo
+printed before the duplicate rules landed, and nothing in the repository
+noticed. A reader has no way to tell a current quote from an old one.
+
+`tools/check_status_transcripts.py` closes that for the price of one pass over a
+log that already exists: the BIOS gate writes `target/qemu-test-stdout.log`
+before it matches its needles, so the check runs on THAT run's own output -- no
+rebuild, no second boot, no artifact. Every line this file quotes that starts
+`  experimental dex-demo` must be one of exactly two things, and the file has to
+say which:
+
+- **current** -- byte-identical to a line the boot under test printed. Nothing
+  to declare, and if the demo grows the check goes red and the quote gets fixed.
+- **historical** -- not printed by this boot, and the fence it lives in carries
+  a marker naming when it WAS printed and what changed since:
+
+      <!-- transcript-at: 2026-11-26 -- the member-refusals sentence and the
+           self-test list grew with the 2026-11-28 duplicate rules -->
+
+The marker is an HTML comment: invisible in the rendered document, explicit in
+the source, and required for EVERY fence holding a stale line, so a section
+cannot go quiet about being old.
+
+The rule is enforced in both directions, which is what keeps the tag from
+becoming its own lie. A marker over a fence whose dex-demo lines are all printed
+by this boot is refused: a marker left behind by a repaired quote would claim
+staleness that is no longer true, and a reader who learned to distrust marked
+lines would then distrust current ones. A marker without a date or without a
+reason is refused too. `--self-test` pins all seven verdicts -- current with no
+marker passes, stale without one refused, stale under a stated marker passes,
+malformed marker refused, marker over an all-current fence refused, a mixed
+fence refused without a marker and accepted with one -- and the gate runs those
+cases BEFORE the doc check, so a checker that has stopped refusing fails the
+gate instead of passing everything.
+
+The check was also proved against this real file, not only its synthetic cases:
+changing one word of a current quote in a COPY (`satisfy the format's rules` ->
+`satisfy the format rules`) turned it red, naming the edited line and the fence
+that states no marker; the real file was not edited for the control.
+
+**The sweep that came out of it.** Eleven fences quote an older run and now
+carry markers; of the 50 dex-demo lines this file quotes, 31 are exactly what
+this boot prints and 19 are historical by declaration. The stale lines are all
+superseded versions of live sentences (the self-test line grew at six later
+increments, the map-refusals sentence once and the member-refusals sentence
+twice -- the duplicate rules, then the cross-list rule -- and the annotations
+section quotes the 724-byte fixture a later section re-measures at 744), and one
+block needed more than a marker: the summary near the top said "Last verified
+boot transcript" over a run from 2026-10-09 whose demo printed only the
+128-byte file. "Last verified" was a currency claim no boot backed, so the block
+is now titled "Boot transcript from the first DEX increment" and says in place
+that every later increment appended its own transcript below.
+
+Scope, stated rather than implied: this checks the `  experimental dex-demo`
+prefix lines only. The win32 demo and the gate's own output arrive split across
+several lines, so the same rule would need a different reader, and the PASS
+below is not a claim about them. Nothing in `dex.rs`, the demo or any fixture
+changed here: the digests the sections above quote are still the files'.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+```
+PASS: transcript-doc check self-test: 7 cases answered as required
+PASS: every dex-demo line quoted in IMPLEMENTATION_STATUS.md is either printed by the boot under test or marked historical with a transcript-at reason
+  (50 quoted line(s): 31 as this boot printed them, 19 marked historical)
+```
+
+## A real compiler's DEX file, and the opcode rule it found (2026-11-29, second)
+
+Every fixture above was written by `tools/make_dex_fixture.py`, which lays out
+each byte itself. That is what makes its offsets assertable, and also what
+limits it: a hand-built file can only confirm its author's reading of the
+format, and its author chose which debug opcodes to emit. `userprog/classes_d8.dex`
+(1036 bytes, sha256 `6b012382f83bc556449cfcc470d6281a2a9905a332ac00ccb2a1d4783d16e623`)
+is the first fixture here that is not ours to author. Eclipse Temurin 17's
+`javac` compiled `tools/dex-origin/Beacon.java` (a small class with two static
+fields, two instance fields, a constructor, a loop and a long accessor) and
+Android's own `d8` 8.3.37 converted the result; `tools/make_d8_fixture.sh`
+records the exact commands and the toolchain versions, and REFUSES a rebuild that
+does not reproduce the committed digest, so the specimen the demo describes
+cannot be swapped silently. That digest is also why the Java file's CODE layout
+is pinned: `javac -g` puts a line number in every debug position, so a comment
+added above the class shifts them and changes the file -- which is how this
+note ended up after the class rather than at the top of it, after a longer
+header failed the reproduction check.
+
+**What the compiler's file is.** 21 strings, 6 types, 4 protos, 4 fields, 5
+methods and one class in a 13-entry map, with every table in the format's order
+and both integrity fields correct. The class the source declares is there --
+`Ldev/nyrqis/probe/Beacon;`, public|final, extending `Object`, from
+`Beacon.java` -- and its members compose to the signatures the source states:
+`counter:I`, `stamp:J`, `advance(I)I`, `stamp()J`. `advance()`'s `code_item` is
+five registers, two incoming arguments and eighteen code units, and its
+`debug_info` states line 16, one parameter named `steps`, six positions and two
+locals. Two things only a compiler's output shows: `method_ids` contains
+`Ljava/lang/Object;.<init>`, a method this file names and does not define (the
+format allows it, and `method_id` only resolves the descriptor), and the string
+pool carries d8's own build record, `~~D8{...\"8.3.37\"}`, which the demo prints
+as the file stating where it came from rather than this document asserting it.
+
+**The bug it found.** That first boot PARSED the file and then failed on
+`advance()`'s debug stream, because it contains `DBG_END_LOCAL` (0x05). `dex.rs`
+had been refusing 0x05..=0x08 as "the range the format leaves undefined", which
+is not the format's rule: those four bytes are `END_LOCAL` and `RESTART_LOCAL`
+(one `uleb128` register each) and `SET_PROLOGUE_END`/`SET_EPILOGUE_BEGIN` (no
+operands), and every byte from 0x0a up is a special opcode. So
+`BadDebugInfoOpcode` described a byte value that cannot occur, while the range it
+refused is one ordinary javac loop emits. The four are decoded now, and the
+variant is gone rather than left unreachable: the map-refusal control that used
+to demand `0x05` be refused now requires an `END_LOCAL` whose register operand is
+NOT in the file to be `DebugInfoTruncated` (the bytes are missing, not the opcode
+undefined), and a hand-written sequence -- prologue, `END_LOCAL`,
+`RESTART_LOCAL`, epilogue, one special opcode -- proves all four are decoded, with
+one position and no local introduced by any of them.
+
+**The refusals, and why their offsets are read rather than written.** Twelve
+controls run on copies of the compiler's file: bad magic, corrupt checksum, a
+file one byte short of its own header's `file_size`, a `string_ids` entry
+pointing past EOF, a map entry retagged to `0x0009`, a map entry moved back to
+offset 0, a header count disagreeing with the map, a `class_def` naming type 6
+past `type_ids`, a method naming proto `0xffff`, a `class_data` offset at EOF,
+`advance()`'s `code_item` claiming 65535 words, and `debug_info(0)`. Every
+target is FOUND THROUGH THE HEADER -- the format's own field offsets, then the
+table entry the file itself declares -- because this file has no builder here to
+assert a layout, and a constant copied out of one d8 run would stop describing
+the fixture the moment the compiler laid it out differently. What is pinned is
+the file's digest, and each control asserts its exact refusal.
+
+Two of these controls were written against `parse` first and printed ACCEPTED,
+because `parse` validates the header, map and table ORDER and does not resolve
+class or method entries; they now ask `class_def` and `method_id`, which is where
+those claims live. One more was written with its synthetic debug item starting at
+offset 1, which made the item's `line_start` read the parameter count: the
+sequence now pads one byte so the item starts at 1 with `line_start` 1 meaning
+`line_start` 1. Both were caught by the gate's own transcript, not by review.
+
+The gate's needle list moved with the demo's sentence, and the two older
+sections that quoted the self-test line carry `transcript-at` markers now, as
+`tools/check_status_transcripts.py` requires.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+<!-- transcript-at: 2026-11-29 -- the self-test line gained the resolution pass and refusal verdicts after this run -->
+```
+  experimental dex-demo: third-party DEX -- a 1036 byte DEX this repository did not build (javac + d8, pinned by tools/make_d8_fixture.sh) parses and verifies: 21 strings, 6 types, 4 protos, 4 fields, 5 methods and 1 class in 13 map entries, all tables in the format's order; class 0 is Ldev/nyrqis/probe/Beacon; (public|final, flags 0x11) extending Object from Beacon.java, field 0 composes to Ldev/nyrqis/probe/Beacon;.counter:I, field 2 to Ldev/nyrqis/probe/Beacon;.stamp:J, method 2 to advance(I)I and method 3 to stamp()J, method 4 is a method this file NAMES but does not define (the last entry resolves to Object's <init>), its class_data lists 2 static / 2 instance field(s) and 2 direct / 2 virtual method(s), advance()'s code_item carries 5 registers, 2 incoming argument(s) and 18 code unit(s), its debug_info states line 16, parameter "steps", 6 positions and 2 local(s) (two START_LOCALs plus the END_LOCAL that closes one), and the file's own string pool entry 20 is the compiler's build record, naming version 8.3.37 -- OK
+  experimental dex-demo: third-party refusals -- on the compiler's own file, a bad magic refused BadMagic, a corrupt checksum refused BadChecksum, a file one byte short of its header's file_size refused FileSizeMismatch, a string_ids entry pointing past EOF refused StringDataOutOfBounds, a map entry retagged to item type 0x0009 refused UnknownMapItemType, a map entry moved back to offset 0 refused MapNotSorted, a header count that disagrees with the map refused MapSectionMismatch, a class_def naming type 6 past type_ids refused TypeIndexOutOfBounds, a method naming proto 0xffff refused ProtoIndexOutOfBounds, a class_data offset at EOF refused ClassDataOutOfBounds, advance()'s code_item claiming 65535 words refused CodeItemTruncated, and debug_info(0) refused DebugInfoOutOfBounds -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK -- OK
+```
+
+```
+PASS: transcript-doc check self-test: 7 cases answered as required
+PASS: every dex-demo line quoted in IMPLEMENTATION_STATUS.md is either printed by the boot under test or marked historical with a transcript-at reason
+PASS: kernel reached BootPhase::Ready and exited cleanly; the C/D/E blocking-receive tape, the gate-park proof and the cross-session blocking call are pinned and matched
+```
+
+## The DEX resolution pass: every index against its table, and a method its class must declare (2026-11-30)
+
+Every resolver this module grew answers about the entry it is HANDED. `method_id`
+resolves method 2 without asking whether method 2's class declares it;
+`class_def` checks that a superclass INDEX is in the type table without asking
+whether the type it names is a class; `proto_id` checks that each parameter
+INDEX resolves without asking whether it resolves to something a parameter can
+be. A file can therefore pass `parse` -- header, map, table order -- and every
+individual lookup while holding claims no table backs. That is not hypothetical
+here: this file already records a refusal written against `parse` that printed
+ACCEPTED, because `parse` does not resolve class or method entries.
+
+`dex::resolve` closes that gap in one whole-file pass, and returns a
+`ResolveReport` with a count per table it walked. In the format's dependency
+order:
+
+- every `type_ids` entry is a TYPE DESCRIPTOR (`L...;`, an array of one, a
+  primitive, or `V`), not merely a string -- `TypeNotAType`;
+- every proto's parameter is a non-void type (`ProtoParameterNotAType`), its
+  shorty and return type already held by `proto_id`;
+- every field's declaring class is a class and its type is a non-void type
+  (`FieldDeclaringClassNotAClass`, `FieldTypeNotAType`), and every method's
+  declaring class is a class (`MethodDeclaringClassNotAClass`);
+- every class_def is a class, and its `superclass_idx` and every entry of its
+  `interfaces_off` list names a CLASS, not an array or a primitive
+  (`SuperclassNotAClass`, `InterfaceNotAClass`);
+- every `method_id` whose `class_idx` names a class THIS FILE defines is
+  declared by that class's `class_data` (`MethodNotDeclaredByItsClass`).
+
+The last rule is the one with a direction to get wrong. The format allows a
+method id to name a method defined outside the file -- the d8 fixture's
+`Object.<init>` is exactly that -- so requiring every id to be declared here
+would refuse a legal file. The pass therefore splits them: methods whose
+declaring class the file defines must be listed by it, and the rest are counted
+as `external_methods`. The d8 fixture states the split in numbers: 4 declared,
+1 external.
+
+Read the same pass also does the per-class tables it already had entry points
+for -- `class_data` (every field and method), `annotations_directory` (rows,
+sets, items, encoded values) and `static_values` -- so a malformed index in any
+of them is refused by the pass that claims to have read the file, not only by
+the demo that happens to print it. `ClassDef` gained `interfaces_off` for this:
+the field was in the record and parsed by nobody.
+
+**The controls, and why each shape needs the whole file.** Six run on copies of
+the compiler's own `classes_d8.dex`, and each target is found through the
+file's tables rather than written down:
+
+- a `class_def` superclass naming the file's own INT type --
+  `SuperclassNotAClass`;
+- `interfaces_off` pointed at `advance(I)I`'s parameter list, whose one type is
+  int -- `InterfaceNotAClass`;
+- that parameter turned into `V` while the shorty still reads `II` -- the shorty
+  rule agrees with a one-element list, so only the parameter's own type can
+  refuse it: `ProtoParameterNotAType`;
+- the virtual-method count cut from two to one, so `stamp()` is still a
+  `method_id` on Beacon and no list declares it --
+  `MethodNotDeclaredByItsClass`;
+- the last `type_ids` entry pointed at string 21 past the pool, while keeping the
+  table's ascending order so the container checks pass and the resolution pass
+  is the one that answers -- `StringIndexOutOfBounds`;
+- the `I` string rewritten to `H`: one UTF-16 unit (the declared length still
+  agrees), still inside the pool's byte order (`Beacon.java` < `H` < `II`), and
+  no longer a type descriptor at all -- `TypeNotAType`.
+
+Two of those are the same reason stated twice: the container checks are about
+the SHAPE of tables, and a file can hold every table in order while an entry in
+one names the wrong KIND of thing in another.
+
+**The decoder's own frame gaps, and its try array.** `decode` checked each
+register operand against `registers_size` and stopped there, which left three
+claims the format makes unanswered:
+
+- **A wide operand is a PAIR.** A 64-bit value occupies `vX` and `vX + 1`, so
+  `const-wide/16 v4` in a 5-register frame names `v5`, which does not exist --
+  and a check that only asks `v4 < 5` cannot see it. Width is a property of the
+  OPCODE rather than of the format (`12x` is `move` and also `move-wide`; the
+  conversions read one width and write another; `shl-long` takes a long and an
+  int), so the rule is applied through an opcode mask written as ranges with the
+  exceptions spelled out. One helper (`check_frame`) now holds every register
+  operand to both bounds, which is also what keeps the two rules from drifting.
+- **`outs_size` bounds the invokes.** The item's `outs_size` is the outgoing
+  argument window, and it was parsed, copied into `CodeItem` and compared with
+  nothing. The widest `invoke-*` in the stream must fit it. `filled-new-array`
+  is deliberately not counted: it allocates and fills an array in place rather
+  than calling a method, so it uses no outgoing window.
+- **`ins_size` is answered by the METHOD, not the item.** `ins_size` was held to
+  `registers_size` and to nothing else, so a body could declare an argument
+  window its own prototype contradicts. The check cannot live in `code_item` --
+  a code_item does not know which method it belongs to -- so it sits in
+  `class_members`, where the `method_id` (and through it the proto) is already
+  resolved: one word per parameter, TWO for `long` and `double`, plus the
+  receiver unless static. The compiler's own file is the reason the word count
+  matters rather than the parameter count: d8 emits `<init>(J)V` with
+  `ins_size == 3` (the long's two words plus `this`), which a reader counting
+  parameters would refuse on a file that is correct.
+
+Then the try array stopped being a number. `code_item` reads the `try_item`
+array at the format's 4-byte boundary, bounds each range by `insns_size`, and
+resolves the `handler_off` that follows -- against the
+`encoded_catch_handler_list`, because the offset is relative to that list and
+NOT to the file. A handler's size is a SIGNED LEB128: positive is "this many
+typed catches, no catch-all", zero or negative is "`abs(size)` typed catches AND
+a catch-all", so the sign decides whether one more ULEB128 follows. Every catch
+type is resolved through `type_ids`, and every catch and catch-all address is
+bounded by `insns_size` there and then held to an INSTRUCTION BOUNDARY by
+`decode`, where the tiling is known: a handler entered in the middle of a
+multi-unit instruction would execute half of one, which is the same error a
+branch into an operand is. `DecodedCode` carries the resolved `tries` so a
+caller gets the handlers rather than a count.
+
+**The controls, and one honest limit.** Three run on copies of the compiler's
+own file -- `move-result-wide v4` written over advance()'s `add-int/2addr` at
+pc 12, a 1-unit instruction replaced by a 1-unit instruction so the tiling is
+unchanged and only the pair is new (`WideRegisterPairOutOfRange`); the first
+version of this control patched pc 16, which is the second unit of the `iget`
+at pc 15, and the boot said so by decoding cleanly -- `<init>`'s `outs_size` cut
+from its one word to
+zero (`OutsSizeExceeded`), and advance(I)I's `ins_size` cut from two to one,
+which still fits its 5-register frame and so can only be refused by the proto
+(`InsSizeMismatch`). The try/catch proofs cannot come from that file: its source
+(`tools/dex-origin/Beacon.java`) has no `try`, and all four of its code items
+declare `tries_size == 0`. A six-unit item is therefore built and appended PAST
+the file's last byte -- one try over units 0..5, a typed catch on the file's own
+`Ljava/lang/Object;` entry at unit 3, a catch-all at unit 5, and a 2-unit
+`const/16` at pc 3 so pc 4 is a unit no instruction starts at. Five controls
+require `CatchAddressNotAligned` (a catch at pc 4), `TryItemOutOfBounds` (a
+range past the code), `CatchHandlerOutOfBounds` (a `handler_off` no handler
+starts at, and a catch address one past the last unit) and
+`TypeIndexOutOfBounds` (a catch type past the type table).
+
+**What a review of that table changed.** Three things, all in how the frame rule
+was applied: `sput` (0x67) is ONE word -- `sput-wide` (0x68) is the pair beside
+it, and the mask had marked the wrong neighbour, so a legal one-word store at a
+frame's last register was refused; `shl-long`'s FIRST source is a pair (only its
+shift count is not); and the frame walk visits one operand position per register,
+so a `3rc` range of nine asked a `u8` for bit 8 -- a trap in a debug build, a
+wrap to bit 0 in a release one, which would have called operand eight wide and
+refused a range that is legal. The walk is now bounded to the three bits the
+table has, the `sput`/`sput-wide` and `shl-long` entries are the format's, and
+the frame rule is applied ONCE, in `decode_instruction`, where every format
+passes through. One more control, `wide operands`, pins all three on items
+appended past the compiler's file: a nine-register `invoke-static/range` -- whose
+callee is given nine int words the way a compiler states one (a real proto's
+`parameters_off` repointed at an appended `type_list`, and its shorty's
+`string_ids` entry at a ten-character shorty, since `proto_id` holds the two to
+each other), so the arity check passes and the FRAME walk is what sees all nine
+registers -- decodes with all nine expanded, `sput v8, field@0` at
+that frame's last register decodes, and `shl-long v0, v3, v1` in a four-register
+frame is refused `WideRegisterPairOutOfRange` for its wide FIRST source.
+
+Still absent and named: the try array's ordering and non-overlap rules (each
+range and handler is decoded and bounded, but the array's own order is not
+applied), and whether a catch type is a THROWABLE -- a class-hierarchy question
+one file cannot answer.
+
+Verified boot transcript (`tools/qemu_boot_test.sh`, passing, GATE_RC=0):
+
+```
+  experimental dex-demo: resolution pass -- on the compiler's own file, 21 string(s), 6 type(s), 4 proto(s), 4 field(s), 5 method(s) and 1 class(es) resolve through each other, the class names 0 interface(s), 4 of the 5 method id(s) are declared by the class the file defines and 1 name a class it does not (Object.<init>) -- OK
+  experimental dex-demo: resolution refusals -- on the compiler's own file, a superclass naming type 0 (the int) refused SuperclassNotAClass, an interface list pointing at the int parameter list refused InterfaceNotAClass, advance(I)I's parameter turned into void while its shorty still reads II refused ProtoParameterNotAType, the virtual method count cut to one so stamp() is named but undeclared refused MethodNotDeclaredByItsClass, the last type_ids entry pointed at string 21 past the pool refused StringIndexOutOfBounds, and the I string rewritten to H (one unit, still sorted, no longer a type) refused TypeNotAType -- OK
+  experimental dex-demo: instruction decoding -- the compiler's file's 4 code_item(s) decode to 20 typed instruction(s) over 32 code unit(s); advance(I)I's 18 units tile into 12 instructions with if-ge at pc 2 branching to pc 10 and goto at pc 9 branching to pc 2, every register operand inside its 5-register frame and both invoke sites matching their callees' prototypes -- OK
+  experimental dex-demo: switch and array payloads -- a packed-switch payload (one key from 0, case at pc 4), a sparse-switch payload (one key, case at pc 3) and a fill-array-data payload (one 2-byte element, 0x3412, padded to the 4-byte boundary) each decode out of a code_item at the width its header states, and each case target lands on an instruction boundary -- OK
+  experimental dex-demo: instruction refusals -- on the compiler's own file, if-ge's offset moved one unit into an operand refused BranchTargetNotAligned, goto's offset moved past the code refused BranchTargetOutOfBounds, return's v1 widened to v7 refused RegisterOutOfRange, <init>'s invoke-direct count cut to zero refused InvokeArityMismatch, an unused opcode byte 0xe3 refused UnknownOpcode, a const at the last code unit refused InstructionTruncated, a packed-switch size past the item refused BadSwitchPayload, a payload at an odd address refused BadPayloadAlignment, a payload whose guard is a nop refused PayloadNotAfterBranch, and a fill-array width of 3 refused BadFillArrayPayload, advance's add-int/2addr at pc 12 replaced by move-result-wide v4 refused WideRegisterPairOutOfRange, <init>'s outs_size cut to zero refused OutsSizeExceeded, and advance(I)I's ins_size cut from two words to one refused InsSizeMismatch -- OK
+  experimental dex-demo: catch handlers -- a code_item with one try over units 0..5 (a 2-unit const/16 at pc 3, so pc 4 is no boundary) decodes to a typed catch on the file's own Object type at unit 3 plus a catch-all at unit 5, and the five broken shapes refused CatchAddressNotAligned (a catch at pc 4), TryItemOutOfBounds (a range past the code), CatchHandlerOutOfBounds (a handler_off no handler starts at, and a catch address one past the last unit) and TypeIndexOutOfBounds (a catch type past the type table) -- OK
+  experimental dex-demo: wide operands -- three items appended past the compiler's own file: a nine-register invoke-static/range whose callee is stated the way a compiler states one (nine int words in an appended type_list, and a matching ten-character shorty whose string_ids entry is repointed at it) decodes with all nine registers expanded (the frame walk visits operand position eight without shifting a u8 past its width), sput v8, field@0 at that frame's last register decodes because sput (0x67) is one word where sput-wide (0x68) beside it is a pair, and shl-long v0, v3, v1 in a four-register frame refused WideRegisterPairOutOfRange for its wide FIRST source -- OK
+  experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK, catch handlers OK, wide operands OK -- OK
+```
+
+**A release check that measured its own clock.** The live-ISO gate boots a
+disc that stays up, so it bounded the boot with a fixed `timeout 120` -- fine
+while the device transcript printed early, wrong once the platform identity
+cycle (five full surfaces, each read back) moved in front of it: the cut ended
+the transcript mid-cycle and both legs reported FAIL on a disc whose own boot
+reached all 622 transcript lines when given time. `tools/check_live_iso.sh` now
+polls for the very lines its verdict greps and then stops QEMU; the assertions
+are unchanged, only the waiting is. Both legs then passed on the same discs --
+BIOS and UEFI, each booting kernel `71e9a238...`, with
+`dist/nyrqis-live.boot-receipt.json` recording PASS per leg.
+
+Still absent, and unchanged by this pass: the meaning of the code units
+`code_item` returns (an interpreter's job, not a table check), an annotation's
+meaning, APK/ZIP container unwrapping and multidex, and ART's private
+`hiddenapi_class_data_item`. `resolve` is a stronger reading of one file's
+indices, not a verifier: it does not prove the bytecode, and it accepts a
+method id naming a class outside the file because the format does.
+
+## The release discs carrying the decoder's frame and try/catch work (2026-12-02)
+
+Both live discs were rebuilt from this tree with `make_live_iso.sh` after the
+instruction decoder's frame checks and its try/catch decoding landed, and
+verified from outside it with `check_live_iso.sh --boot --uefi-boot`:
+
+```
+dist/nyrqis-live.iso        sha256 91e8e7f325147f7466de034d18b7659a14bb1a8e7c7e8f2989abf22fd4b3b155
+dist/nyrqis-live-uefi.iso   sha256 a07425c97f1e0f8f5522dfa0adc063e612b9605d2c61613829b744b2f0ec2f3c
+kernel carried by both:     sha256 17af2eed8479da0edc171dc332fa63e9403396db80b1911cf4daa0727379e0ff
+```
+
+Both legs PASS on that kernel. The BIOS disc boots the default entry, selects
+desktop, binds framebuffer + ps2-aux and verifies the display, and the kernel it
+booted is `17af2eed...`; the UEFI disc boots through OUR signed stub -- carrier
+walked, GOP handed over, shell rendered and verified -- and the kernel it loaded,
+per the stub's own "kernel image sha256 computed" line, is the same build. The
+integrity and attribution checks ran too: each ISO matches its recorded digest,
+and the `/boot/kernel.elf` extracted from the BIOS disc is the kernel this tree
+built. `dist/nyrqis-live.boot-receipt.json` records `bios: PASS` and `uefi:
+PASS` against `17af2eed...`, and the gate's own boot-claim check confirms that
+receipt covers this build for both legs -- so the claim is checkable against the
+committed artefacts, not just against this prose. The receipt also states the
+UEFI leg's limit: nothing on that disc is a standalone kernel file, so its
+digest is the stub's hash of the bytes it loaded.
+
+**The discs carry a debug-stripped kernel, deliberately.** `make_live_iso.sh`
+builds them with `NYKERNEL_STRIP_DEBUG=1`, so `build.sh` runs
+`strip --strip-debug` on `target/kernel.elf` BEFORE the carrier is signed and
+`dist/nyrqis-live.kernel.sha256` is recorded. That order is the point: the
+carrier's signature and the recorded digest both cover the stripped image that
+is actually on the disc, and the stub's own integrity check hashes those same
+bytes, so no pin describes bytes that no longer exist. Symbols are kept
+(`--strip-debug`, not `--strip-all`) because the stub resolves `uefi_entry` by
+name; only the `.debug_*` sections go -- 12,823 KiB to 3,973 KiB on this build
+-- which is most of why the images are small, since that kernel is embedded once
+on the BIOS disc and twice on the UEFI one (the payload, plus the attached
+negative carrier `carrier-neg-detached.der`, which by construction contains its
+own copy). The stripped kernel is a property of the BUILD, not of the format: a
+disc packaged from a plain `build.sh` with `--no-build` carries the unstripped
+image instead, as the discs replaced here did -- the digest in `dist/` is what
+settles which one an artifact holds. `--no-build` is therefore held to the same
+property rather than trusted: the script reads the packaged kernel's section
+table and REFUSES it, naming both ways out
+(`NYKERNEL_STRIP_DEBUG=1 ./build.sh` then package again, or drop `--no-build`),
+if any `.debug_*` section is still there. A host without `readelf` is refused
+too, rather than packaging a kernel whose sections cannot be checked.
+
+Packaging is byte-reproducible as well, because every date that used to come
+from the clock is pinned to one instant -- `SOURCE_DATE_EPOCH`, 2026-01-01,
+unless overridden: `make_live_iso.sh` passes it to xorriso
+(`--modification-date`, `--set_all_file_dates`) and to mtools for the ESP's
+directory entries, exports it so rust-lld stamps the stub's PE header with it
+instead of the wall clock, fixes the ESP's FAT volume serial with `mformat -N`
+(it is drawn at random per image otherwise), and links the stub with
+`/debug:none` so the CodeView record is not written -- that record names a PDB
+that is never shipped and carries a GUID lld picks at random per link. Two
+runs over the same kernel now produce identical digests, so a rebuild no longer
+invalidates a committed boot receipt merely by being later. One input is still
+outside that guarantee: the dev PKI under `uefi/tools/trust/` is gitignored, and
+`make_carrier.sh` re-issues the MOK leaf certificate on every build
+(`openssl ca`, with `notBefore` = now), so a kernel build changes
+`mok-carrier.der` inside the stub -- and therefore the UEFI disc -- even when
+the kernel bytes are identical: one `build.sh` here moved the leaf from
+`notBefore=Dec 2 07:51:40` to `07:53:22` and `mok-carrier.der` from `93bde137…`
+to `782ac6df…`, with the kernel still `17af2eed…`. That leaf is now issued over a fixed
+2020-2049 window rather than "now" (it is re-issued every build, so a clock
+date made the stub, and the UEFI disc, change on every kernel build); the
+re-key certificate behind `dbx-neg-signer-pair.der` gets the same window; and
+`carrier-neg-attrs.der` is cached against the kernel digest, because openssl
+writes that fixture's `signingTime` from the clock and ignores
+`SOURCE_DATE_EPOCH` (two signings a second apart differed). The stub also links
+with `CARGO_INCREMENTAL=0`: an incremental cache relinked the same sources to
+different bytes (three relinks: `9906b5d7…`, then stable across three attempts
+with the cache off), which fixed inputs alone are not enough to prevent.
+`tools/live_iso_repro.sh` now builds, packs, REBUILDS the kernel and carriers,
+packs again, and compares kernel, carrier, MOK carrier, stub, ESP and both discs
+by digest, naming the layer that moved -- so certificate re-issuance drift is
+measured across a real rebuild rather than assumed.
+ The `grub-mkrescue`
+route cannot be pinned that way (it drives xorriso itself) and says so when it
+is used. `check_live_iso.sh` then reads the section table back out of the
+packaged `/boot/kernel.elf` and fails if it still carries `.debug_*` -- the
+packaging guard's other half, applied to the bytes that actually ship.
+
+
+## Restored on merge: the block lookup and readahead from the pre-merge main lineage
+
+The update branch had repurposed the `0x6d/0x6e` call numbers for `PLATFORM_GET`/`PLATFORM_SET`.
+The lookup and readahead rows this tree already had are preserved here at `0x6d/0x6e`;
+their ring-3 proof lives in the merged proof program with its buffers moved above the
+update's read-only witness page. The entries below are the original 2026-11-09/10 records.
+
 ## Readahead, and opening a file by path in ring 3 (2026-11-09)
 
 Two more block-plane follow-ons, both observed from CPL 3.
 
-**The readahead hint.** `0x5d CAP_BLOCK_PREFETCH` takes a BlockDevice
+**The readahead hint.** `0x6d CAP_BLOCK_PREFETCH` takes a BlockDevice
 handle, a first LBA and a sector count (1..8) and asks the kernel to bring
 that run into its cache BEFORE anyone reads it. Kind, READ and window
 containment are checked for EVERY sector before the device is touched, so a
@@ -6991,7 +9499,7 @@ service-0x84 proof: BLOCK-FILE (path "HELLO.TXT;1" , bytes 51 ,
 The proof's result window grew from three pages to five: the three-sector
 prefetch span needs 6 KiB at `BUF+11264`, and the file prefix shares it.
 
-Checks after this slice: `./build.sh` PASS, 30 served calls (`0x40..0x5d`);
+Checks after this slice: `./build.sh` PASS, 30 served calls (`0x40..0x6d`);
 `svc84_proof_test.sh` PASS with the BLOCK-CACHE prefetch and BLOCK-FILE
 legs; `check_live_iso.sh --boot --uefi-boot` PASS.
 
@@ -7025,7 +9533,7 @@ from one `target/kernel.elf`.
 
 Three follow-ons on the block plane, all observed from CPL 3.
 
-**The kernel now resolves an ISO9660 path.** `0x5e CAP_BLOCK_LOOKUP` takes
+**The kernel now resolves an ISO9660 path.** `0x6e CAP_BLOCK_LOOKUP` takes
 the path as BYTES (a pointer and a length, not a live string), checks the
 handle's kind and READ right, then reads the primary volume descriptor and
 walks the root directory itself. Every sector the walk touches is
@@ -7043,7 +9551,7 @@ It is still direct-mapped with no write-back, and a write still invalidates
 the sector it touches.
 
 **The readahead hint is now MEASURED.** The proof times a cold four-sector
-span read against the same span after `0x5d` brought it into the cache,
+span read against the same span after `0x6d` brought it into the cache,
 using `rdtsc` in ring 3. Both reads move 8192 bytes and both acks are
 checked, and the kernel requires the warmed read to be strictly cheaper.
 On the reference QEMU boot the cold span cost about 9.5 million cycles and
@@ -7054,7 +9562,7 @@ ordering, which is what the hint is for.
 
 **A file bigger than one sector, read whole.** The discs now carry a
 deterministic 9120-byte `BIG.TXT` (120 fixed lines, five sectors). Ring 3
-opens it with `0x5e`, then reads it in THREE `0x59` spans (4096 + 4096 +
+opens it with `0x6e`, then reads it in THREE `0x59` spans (4096 + 4096 +
 928) into one buffer; the kernel looks the same name up in its own root
 read, reads the same extent itself and compares all 9120 bytes. A lookup of
 `NOPE.TXT;1` is refused `ENOENT`, so the name match is proven to fail as
@@ -7077,7 +9585,7 @@ The proof's result window grew from five pages to twelve: the timing span
 need the room, and the lookup record moved to `BUF+20480` so it no longer
 overwrites the scratch-disk pattern at `BUF+8192`.
 
-Checks after this slice: `./build.sh` PASS, 31 served calls (`0x40..0x5e`);
+Checks after this slice: `./build.sh` PASS, 31 served calls (`0x40..0x6e`);
 `svc84_proof_test.sh` PASS with the BLOCK-BIG and BLOCK-TIMING legs (and
 the cache-size, scratch and root-walk legs unchanged); the ledger gate
 confirms every served call is exercised in ring 3.
@@ -7114,7 +9622,7 @@ from one `target/kernel.elf`.
 Two follow-ons on the block plane, both observed from CPL 3.
 
 **The kernel's lookup resolved only root names; now it walks components.**
-`0x5e CAP_BLOCK_LOOKUP` splits the path it is given on `/` and matches each
+`0x6e CAP_BLOCK_LOOKUP` splits the path it is given on `/` and matches each
 component against a directory record, reading the directory record's own
 extent when more components follow. It is still a lookup, not a mount: the
 path is BYTES the caller hands over (never a live pointer), every sector the
@@ -7139,7 +9647,7 @@ BEFORE any sector is read.
 
 **The readahead hint is now measured across sizes, not one sample.** Ring 3
 times three cold span reads -- 1, 2 and 4 sectors at LBAs 500/520/540 -- and
-the SAME spans at 600/620/640 after `0x5d` fetched them, each pair timed with
+the SAME spans at 600/620/640 after `0x6d` fetched them, each pair timed with
 `rdtsc` on its own side. Every read's byte count is checked, the hint must
 have fetched exactly as many sectors as the span it aimed at, and each warmed
 read must be strictly cheaper than its cold twin.
@@ -7166,7 +9674,7 @@ result window is unchanged at twelve pages: the nested record sits at
 `BUF+20640`, the `..` refusal at `BUF+20760` and the timing scratch at
 `BUF+20768`.
 
-Checks after this slice: `./build.sh` PASS, 31 served calls (`0x40..0x5e`,
+Checks after this slice: `./build.sh` PASS, 31 served calls (`0x40..0x6e`,
 no new number -- the lookup gained depth, not a surface); `svc84_proof_test.sh`
 PASS with the BLOCK-NESTED and BLOCK-SPANS legs; the ledger gate unchanged.
 

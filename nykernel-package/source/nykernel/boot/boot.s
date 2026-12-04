@@ -39,7 +39,11 @@ multiboot_header:
     .long 20
     .long 1024
     .long 768
-    .long 32
+    # Depth 0 = no preference: the loader keeps its own gfxmode. The
+    # driver binds both 24bpp and 32bpp, so a machine that only offers
+    # 24bpp direct colour still comes up, while QEMU's 32bpp path avoids
+    # the emulated 24bpp byte-write slow path.
+    .long 0
     # end tag (type=0, flags=0, size=8) -- required, terminates the tag list
     .align 8
     .word 0
