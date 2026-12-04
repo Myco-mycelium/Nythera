@@ -294,8 +294,13 @@ fi
 # ImageBase, and the boot parses its export table out of the mapped bytes --
 # so a linker change that moved `.text` (or the export it names) is caught
 # here, where the reason is obvious, rather than as a boot-time ProcNotFound.
+# The CI runner's toolchain emits the same single-export stub with an
+# 8-byte `.text` (it adds no tail padding at all). The export RVA, the
+# DYNAMIC_IMAGE_BASE and every `.data` address are unchanged, so this is the
+# same named minimal layout.
 if [[ "$_win32_dyn" != "0000190200001000 00000028" && \
-      "$_win32_dyn" != "0000190200001000 00000010" ]]; then
+      "$_win32_dyn" != "0000190200001000 00000010" && \
+      "$_win32_dyn" != "0000190200001000 00000008" ]]; then
     echo "FAIL: nyrqis_dyn.dll .text drifted ($_win32_dyn); update experimental::win32_demo's DYNAMIC_IMAGE_BASE and expected dynamic export pins" >&2; exit 1
 fi
 # The second provider's window: its two exports must stay inside it, and its
