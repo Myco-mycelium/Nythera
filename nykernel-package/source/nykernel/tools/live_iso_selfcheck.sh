@@ -16,9 +16,12 @@
 # What it does, in order:
 #
 #   1. requires a PASS receipt that actually covers the discs and the kernel
-#      build on disk. That receipt is the thing the mutation must NOT inherit;
-#      without one the run would prove nothing, so it refuses and names the
-#      command that earns one.
+#      build on disk AT BOTH RAM SIZES -- all four legs. The gate skips an 8GiB
+#      leg when the host cannot give QEMU that much RAM, and a two-leg PASS is
+#      not evidence about four, so a receipt that is missing a leg makes this
+#      tool refuse instead of passing. That receipt is the thing the mutation
+#      must NOT inherit; without one the run would prove nothing, so it refuses
+#      and names the command that earns one.
 #   2. backs up both discs, both recorded digests and the receipt, and restores
 #      them from an EXIT trap as well as on the normal path, so an interrupt
 #      cannot leave a mutant disc or a FAIL receipt in the tree.
@@ -184,15 +187,31 @@ echo "==> the receipt this mutation must not inherit"
 BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 REAL_BIOS_SHA="$(disc_sha "$BIOS")"
 REAL_UEFI_SHA="$(disc_sha "$UEFI")"
+# A receipt records only the legs the gate actually ran, and the gate skips an
+# 8GiB leg -- printing SKIP -- when this host cannot give QEMU 8GiB of guest
+# RAM. This check exists to exercise both discs at both RAM sizes, so a receipt
+# without those legs is a reason to stop, not something to mutate: running on
+# would PASS a check that never saw the case the 8GiB legs were added for.
+MISSING_LEGS=""
+for leg in bios uefi bios-8192 uefi-8192; do
+    [[ -n "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" ]] || MISSING_LEGS="$MISSING_LEGS $leg"
+done
+[[ -z "$MISSING_LEGS" ]] || refuse "$RECEIPT does not record$MISSING_LEGS -- the gate leaves out any leg it could not run, and it SKIPS the 8GiB legs on a host that cannot give QEMU 8GiB.
+        This check must exercise both discs at both RAM sizes, so it cannot report PASS without them.
+        earn a four-leg PASS on a machine with 8GiB, then re-run: $GATE --boot --uefi-boot"
 claim=1
 [[ "$(receipt field "$RECEIPT" verdict || true)" == "PASS" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.bios.iso_sha256 || true)" == "$REAL_BIOS_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.uefi.iso_sha256 || true)" == "$REAL_UEFI_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.uefi.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.bios-8192.iso_sha256 || true)" == "$REAL_BIOS_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.uefi-8192.iso_sha256 || true)" == "$REAL_UEFI_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.bios-8192.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.uefi-8192.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
 [[ "$claim" -eq 1 ]] || refuse "$RECEIPT is not a PASS covering the discs and kernel on disk -- there is no verdict for a failed boot to inherit, so this run would prove nothing.
         earn one first: $GATE --boot --uefi-boot"
-ok "a PASS receipt covers these discs and kernel $BUILD_SHA -- that is the claim a failed boot must replace, not reuse"
+ok "a PASS receipt covers both discs at 2GiB and 8GiB and kernel $BUILD_SHA -- that is the claim a failed boot must replace, not reuse"
 
 # ---- backup, then mutate ONE leg -----------------------------------------
 cp "$BIOS" "$TMP/bios.iso" && cp "$UEFI" "$TMP/uefi.iso" \
@@ -369,7 +388,7 @@ else
             bad "the 8GiB UEFI FAIL leg still names a booted kernel"
         fi
     else
-        echo "  note: no 8GiB UEFI leg in the receipt -- this host could not give QEMU 8GiB, so it was skipped"
+        bad "the FAIL receipt has no 8GiB UEFI leg -- the gate skipped it because this host could not give QEMU 8GiB, so this run did not exercise four legs"
     fi
     if [[ "$(receipt field "$RECEIPT" legs.bios-8192.verdict || true)" == "PASS" ]]; then
         ok "and the 8GiB BIOS leg is PASS -- the 8GiB failure is confined to the UEFI disc"
@@ -425,7 +444,7 @@ if [[ -n "$RE_BIOS8$RE_UEFI8" ]]; then
         bad "an 8GiB leg names a different kernel (bios-8192 ${RE_BIOS8:-none}, uefi-8192 ${RE_UEFI8:-none})"
     fi
 else
-    echo "  note: no 8GiB leg in the re-earned receipt -- this host could not give QEMU 8GiB, so the claim is 2GiB only"
+    bad "the re-earned receipt has no 8GiB leg -- the gate skipped it because this host could not give QEMU 8GiB, so this run did not exercise four legs"
 fi
 if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"
