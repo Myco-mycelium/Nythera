@@ -1153,3 +1153,72 @@ jobs:
           fi
           exit $S
 
+  kernel-proofs:
+    name: Kernel proof gates (ring-3 0x84 + forced 24bpp)
+    # These are separate from kernel-boot because the ring-3 proof boots a
+    # deliberately slow path: its four PLATFORM_SET switches each repaint the
+    # whole 1024x768 shell, which is ~10 minutes under TCG. Keeping them in
+    # their own job means a proof regression does not consume the boot job's
+    # budget, and each gate still gets a diffable receipt.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: nykernel-package/source/nykernel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rust-src
+      - name: Install the emulation + ISO toolchain
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 mtools grub-pc-bin xorriso
+      - name: clippy for the shadowing gate
+        run: rustup component add clippy
+      - name: Ring-3 0x84 proof (real int 0x84 from CPL 3)
+        # The gate builds the kernel itself. SVC84_TIMEOUT is the number of
+        # real seconds its verdict may take; four repaints need ~10 min here,
+        # so the CI budget is deliberately above the local default.
+        run: |
+          mkdir -p target
+          set +e
+          SVC84_TIMEOUT=1200 SHADOW_CHECK_REQUIRED=1 ./tools/run_gate.sh svc84_proof_test.sh > target/svc84-gate.log 2>&1; S=$?
+          set -e
+          cat target/svc84-gate.log
+          if [[ $S -ne 0 ]]; then
+            . /etc/os-release
+            echo "::error::Svc84gate env: $PRETTY_NAME / $(qemu-system-x86_64 --version 2>&1 | head -1) / rustc $(rustc -vV | sed -n 's/^release: //p')"
+            ./tools/ci_emit_annotations.sh target/svc84-gate.log Svc84gate || true
+          elif ! grep -q '"verdict": "PASS"' target/receipts/svc84_proof_test.json; then
+            echo "::error::no PASS receipt at target/receipts/svc84_proof_test.json -- the gate's own verdict is missing"
+            exit 1
+          fi
+          exit $S
+      - name: Forced 24bpp framebuffer (GRUB gfxmode=1024x768x24)
+        # Reuses the kernel the proof gate just built. The gate refuses to
+        # pass unless the kernel's own display line says 24bpp and the shell
+        # read-back verified, so a host whose GRUB silently falls back to
+        # 32bpp fails instead of testing the same path twice.
+        if: always()
+        run: |
+          mkdir -p target
+          set +e
+          ./tools/run_gate.sh framebuffer_24bpp_test.sh > target/fb24-gate.log 2>&1; S=$?
+          set -e
+          cat target/fb24-gate.log
+          if [[ $S -ne 0 ]]; then
+            ./tools/ci_emit_annotations.sh target/fb24-gate.log Fb24gate || true
+          elif ! grep -q '"verdict": "PASS"' target/receipts/framebuffer_24bpp_test.json; then
+            echo "::error::no PASS receipt at target/receipts/framebuffer_24bpp_test.json -- the gate's own verdict is missing"
+            exit 1
+          fi
+          exit $S
+      - name: Proof gate receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-proof-receipts
+          path: |
+            target/receipts/svc84_proof_test.*
+            target/receipts/framebuffer_24bpp_test.*
+          if-no-files-found: warn
+

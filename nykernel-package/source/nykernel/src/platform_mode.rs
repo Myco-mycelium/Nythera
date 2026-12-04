@@ -364,11 +364,15 @@ pub fn apply(platform: Platform, mode: DeviceMode, fb: &mut Framebuffer) -> Skin
     }
 }
 
-/// Runtime switch: repaints the device chrome (so no pixel of the old
-/// posture can survive), then applies the requested identity. This is
-/// the public switch the hotkey window and a future session owner use.
+/// Runtime identity switch: repaint the shell and apply the requested
+/// identity. `apply` -> `render_identity` starts with a full-screen fill and
+/// draws the complete named shell, so a preceding `device_mode::render` was
+/// always overwritten pixel-for-pixel. Dropping it halves the work of every
+/// identity switch (the ring-3 proof makes four, each of which used to
+/// repaint the 1024x768 shell twice). A form-factor change still goes through
+/// `switch_mode_bound`, which re-renders the DEVICE chrome before applying
+/// the identity.
 pub fn switch(fb: &mut Framebuffer, mode: DeviceMode, platform: Platform) -> Skin {
-    let _ = device_mode::render(mode, fb);
     apply(platform, mode, fb)
 }
 
