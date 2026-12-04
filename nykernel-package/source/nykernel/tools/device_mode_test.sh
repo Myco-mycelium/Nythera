@@ -79,6 +79,10 @@ if ! ./build.sh >"$WORK/build.log" 2>&1; then
     tail -20 "$WORK/build.log"
     exit 1
 fi
+# The build log keeps the shadowing verdict, but run_gate only records this
+# gate's stdout. Echo it so the CI step's "must have RUN" assertion can see
+# that SHADOW_CHECK_REQUIRED actually reached a verdict.
+grep -m1 "^shadow check:" "$WORK/build.log" || true
 
 # --- one boot + screenshot ------------------------------------------------
 # boot_mode <label> <cmdline-or-empty> <expect-mode> <expect-source>
