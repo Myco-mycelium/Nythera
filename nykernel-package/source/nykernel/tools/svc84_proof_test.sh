@@ -136,8 +136,15 @@ setsid qemu-system-x86_64 -m 512 \
     >"$WORK/qemu.log" 2>&1 &
 QPID=$!
 
-waited=0
-while [[ $waited -lt 240 ]]; do
+# Seconds, via tools/deadline.sh. The old bound counted polls of 0.5 s as if
+# they were seconds, so "240" waited 120 s. A software-rendered shell under
+# TCG can exceed that before the ring-3 proof reaches its verdict. Override
+# with SVC84_TIMEOUT for slower hosts; the proof's four identity switches each
+# repaint the whole 1024x768 shell twice.
+SVC84_TIMEOUT=${SVC84_TIMEOUT:-600}
+. tools/deadline.sh
+deadline=$(deadline_in "$SVC84_TIMEOUT")
+while ! deadline_passed "$deadline"; do
     # Wait for the verdict to be FINISHED, not merely started. The old
     # condition broke on the verdict's own prefix, and a line that long is
     # written in pieces: the kill below could land in the middle of it and
@@ -147,8 +154,7 @@ while [[ $waited -lt 240 ]]; do
     # presence means the line is whole.
     grep -qE "service-0x84 proof: a ring-3 program.*-- (OK|FAILED)" "$SERIAL" 2>/dev/null && break
     grep -q "KERNEL PANIC" "$SERIAL" 2>/dev/null && break
-    sleep 0.5
-    waited=$((waited + 1))
+    sleep 0.2
 done
 kill -- -"$QPID" 2>/dev/null
 sleep 1
@@ -176,7 +182,7 @@ fi
 # this catches. REFUSAL-MATRIX arrived with the per-row matrix (2026-11-17) and
 # grows by CELLS, not by legs: its row count is pinned separately below, so a
 # cell that silently stopped being probed is not hidden by a stable leg count.
-EXPECTED_LEGS="${SVC84_EXPECTED_LEGS:-27}"
+EXPECTED_LEGS="${SVC84_EXPECTED_LEGS:-31}"
 
 if grep -q "KERNEL PANIC" "$SERIAL"; then
     bad "the kernel panicked before the proof finished"

@@ -58,9 +58,9 @@ FAILS=0
 ok()  { echo "  OK: $*"; }
 bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 
-# Seconds to wait for the kernel's FINAL frame ("screen: settled"). The wait
-# loop below polls twice a second, so its bound is doubled; a software-rendered
-# shell under TCG can take well past 90 s to reach the final repaint.
+# Seconds to wait for the kernel's FINAL frame ("screen: settled"). Timed with
+# tools/deadline.sh, so this is real seconds; a software-rendered shell under
+# TCG can take well past 90 s to reach the final repaint.
 QUIET_TIMEOUT=300
 
 command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "FAIL: qemu-system-x86_64 missing"; exit 1; }
@@ -115,8 +115,10 @@ EOF
     local qpid=$!
 
     # Wait for the kernel's own device-mode verdict (or a panic/timeout).
-    local waited=0
-    while [[ $waited -lt $((QUIET_TIMEOUT * 2)) ]]; do
+    . tools/deadline.sh
+    local deadline
+    deadline=$(deadline_in "$QUIET_TIMEOUT")
+    while ! deadline_passed "$deadline"; do
         # The FINAL frame: the session identity repaints the screen after the
         # device-mode verdict, so the dump waits for the line printed once the
         # display has stopped changing.
@@ -125,8 +127,7 @@ EOF
            && grep -q "platform:" "$serial" 2>/dev/null \
            && grep -q "locked screen: identity not painted" "$serial" 2>/dev/null; then break; fi
         if grep -q "KERNEL PANIC" "$serial" 2>/dev/null; then break; fi
-        sleep 0.5
-        waited=$((waited + 1))
+        sleep 0.2
     done
     if ! grep -q "screen: settled" "$serial" 2>/dev/null \
        && ! grep -q "locked screen: identity not painted" "$serial" 2>/dev/null; then

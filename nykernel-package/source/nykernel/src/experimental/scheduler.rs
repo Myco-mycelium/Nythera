@@ -53,9 +53,14 @@ use crate::memory::frame_allocator::BumpFrameAllocator;
 use crate::memory::kernel_stack::{self, GuardedStack};
 use crate::serial_println;
 
-/// Usable pages per task stack (4 pages = 16 KiB, unchanged from the
-/// previous heap allocation), with a guard page directly below them.
-const TASK_STACK_PAGES: u64 = 4;
+/// Usable pages per task stack (32 pages = 128 KiB), with a guard page
+/// directly below them. 4 pages was enough for the shallow calls the
+/// scheduler demos made, but not for a ring-3 `PLATFORM_SET`: its shell
+/// repaint is a deep debug-build call chain (device chrome -> shell
+/// renderer -> font atlas) and overflowed the 16 KiB guard at the first
+/// glyph. The budget is per task and the region is monotonic, so this is
+/// address space and a few frames per task, not a global stack.
+const TASK_STACK_PAGES: u64 = 32;
 
 /// NPS-002 §5's process lifecycle states, in the order the spec
 /// numbers them. `TaskControlBlock.state` starts at `Created`, the

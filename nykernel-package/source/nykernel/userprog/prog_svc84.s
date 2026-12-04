@@ -2623,7 +2623,7 @@ _start:
     mov %r12, 8072(%rbx)
     mov $6, %rdi
     mov %r12, %rsi
-    lea 33792(%rbx), %rdx
+    lea 32768(%rbx), %rdx
     mov $512, %r10
     xor %r8, %r8
     mov $0x59, %rax
@@ -2684,7 +2684,7 @@ _start:
 
     /* 25g. A NESTED path (two components): the SAME 0x6e must descend into
        the NESTED directory and name NOTE.TXT;1 there. Ack at BUF+8176, the
-       record's extent at BUF+20632. */
+       record's extent at BUF+33472. */
     mov $6, %rdi
     lea .Lnested_name(%rip), %rsi
     lea 33280(%rbx), %rdx
@@ -2694,7 +2694,7 @@ _start:
     int $0x84
     mov %rax, 8176(%rbx)
     mov 33280(%rbx), %r12
-    mov %r12, 33480(%rbx)
+    mov %r12, 33472(%rbx)
     mov 33288(%rbx), %r13
     /* 25h. Read the whole 128-byte file the nested lookup named into
        BUF+20512. Ack at BUF+8184. */
@@ -2722,7 +2722,7 @@ _start:
        500/520/540) each timed with rdtsc, then the SAME span at
        600/620/640 after 0x6d brought it in -- the device work happens in
        the hint, so the timed read is memory copies. Per size, stride 40
-       bytes at BUF+20640: cold cycles +0, warm +8, cold ack +16, warm ack
+       bytes at BUF+33488: cold cycles +0, warm +8, cold ack +16, warm ack
        +24, hint ack +32. */
     /* ---- 1 sector ---- */
     rdtsc

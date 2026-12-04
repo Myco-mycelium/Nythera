@@ -1931,7 +1931,7 @@ fn serve_proof_done(a0: u64, a1: u64, from_ring3: bool) -> i64 {
     let mut spans = [(0u64, 0u64, 0u64); 3];
     let mut spans_ok = true;
     for (i, sectors) in [1u64, 2, 4].iter().enumerate() {
-        let base = 20640 + 40 * i as u64;
+        let base = 33488 + 40 * i as u64;
         let cold = read_q(base).max(0) as u64;
         let warm = read_q(base + 8).max(0) as u64;
         let bytes = sectors * 2048;
