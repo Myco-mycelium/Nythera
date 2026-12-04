@@ -141,7 +141,7 @@ QPID=$!
 # TCG can exceed that before the ring-3 proof reaches its verdict. Override
 # with SVC84_TIMEOUT for slower hosts; the proof's four identity switches each
 # repaint the whole 1024x768 shell twice.
-SVC84_TIMEOUT=${SVC84_TIMEOUT:-600}
+SVC84_TIMEOUT=${SVC84_TIMEOUT:-900}
 . tools/deadline.sh
 deadline=$(deadline_in "$SVC84_TIMEOUT")
 while ! deadline_passed "$deadline"; do
