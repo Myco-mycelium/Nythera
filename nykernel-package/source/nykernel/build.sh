@@ -64,6 +64,14 @@ fi
 if [[ "${1:-}" == "--qemu-test" || "${2:-}" == "--qemu-test" ]]; then
     FEATURES+=(--features qemu_test)
 fi
+# Extra cargo features, set by tools/live_iso_selfcheck.sh for its size-gated
+# mutant build. The selfcheck needs a failure that depends on the GUEST'S SIZE,
+# so it asks this script to build the real sources with one feature armed --
+# never a binary it patched by hand, which would prove nothing about this tree.
+# Empty in every normal build.
+if [[ -n "${NYKERNEL_EXTRA_FEATURES:-}" ]]; then
+    FEATURES+=(--features "$NYKERNEL_EXTRA_FEATURES")
+fi
 
 # A Windows host (Git Bash/MSYS2) has no distro binutils or boot tooling, and
 # no single GNU ld there supports both the ELF64 and the PE32+ links this

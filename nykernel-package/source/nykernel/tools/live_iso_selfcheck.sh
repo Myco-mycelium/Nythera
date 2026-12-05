@@ -39,21 +39,36 @@
 #      its own integrity line, and a receipt on disk reading verdict FAIL with
 #      the UEFI leg FAIL, NO booted kernel and the mutant's digest -- i.e. a
 #      refusal, not the previous PASS wearing a new timestamp.
-#   5. restores the discs byte-for-byte (cmp, then sha256sum -c), re-runs the
-#      gate, and requires a PASS receipt naming every leg it ran and this
-#      kernel. The 8GiB legs are checked when the host could run them.
-#   6. leaves the tree as it found it: a re-earned receipt that is the same
-#      claim as the recorded one (only "generated" differs) is replaced by the
-#      recorded bytes, because a timestamp is not evidence and a dirty tree is
-#      the worse artifact. If the claim genuinely CHANGED, the new receipt is
-#      kept and this check FAILS, saying it has to be committed: the one
-#      outcome it must never produce is "PASS" over a modified dist/.
+#   5. restores the discs byte-for-byte (cmp, then sha256sum -c) and proves the
+#      restore against the recorded digests. The 8GiB legs are checked when the
+#      host could run them.
+#   6. then mutates the KERNEL instead of the disc: it rebuilds this tree with
+#      the `mutant_ram_above_window` feature, which arms a fault that fires
+#      only when the guest's memory map names RAM at or above the 4GiB identity
+#      window -- reachable at -m 8192, unreachable at -m 2048 -- packages BOTH
+#      discs from that kernel, and requires the gate to go RED on the two 8GiB
+#      legs while the SAME discs stay green at 2GiB, with a FAIL receipt whose
+#      8GiB legs name no booted kernel and no usable count. Mutation 1 reddens
+#      both UEFI legs at once and so cannot show that an 8GiB leg fails for a
+#      reason of its own; this one is the only evidence that the big-guest legs
+#      measure something the small ones do not.
+#   7. re-runs the gate over the restored discs, requires a PASS receipt naming
+#      every leg it ran and this kernel, and leaves the tree as it found it: a
+#      re-earned receipt that is the same claim as the recorded one (only
+#      "generated" differs) is replaced by the recorded bytes, because a
+#      timestamp is not evidence and a dirty tree is the worse artifact. If the
+#      claim genuinely CHANGED, the new receipt is kept and this check FAILS,
+#      saying it has to be committed: the one outcome it must never produce is
+#      "PASS" over a modified dist/.
 #
-# Cost: two real gate runs of four boots each (BIOS and UEFI at 2GiB and
-# 8GiB). The BIOS legs answer in under a minute; the mutant UEFI legs are the
-# expensive part, because the firmware sits in its shell and the runner waits
-# out the transcript bound (1200 s) before calling them failed. That is the
-# price of not editing a transcript.
+# Cost: three real gate runs of four legs each (BIOS and UEFI at 2GiB and
+# 8GiB), plus one full kernel build for the size-gated mutant. The BIOS legs
+# answer in under a minute; the mutant UEFI leg in run 1 is the expensive part,
+# because the firmware sits in its shell and the runner waits out the
+# transcript bound (1200 s) before calling it failed -- the price of not
+# editing a transcript. The size-gated mutant dies by triple fault, which QEMU
+# (-no-reboot) turns into an immediate exit, so its legs fail in seconds instead
+# of sitting in a handler's hlt loop.
 #
 # Requires the toolchain the gate itself needs -- qemu-system-x86_64, xorriso,
 # mformat/mcopy/mmd and the OVMF blobs -- on PATH; ./tools/install_boot_tools.sh
@@ -146,21 +161,72 @@ TMP="$(mktemp -d)"
 MUTATED=0
 KEEP_RECEIPT=0
 
-# Put the real disc and its digest back. Called on the normal path and from the
-# trap below: a self-check that can leave a sabotaged disc in dist/ is worse
-# than no self-check.
+# ---- the build outputs a mutant kernel rewrites ---------------------------
+# build.sh writes these on every run: the kernel image, the stub's pinned
+# digest of it, the carrier signed over it and the dbx payloads. They are
+# gitignored build state rather than artifacts, but a mutant copy left behind is
+# a kernel nobody asked for the next time `make_live_iso.sh --no-build` packages
+# one -- so they are backed up before the mutant build and put back afterwards,
+# exactly like the discs. Two of them are TRACKED (the negative carrier and the
+# kernel record it was signed over): leaving those rewritten would dirty the
+# tree this tool promises to leave as it found it.
+GEN_FILES="target/kernel.elf
+uefi/src/kernel.sha256
+uefi/src/carrier.der
+uefi/src/trusted-root.der
+uefi/src/dbx-update-payload.der
+uefi/src/dbx-update-kek.der
+uefi/src/dbx-update-stranger.der
+uefi/src/carrier-neg-attrs.der
+uefi/tools/trust/carrier-neg-attrs.kernel"
+BACKED_GEN=0
+
+backup_generated() {
+    local f
+    mkdir -p "$TMP/gen" || return 1
+    while IFS= read -r f; do
+        [[ -e "$f" ]] || continue
+        mkdir -p "$TMP/gen/$(dirname "$f")" && cp "$f" "$TMP/gen/$f" || return 1
+    done <<< "$GEN_FILES"
+    BACKED_GEN=1
+}
+
+# Put each file back as it was; one that did not exist before the mutant build is
+# removed rather than left as a mutant. Idempotent, so the EXIT trap can run it
+# after the normal path already has.
+restore_generated() {
+    [[ "$BACKED_GEN" -eq 1 ]] || return 0
+    local f
+    while IFS= read -r f; do
+        if [[ -e "$TMP/gen/$f" ]]; then
+            mkdir -p "$(dirname "$f")" && cp "$TMP/gen/$f" "$f" \
+                || { bad "could not restore $f"; return 1; }
+        else
+            rm -f "$f" || { bad "could not remove the mutant $f"; return 1; }
+        fi
+    done <<< "$GEN_FILES"
+    BACKED_GEN=0
+}
+
+# Put the real discs and every digest back. Called on the normal path and from
+# the trap below: a self-check that can leave a sabotaged disc in dist/ is worse
+# than no self-check. Both mutations go through it, which is why it covers both
+# discs and the kernel digest rather than just the UEFI pair.
 restore_discs() {
     [[ "$MUTATED" -eq 1 ]] || return 0
-    if cp "$TMP/uefi.iso" "$UEFI" && cp "$TMP/uefi.iso.sha256" "$UEFI_SHA"; then
+    if cp "$TMP/uefi.iso" "$UEFI" && cp "$TMP/uefi.iso.sha256" "$UEFI_SHA" \
+            && cp "$TMP/bios.iso" "$BIOS" && cp "$TMP/bios.iso.sha256" "$BIOS_SHA" \
+            && cp "$TMP/kernel.sha256" "$KERNEL_SHA_FILE"; then
         MUTATED=0
         return 0
     fi
-    bad "could not put $UEFI and its digest back from $TMP"
+    bad "could not put the discs, their digests or the kernel digest back from $TMP"
     return 1
 }
 
 restore_tree() {
     restore_discs >/dev/null 2>&1 || true
+    restore_generated >/dev/null 2>&1 || true
     [[ "$KEEP_RECEIPT" -eq 1 ]] || cp "$TMP/receipt.json" "$RECEIPT" 2>/dev/null
     rm -rf "$TMP"
 }
@@ -198,6 +264,12 @@ echo "==> the receipt this mutation must not inherit"
 BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 REAL_BIOS_SHA="$(disc_sha "$BIOS")"
 REAL_UEFI_SHA="$(disc_sha "$UEFI")"
+# What target/kernel.elf held when this run started. The mutant kernel must not
+# survive the restore, and the reference is THIS, not the committed digest: the
+# gate tolerates a build that is newer than the packaging, so a tree that is
+# legitimately out of step with dist/ must not fail the restore check.
+PRE_KERNEL_SHA=""
+[[ -s target/kernel.elf ]] && PRE_KERNEL_SHA="$(disc_sha target/kernel.elf)"
 # The identity window's size, read from its one definition (the gate reads the
 # same file, so neither tool carries a second copy of the number).
 identity_window_mib() {
@@ -269,9 +341,16 @@ CLAIM_BIOS8_USE="$(receipt field "$RECEIPT" legs.bios-8192.usable_mib || true)"
 ok "a PASS receipt covers both discs at 2GiB and 8GiB, kernel $BUILD_SHA, and the usable memory each leg counted ($CLAIM_BIOS_USE MiB at 2GiB, $CLAIM_BIOS8_USE MiB at 8GiB) -- that is the claim a failed boot must replace, not reuse"
 
 # ---- backup, then mutate ONE leg -----------------------------------------
-cp "$BIOS" "$TMP/bios.iso" && cp "$UEFI" "$TMP/uefi.iso" \
-    && cp "$UEFI_SHA" "$TMP/uefi.iso.sha256" && cp "$RECEIPT" "$TMP/receipt.json" \
-    || refuse "could not back up the discs, the digest and the receipt into $TMP"
+# Both discs, all three digests (each ISO's, and the kernel's) and the receipt,
+# because the second mutation repacks BOTH discs and re-records the kernel
+# digest: a backup that covered only the UEFI pair would leave a mutant BIOS
+# disc in dist/.
+cp "$BIOS" "$TMP/bios.iso" && cp "$BIOS_SHA" "$TMP/bios.iso.sha256" \
+    && cp "$UEFI" "$TMP/uefi.iso" && cp "$UEFI_SHA" "$TMP/uefi.iso.sha256" \
+    && cp "$KERNEL_SHA_FILE" "$TMP/kernel.sha256" && cp "$RECEIPT" "$TMP/receipt.json" \
+    || refuse "could not back up the discs, their digests, the kernel digest and the receipt into $TMP"
+backup_generated \
+    || refuse "could not back up the build outputs the mutant kernel rewrites into $TMP/gen"
 
 # The El Torito layout this mutation must reproduce: same EFI image path, same
 # platform, bootable, non-emulated. Size and LBA are expected to differ (the
@@ -468,9 +547,168 @@ else
     bad "a restored disc does not match its recorded digest"
 fi
 
+# ---- mutation 2: a kernel that fails only the BIG guest -------------------
+echo
+echo "==> mutation 2: a kernel that fails a guest whose map has RAM above the window"
+# Mutation 1 can only fail an instance of a disc, so it reddens both UEFI legs
+# at once. What it cannot show is that an 8GiB leg can fail for a reason of its
+# own -- the case those legs were added for, RAM the boot page tables never map.
+# This mutation is gated on the GUEST'S SIZE instead: the tree is rebuilt with
+# one feature that arms a fault when the memory map names RAM at or above the
+# 4GiB identity window, so the same disc boots at -m 2048 and dies at -m 8192.
+MUTANT_BUILD_LOG="$WORK/build-mutant.log"
+MUTANT_BUILD_OK=0
+if NYKERNEL_STRIP_DEBUG=1 NYKERNEL_EXTRA_FEATURES=mutant_ram_above_window \
+        ./build.sh > "$MUTANT_BUILD_LOG" 2>&1; then
+    MUTANT_BUILD_OK=1
+    ok "rebuilt this tree with mutant_ram_above_window armed (real sources, one feature)"
+else
+    bad "the mutant kernel build failed -- see $MUTANT_BUILD_LOG"
+    tail -12 "$MUTANT_BUILD_LOG" | sed 's/^/        /'
+fi
+MUTANT_KERNEL_SHA=""
+[[ -s target/kernel.elf ]] && MUTANT_KERNEL_SHA="$(disc_sha target/kernel.elf)"
+MUTANT_ARMED=0
+if [[ "$MUTANT_BUILD_OK" -eq 1 && -n "$MUTANT_KERNEL_SHA" && "$MUTANT_KERNEL_SHA" != "$BUILD_SHA" ]]; then
+    ok "the mutant kernel is a different build from the recorded one ($MUTANT_KERNEL_SHA)"
+    MUTANT_ARMED=1
+elif [[ "$MUTANT_BUILD_OK" -eq 1 ]]; then
+    bad "the mutant kernel is byte-identical to the recorded build -- the feature changed nothing, so this mutation would prove nothing"
+fi
+if [[ "$MUTANT_ARMED" -eq 1 ]]; then
+    # make_live_iso.sh rewrites both discs, their digests and the kernel digest,
+    # so the restore is armed BEFORE it runs: a failure halfway through the
+    # repack must not leave a mutant BIOS disc beside a real UEFI one.
+    MUTATED=1
+    if ./tools/make_live_iso.sh --no-build > "$WORK/make-mutant.log" 2>&1; then
+        ok "packaged both discs from the mutant kernel"
+    else
+        bad "make_live_iso.sh --no-build failed on the mutant kernel -- see $WORK/make-mutant.log"
+        tail -12 "$WORK/make-mutant.log" | sed 's/^/        /'
+        MUTANT_ARMED=0
+    fi
+fi
+if [[ "$MUTANT_ARMED" -eq 1 ]]; then
+    if [[ "$(tr -d '\n\r' < "$KERNEL_SHA_FILE")" == "$MUTANT_KERNEL_SHA" ]]; then
+        ok "and recorded it as the build both discs come from, so the discs and the claim agree"
+    else
+        bad "$KERNEL_SHA_FILE does not name the mutant kernel: the run below would fail as a stale claim, not as a size-gated one"
+        MUTANT_ARMED=0
+    fi
+fi
+
+if [[ "$MUTANT_ARMED" -eq 1 ]]; then
+    echo "==> run 2: the discs must boot at 2GiB and go RED at 8GiB"
+    LOG3="$WORK/check-live-mutant-ram.log"
+    "$GATE" --boot --uefi-boot > "$LOG3" 2>&1
+    S3=$?
+    if [[ "$S3" -eq 0 ]]; then
+        bad "the gate PASSED a kernel that dies in every 8GiB guest -- its 8GiB legs do not depend on the boot verdict"
+        tail -12 "$LOG3" | sed 's/^/        /'
+    else
+        ok "the gate exited $S3 on a kernel that dies in an 8GiB guest"
+    fi
+    # The failure has to be SIZED. The same discs and the same kernel boot at
+    # 2GiB, so a red 8GiB leg is evidence about the guest and not about the disc
+    # -- which is exactly what mutation 1 cannot show.
+    if grep -qF "binds framebuffer + ps2-aux and verifies the display (-m 2048)" "$LOG3"; then
+        ok "the 2GiB BIOS leg is green on the mutant disc"
+    else
+        bad "the mutant kernel did not boot the BIOS disc at 2GiB either, so nothing here is about the big guest"
+    fi
+    if grep -qF "shell rendered and verified (-m 2048)" "$LOG3"; then
+        ok "and the 2GiB UEFI leg is green on it too"
+    else
+        bad "the mutant kernel did not boot the UEFI disc at 2GiB either"
+    fi
+    if grep -qF "did not reach the kernel's device-mode/autoload verdict at -m 8192" "$LOG3"; then
+        ok "the 8GiB BIOS leg went RED"
+    else
+        bad "the 8GiB BIOS leg did not go red on a kernel that cannot survive that guest"
+    fi
+    if grep -qF "the UEFI disc did not reach the stub+display verdict at -m 8192" "$LOG3"; then
+        ok "and the 8GiB UEFI leg went RED"
+    else
+        bad "the 8GiB UEFI leg did not go red"
+    fi
+    # Name WHY they went red. A leg that failed for a toolchain reason would also
+    # exit non-zero and would say nothing about the size gate.
+    for leg_log in target/live-iso-check-8192.log target/live-uefi-check-8192.log; do
+        if grep -qF "MUTANT: memory map names RAM at or above the identity window" "$leg_log"; then
+            ok "$(basename "$leg_log") carries the kernel's own mutant line -- that fault is why the leg died"
+        else
+            bad "$leg_log does not carry the armed fault's line, so the 8GiB leg failed for some other reason"
+        fi
+    done
+    if grep -qF "MUTANT:" target/live-iso-check-2048.log target/live-uefi-check-2048.log; then
+        bad "a 2GiB transcript carries the mutant line, so the fault is not gated on the guest's size"
+    else
+        ok "and no 2GiB transcript carries it: the fault fires only when the map has RAM above the window"
+    fi
+
+    echo "==> the receipt minted by the size-gated failure"
+    if [[ "$(receipt field "$RECEIPT" verdict || true)" == "FAIL" ]]; then
+        ok "the receipt reads verdict FAIL"
+    else
+        bad "the receipt reads verdict '$(receipt field "$RECEIPT" verdict || true)' after the 8GiB legs failed"
+    fi
+    for leg in bios uefi; do
+        if [[ "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" == "PASS" ]]; then
+            ok "leg $leg is PASS -- a red 8GiB leg did not take the 2GiB verdict with it"
+        else
+            bad "leg $leg is recorded '$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)' although it booted"
+        fi
+    done
+    for leg in bios-8192 uefi-8192; do
+        if [[ "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" == "FAIL" ]]; then
+            ok "leg $leg is recorded FAIL"
+        else
+            bad "leg $leg is recorded '$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)' after failing"
+        fi
+        if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.booted_kernel_sha256" || true)" ]]; then
+            ok "and it names no booted kernel"
+        else
+            bad "the FAIL leg $leg still names a booted kernel -- the receipt credits a boot that never reached a verdict"
+        fi
+        if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.usable_mib" || true)" ]]; then
+            ok "and no usable-memory figure either"
+        else
+            bad "the FAIL leg $leg records a usable-memory figure"
+        fi
+    done
+    cp "$RECEIPT" "$WORK/receipt-mutant-ram.json"
+
+    echo "==> restore the real discs and the build the tree started with"
+    restore_discs || bad "the restore reported a failure above"
+    restore_generated || bad "the build outputs could not be put back"
+    if cmp -s "$TMP/bios.iso" "$BIOS" && cmp -s "$TMP/uefi.iso" "$UEFI"; then
+        ok "both discs are byte-for-byte what they were before the mutant kernel"
+    else
+        bad "a disc does not match its backup after the restore"
+    fi
+    if ( cd dist && sha256sum -c nyrqis-live.iso.sha256 >/dev/null 2>&1 \
+            && sha256sum -c nyrqis-live-uefi.iso.sha256 >/dev/null 2>&1 ); then
+        ok "and both match their recorded digests again"
+    else
+        bad "a restored disc does not match its recorded digest"
+    fi
+    if [[ "$(tr -d '\n\r' < "$KERNEL_SHA_FILE")" == "$BUILD_SHA" ]]; then
+        ok "the recorded kernel digest is the build it was ($BUILD_SHA)"
+    else
+        bad "$KERNEL_SHA_FILE does not name $BUILD_SHA after the restore"
+    fi
+    if [[ -e "$TMP/gen/target/kernel.elf" ]]; then
+        if [[ "$(disc_sha target/kernel.elf)" == "$PRE_KERNEL_SHA" ]]; then
+            ok "and target/kernel.elf is the build this run started with ($PRE_KERNEL_SHA) -- not the mutant a later --no-build packaging would ship"
+        else
+            bad "target/kernel.elf is not the build this run started with after the restore"
+        fi
+    fi
+fi
+
 # ---- re-earn the PASS ----------------------------------------------------
 echo
-echo "==> run 2: the restored discs must earn a fresh PASS"
+echo "==> run 3: the restored discs must earn a fresh PASS"
 LOG2="$WORK/check-live-reearned.log"
 "$GATE" --boot --uefi-boot > "$LOG2" 2>&1
 S2=$?

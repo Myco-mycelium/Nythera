@@ -37,6 +37,10 @@
 #               counted (the "usable 4KiB frames" line): a count above the
 #               identity window is frames the boot page tables never mapped, so
 #               the gate bounds it rather than trusting the boot verdict alone.
+#               A leg that never reached its verdict records neither: no booted
+#               kernel and no usable count, because a digest or a frame count
+#               left behind by a boot that died is evidence the leg does not
+#               have. A red leg's transcript still holds both for the reader.
 #               Every run of this script then
 #               compares the receipt with the artefacts on disk, and a receipt
 #               that names a different kernel or a different ISO fails the
@@ -564,15 +568,28 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                         ok "and the kernel it loaded is $UBLD_KERNEL -- the build the tree records (-m $ram)"
                     fi
                     USABLE_MIB="$(usable_mib_from "$LOG")"
+                    # A leg that never reached the verdict records no usable
+                    # count, the same rule the BIOS leg follows: the kernel may
+                    # have printed the line before it died, but the leg got no
+                    # verdict out of it, and a figure on a FAIL leg reads as
+                    # evidence about a boot that did not finish.
                     if [[ $FAILS -eq $LEG_FAILS ]]; then
                         check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                        if [[ "$ram" == "8192" ]]; then
+                            REC_UEFI8_USABLE_MIB="$USABLE_MIB"
+                        else
+                            REC_UEFI_USABLE_MIB="$USABLE_MIB"
+                        fi
                     fi
-                    if [[ "$ram" == "8192" ]]; then
-                        REC_UEFI8_USABLE_MIB="$USABLE_MIB"
-                    else
-                        REC_UEFI_USABLE_MIB="$USABLE_MIB"
-                    fi
-                    LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$UBLD_KERNEL"
+                    # A leg that never reached the verdict names no booted
+                    # kernel, exactly as the BIOS leg does: the stub's digest
+                    # line says which bytes it LOADED, which is not the same
+                    # claim as having booted them. Recording it would let a
+                    # failed 8GiB leg read as evidence about a kernel it never
+                    # ran to a verdict.
+                    LEG_KERNEL=""
+                    [[ $FAILS -eq $LEG_FAILS ]] && LEG_KERNEL="$UBLD_KERNEL"
+                    LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$LEG_KERNEL"
                     if [[ "$ram" == "8192" ]]; then
                         LEG_UEFI_8192="$LEG_SPEC"
                     else

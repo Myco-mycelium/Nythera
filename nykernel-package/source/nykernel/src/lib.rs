@@ -121,6 +121,36 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         total_usable * 4 / 1024
     );
 
+    // ---- mutant: a size-gated fault, armed only by the selfcheck ----------
+    // `mutant_ram_above_window` is off in every shipped build. It exists so
+    // tools/live_iso_selfcheck.sh can prove the boot gate's 8GiB legs can
+    // actually go RED: the same disc that boots at -m 2048 fails at -m 8192,
+    // because only the big guest's map has RAM at or above the identity
+    // window. A leg that goes red is evidence; a leg that was never really
+    // run looks exactly like a green one from outside, and that is the shape
+    // of bug this fault is here to make visible.
+    #[cfg(feature = "mutant_ram_above_window")]
+    {
+        let window = identity_window::IDENTITY_WINDOW_BYTES;
+        let mut above: Option<(u64, u64)> = None;
+        multiboot.for_each_memory_region(|region| {
+            if above.is_none()
+                && region.region_type == multiboot::MemoryRegionType::Available
+                && region.base_addr >= window
+            {
+                above = Some((region.base_addr, region.length));
+            }
+        });
+        if let Some((base, length)) = above {
+            serial_println!(
+                "  MUTANT: memory map names RAM at or above the identity window: {:#x} + {:#x}",
+                base,
+                length
+            );
+            mutant_fault();
+        }
+    }
+
     // ---- ACPI: validate the RSDP, then reclaim reclaimable memory ----
     // Firmware marks the pages holding ACPI tables as `AcpiReclaimable`:
     // usable, but only once the OS has read what it needs. We reach the
@@ -1370,6 +1400,26 @@ fn experimental_gate_park_proof(
         if ok { "OK" } else { "FAILED" }
     );
     ok
+}
+
+/// The selfcheck's size-gated mutant (feature `mutant_ram_above_window`):
+/// end the guest here, and end it NOW. Loading an empty IDT makes the next
+/// fault undeliverable (#GP, then #DF, then a triple fault), and every QEMU
+/// invocation in tools/check_live_iso.sh passes -no-reboot -- so the guest
+/// exits instead of sitting in a handler's `hlt` loop, which a gate that
+/// polls the transcript would have to wait out. The MUTANT line above is
+/// written to the file-backed console before this runs.
+#[cfg(feature = "mutant_ram_above_window")]
+fn mutant_fault() -> ! {
+    let empty_idtr = [0u8; 10];
+    unsafe {
+        core::arch::asm!(
+            "lidt [{}]",
+            in(reg) empty_idtr.as_ptr(),
+            options(readonly, nostack, preserves_flags)
+        );
+        core::arch::asm!("ud2", options(noreturn));
+    }
 }
 
 pub fn hlt_loop() -> ! {
