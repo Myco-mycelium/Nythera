@@ -103,6 +103,8 @@ disc_sha() { sha256sum "$1" | cut -d' ' -f1; }
 #   receipt same  <file> <file>          the same CLAIM, i.e. equal without
 #                                        "generated" -- when the sentence was
 #                                        written is not evidence
+#   receipt skipped <file> <leg>         why the gate did not measure that leg
+#                                        (exit 1 when the receipt says nothing)
 receipt() {
     python3 - "$@" <<'PY'
 import json, sys
@@ -111,6 +113,15 @@ def load(path):
     return json.load(open(path, encoding="utf-8"))
 
 try:
+    if sys.argv[1] == "skipped":
+        doc = load(sys.argv[2])
+        for entry in doc.get("skipped") or []:
+            if entry.get("leg") == sys.argv[3]:
+                if not entry.get("reason"):
+                    sys.exit(1)
+                print(entry["reason"])
+                sys.exit(0)
+        sys.exit(1)
     if sys.argv[1] == "same":
         a, b = load(sys.argv[2]), load(sys.argv[3])
         a.pop("generated", None)
@@ -187,6 +198,15 @@ echo "==> the receipt this mutation must not inherit"
 BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 REAL_BIOS_SHA="$(disc_sha "$BIOS")"
 REAL_UEFI_SHA="$(disc_sha "$UEFI")"
+# The identity window's size, read from its one definition (the gate reads the
+# same file, so neither tool carries a second copy of the number).
+identity_window_mib() {
+    local expr
+    expr="$(sed -n 's/.*pub const IDENTITY_WINDOW_BYTES: *u64 *= *\([^;]*\);.*/\1/p' src/identity_window.rs | head -1)"
+    [[ -n "$expr" ]] || return 1
+    python3 -c "print(int($expr) // (1024 * 1024))" 2>/dev/null
+}
+
 # A receipt records only the legs the gate actually ran, and the gate skips an
 # 8GiB leg -- printing SKIP -- when this host cannot give QEMU 8GiB of guest
 # RAM. This check exists to exercise both discs at both RAM sizes, so a receipt
@@ -196,9 +216,27 @@ MISSING_LEGS=""
 for leg in bios uefi bios-8192 uefi-8192; do
     [[ -n "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" ]] || MISSING_LEGS="$MISSING_LEGS $leg"
 done
-[[ -z "$MISSING_LEGS" ]] || refuse "$RECEIPT does not record$MISSING_LEGS -- the gate leaves out any leg it could not run, and it SKIPS the 8GiB legs on a host that cannot give QEMU 8GiB.
+if [[ -n "$MISSING_LEGS" ]]; then
+    # WHICH reason matters: a leg the host could not run is a machine limit the
+    # receipt now records under "skipped", while a leg missing with no such
+    # record means the receipt predates the 8GiB legs entirely -- telling the
+    # reader to find a bigger machine would be wrong for that one. Quote what
+    # the receipt itself says instead of guessing here.
+    SKIPPED_NOTES=""
+    for leg in $MISSING_LEGS; do
+        REASON="$(receipt skipped "$RECEIPT" "$leg" || true)"
+        if [[ -n "$REASON" ]]; then
+            SKIPPED_NOTES="$SKIPPED_NOTES
+        $leg was SKIPPED when the receipt was minted: $REASON"
+        else
+            SKIPPED_NOTES="$SKIPPED_NOTES
+        $leg is absent and the receipt records no skip: it predates the 8GiB legs, or was minted by another gate"
+        fi
+    done
+    refuse "$RECEIPT does not record$MISSING_LEGS, so it cannot back a four-leg claim:$SKIPPED_NOTES
         This check must exercise both discs at both RAM sizes, so it cannot report PASS without them.
-        earn a four-leg PASS on a machine with 8GiB, then re-run: $GATE --boot --uefi-boot"
+        On a machine with 8GiB, earn a four-leg PASS: $GATE --boot --uefi-boot"
+fi
 claim=1
 [[ "$(receipt field "$RECEIPT" verdict || true)" == "PASS" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
@@ -209,9 +247,26 @@ claim=1
 [[ "$(receipt field "$RECEIPT" legs.uefi-8192.iso_sha256 || true)" == "$REAL_UEFI_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.bios-8192.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.uefi-8192.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
-[[ "$claim" -eq 1 ]] || refuse "$RECEIPT is not a PASS covering the discs and kernel on disk -- there is no verdict for a failed boot to inherit, so this run would prove nothing.
+# And the memory each leg's kernel counted, because a leg that booted without
+# saying what it saw is not evidence about the frame count: every leg needs a
+# usable figure inside the identity window, and the 8GiB BIOS leg must record
+# more usable RAM than the 2GiB one -- otherwise the bigger guest bought the
+# kernel nothing and the extra leg is decoration.
+WINDOW_MIB="$(identity_window_mib || true)"
+for leg in bios uefi bios-8192 uefi-8192; do
+    LEG_USABLE="$(receipt field "$RECEIPT" "legs.$leg.usable_mib" || true)"
+    if [[ -z "$LEG_USABLE" ]]; then
+        claim=0
+    elif [[ -n "$WINDOW_MIB" && "$LEG_USABLE" -gt "$WINDOW_MIB" ]]; then
+        claim=0
+    fi
+done
+CLAIM_BIOS_USE="$(receipt field "$RECEIPT" legs.bios.usable_mib || true)"
+CLAIM_BIOS8_USE="$(receipt field "$RECEIPT" legs.bios-8192.usable_mib || true)"
+[[ -n "$CLAIM_BIOS_USE" && -n "$CLAIM_BIOS8_USE" && "$CLAIM_BIOS8_USE" -gt "$CLAIM_BIOS_USE" ]] || claim=0
+[[ "$claim" -eq 1 ]] || refuse "$RECEIPT is not a PASS covering the discs, the kernel and the memory each leg counted on disk -- there is no verdict for a failed boot to inherit, so this run would prove nothing.
         earn one first: $GATE --boot --uefi-boot"
-ok "a PASS receipt covers both discs at 2GiB and 8GiB and kernel $BUILD_SHA -- that is the claim a failed boot must replace, not reuse"
+ok "a PASS receipt covers both discs at 2GiB and 8GiB, kernel $BUILD_SHA, and the usable memory each leg counted ($CLAIM_BIOS_USE MiB at 2GiB, $CLAIM_BIOS8_USE MiB at 8GiB) -- that is the claim a failed boot must replace, not reuse"
 
 # ---- backup, then mutate ONE leg -----------------------------------------
 cp "$BIOS" "$TMP/bios.iso" && cp "$UEFI" "$TMP/uefi.iso" \
@@ -445,6 +500,14 @@ if [[ -n "$RE_BIOS8$RE_UEFI8" ]]; then
     fi
 else
     bad "the re-earned receipt has no 8GiB leg -- the gate skipped it because this host could not give QEMU 8GiB, so this run did not exercise four legs"
+fi
+RE_BIOS_USE="$(receipt field "$RECEIPT" legs.bios.usable_mib || true)"
+RE_BIOS8_USE="$(receipt field "$RECEIPT" legs.bios-8192.usable_mib || true)"
+if [[ -n "$RE_BIOS_USE" && -n "$RE_BIOS8_USE" && -n "$WINDOW_MIB" \
+      && "$RE_BIOS8_USE" -gt "$RE_BIOS_USE" && "$RE_BIOS8_USE" -le "$WINDOW_MIB" ]]; then
+    ok "and the 8GiB BIOS leg counted $RE_BIOS8_USE MiB usable against $RE_BIOS_USE MiB at 2GiB, inside the ${WINDOW_MIB} MiB identity window"
+else
+    bad "the re-earned receipt's usable figures are missing or out of order (2GiB ${RE_BIOS_USE:-none}, 8GiB ${RE_BIOS8_USE:-none}, window ${WINDOW_MIB:-unknown})"
 fi
 if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"

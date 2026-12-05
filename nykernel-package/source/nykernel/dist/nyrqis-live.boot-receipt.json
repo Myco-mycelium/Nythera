@@ -1,6 +1,6 @@
 {
   "gate": "check_live_iso.sh",
-  "generated": "2026-12-03T11:49:14Z",
+  "generated": "2026-12-04T10:49:51Z",
   "kernel_sha256": "7047794e2290238fa336c55f5db7981abfab0f27e493cbf8b53582ef4ab78bbc",
   "kernel_sha256_source": "dist/nyrqis-live.kernel.sha256, the build both discs come from",
   "legs": {
@@ -11,6 +11,8 @@
       "iso_sha256": "d45ad0f0f2822b99c9dedda37076df2507e3666c92500d19fea3d036eb68822c",
       "matches_build_digest": true,
       "ram_mib": 2048,
+      "usable_mib": 2047,
+      "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     },
     "bios-8192": {
@@ -20,6 +22,8 @@
       "iso_sha256": "d45ad0f0f2822b99c9dedda37076df2507e3666c92500d19fea3d036eb68822c",
       "matches_build_digest": true,
       "ram_mib": 8192,
+      "usable_mib": 3071,
+      "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     },
     "uefi": {
@@ -29,6 +33,8 @@
       "iso_sha256": "27f83fd379f75581d06800ead5a373807c3b7c73aed3e57c3ad08f245a4ce6d2",
       "matches_build_digest": true,
       "ram_mib": 2048,
+      "usable_mib": 2025,
+      "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     },
     "uefi-8192": {
@@ -38,6 +44,8 @@
       "iso_sha256": "27f83fd379f75581d06800ead5a373807c3b7c73aed3e57c3ad08f245a4ce6d2",
       "matches_build_digest": true,
       "ram_mib": 8192,
+      "usable_mib": 2033,
+      "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     }
   },

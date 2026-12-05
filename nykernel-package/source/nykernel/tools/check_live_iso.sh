@@ -33,7 +33,11 @@
 #               and for the UEFI disc the stub's own "kernel image sha256
 #               computed" line, i.e. the digest it took over the bytes it
 #               loaded (it dies rather than load a kernel that disagrees with
-#               the build's recorded digest). Every run of this script then
+#               Beside the digest, a leg records the usable memory its kernel
+#               counted (the "usable 4KiB frames" line): a count above the
+#               identity window is frames the boot page tables never mapped, so
+#               the gate bounds it rather than trusting the boot verdict alone.
+#               Every run of this script then
 #               compares the receipt with the artefacts on disk, and a receipt
 #               that names a different kernel or a different ISO fails the
 #               check: no rebuild can silently inherit an old boot claim, it
@@ -49,7 +53,12 @@
 # host cannot give QEMU that much, QEMU exits before the guest runs and says so
 # on stderr ("cannot set up guest memory"); that leg is reported as SKIP and
 # left out of the receipt, which records only the legs actually measured. A
-# machine limit must not read as a kernel that failed to boot.
+# machine limit must not read as a kernel that failed to boot. Such a leg is
+# still NAMED in the receipt, under "skipped", with QEMU's own stderr line: an
+# absent leg and a leg the machine could not run otherwise look identical in
+# "legs", and a two-leg receipt must not leave the reader guessing which one it
+# is holding. tools/live_iso_selfcheck.sh refuses to run against a receipt that
+# does not carry all four legs, and quotes this reason when there is one.
 #
 # The OTHER half of that contract -- that a disc which cannot boot drives this
 # gate red and mints FAIL instead of inheriting the PASS already on disk -- is
@@ -103,6 +112,31 @@ LEG_UEFI=""
 LEG_BIOS_8192=""
 LEG_UEFI_8192=""
 HOST_SKIPS=0
+# Why an 8GiB leg was not measured, in QEMU's words -- minted into the receipt.
+SKIP_BIOS_8192=""
+SKIP_UEFI_8192=""
+# What each leg's kernel counted as usable, taken from its own transcript.
+REC_BIOS_USABLE_MIB=""
+REC_BIOS8_USABLE_MIB=""
+REC_UEFI_USABLE_MIB=""
+REC_UEFI8_USABLE_MIB=""
+
+# The reason the receipt records for a leg it did not measure. Exit 1 when
+# there is no such entry, which is how an older, two-leg receipt reads.
+receipt_skipped_reason() {
+    python3 - "$RECEIPT" "$1" <<'PY'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+for entry in doc.get("skipped") or []:
+    if entry.get("leg") == sys.argv[2] and entry.get("reason"):
+        print(entry["reason"])
+        sys.exit(0)
+sys.exit(1)
+PY
+}
 
 # One field out of the receipt, addressed as a dotted path. Exit 1 when the
 # receipt, the path or the value is absent -- callers treat that as "no claim".
@@ -132,10 +166,13 @@ mint_receipt() {
     RECEIPT_PATH="$RECEIPT" REC_VERDICT="$1" \
     REC_KERNEL="$KERNEL_BUILD_SHA" REC_BIOS="$LEG_BIOS" REC_UEFI="$LEG_UEFI" \
     REC_BIOS8="$LEG_BIOS_8192" REC_UEFI8="$LEG_UEFI_8192" \
+    REC_BIOS_USABLE="$REC_BIOS_USABLE_MIB" REC_BIOS8_USABLE="$REC_BIOS8_USABLE_MIB" \
+    REC_UEFI_USABLE="$REC_UEFI_USABLE_MIB" REC_UEFI8_USABLE="$REC_UEFI8_USABLE_MIB" \
+    REC_SKIP_BIOS8="$SKIP_BIOS_8192" REC_SKIP_UEFI8="$SKIP_UEFI_8192" \
     python3 - <<'PY'
 import json, os, time
 
-def leg(spec, iso, source, ram):
+def leg(spec, iso, source, ram, usable):
     if not spec:
         return None
     verdict, iso_sha, booted_kernel = spec.split(":", 2)
@@ -148,6 +185,11 @@ def leg(spec, iso, source, ram):
         "booted_kernel_sha256": booted_kernel or None,
         "booted_kernel_source": source,
         "matches_build_digest": bool(booted_kernel and build and booted_kernel == build),
+        "usable_mib": int(usable) if usable else None,
+        "usable_mib_source": (
+            "the kernel's 'usable 4KiB frames' line in this leg's serial transcript"
+            if usable else None
+        ),
     }
 
 doc = {
@@ -159,16 +201,35 @@ doc = {
     "legs": {},
 }
 bios = leg(os.environ.get("REC_BIOS", ""), "dist/nyrqis-live.iso",
-           "/boot/kernel.elf inside the disc -- the file GRUB loaded", 2048)
+           "/boot/kernel.elf inside the disc -- the file GRUB loaded", 2048,
+           os.environ.get("REC_BIOS_USABLE", ""))
 uefi = leg(os.environ.get("REC_UEFI", ""), "dist/nyrqis-live-uefi.iso",
-           "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 2048)
+           "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 2048,
+           os.environ.get("REC_UEFI_USABLE", ""))
 bios8 = leg(os.environ.get("REC_BIOS8", ""), "dist/nyrqis-live.iso",
-            "/boot/kernel.elf inside the disc -- the file GRUB loaded", 8192)
+            "/boot/kernel.elf inside the disc -- the file GRUB loaded", 8192,
+            os.environ.get("REC_BIOS8_USABLE", ""))
 uefi8 = leg(os.environ.get("REC_UEFI8", ""), "dist/nyrqis-live-uefi.iso",
-            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 8192)
+            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 8192,
+            os.environ.get("REC_UEFI8_USABLE", ""))
 for name, entry in (("bios", bios), ("uefi", uefi), ("bios-8192", bios8), ("uefi-8192", uefi8)):
     if entry:
         doc["legs"][name] = entry
+
+# A leg the host could not run is evidence too: it says what this machine is
+# not, and without it a two-leg receipt cannot be told from an older gate's.
+skipped = []
+for name, reason in (("bios-8192", os.environ.get("REC_SKIP_BIOS8", "")),
+                     ("uefi-8192", os.environ.get("REC_SKIP_UEFI8", ""))):
+    if reason:
+        skipped.append({
+            "leg": name,
+            "ram_mib": 8192,
+            "reason": reason,
+            "reason_source": "qemu's stderr, from the start-up that refused the guest RAM",
+        })
+if skipped:
+    doc["skipped"] = skipped
 path = os.environ["RECEIPT_PATH"]
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as out:
@@ -178,7 +239,10 @@ os.replace(tmp, path)
 print(f"receipt: {path}")
 for name in sorted(doc["legs"]):
     entry = doc["legs"][name]
-    print(f"         {name}: {entry['verdict']}, booted kernel {entry['booted_kernel_sha256'] or 'unrecorded'}")
+    print(f"         {name}: {entry['verdict']}, booted kernel {entry['booted_kernel_sha256'] or 'unrecorded'}, "
+          f"usable {entry['usable_mib'] if entry['usable_mib'] is not None else 'unrecorded'} MiB")
+for entry in doc.get("skipped", []):
+    print(f"         skipped {entry['leg']}: {entry['reason']}")
 print(f"         kernel this claim covers: {doc['kernel_sha256'] or 'unrecorded'}")
 PY
 }
@@ -263,12 +327,57 @@ host_ram_refusal() {
 
 # Report an 8GiB leg the host could not run, in the gate's own output and in
 # words that cannot be mistaken for a kernel verdict. The leg's LEG_* variable
-# stays empty, so the receipt lists only what was measured.
+# stays empty, so "legs" lists only what was measured -- but the leg is not
+# silently gone: its name and QEMU's own refusal go into "skipped", so whoever
+# reads the receipt can tell a machine limit from a gate that never had the leg.
+# $3 is the leg name (bios-8192 / uefi-8192).
 skip_host_ram() {
-    local ram="$1" err="$2"
+    local ram="$1" err="$2" leg="$3" reason
+    reason="$(sed -n '1p' "$err" | tr -d '\r')"
+    case "$leg" in
+        bios-8192) SKIP_BIOS_8192="$reason" ;;
+        uefi-8192) SKIP_UEFI_8192="$reason" ;;
+    esac
     HOST_SKIPS=$((HOST_SKIPS + 1))
-    echo "  SKIP: -m $ram needs 8GiB of guest RAM this host cannot give QEMU (it refused to start: $(sed -n '1p' "$err" | tr -d '\r'))"
-    echo "        that is a limit of the machine running the gate, NOT a verdict about this disc; the leg is left out of the receipt"
+    echo "  SKIP: -m $ram needs 8GiB of guest RAM this host cannot give QEMU (it refused to start: $reason)"
+    echo "        that is a limit of the machine running the gate, NOT a verdict about this disc; the receipt records it under 'skipped'"
+}
+
+# The kernel prints the memory it counted once, before the verdict:
+#   multiboot: memory map parsed, 786303 usable 4KiB frames (3071 MiB)
+# That number is the evidence that a boot saw the RAM below the identity window
+# -- and nothing above it, which is what the 8GiB legs exist to expose.
+usable_mib_from() {
+    sed -n 's/.*usable 4KiB frames (\([0-9][0-9]*\) MiB).*/\1/p' "$1" | tail -1
+}
+
+# The window's size, read from its ONE definition rather than repeated here.
+identity_window_mib() {
+    local expr
+    expr="$(sed -n 's/.*pub const IDENTITY_WINDOW_BYTES: *u64 *= *\([^;]*\);.*/\1/p' src/identity_window.rs | head -1)"
+    [[ -n "$expr" ]] || return 1
+    python3 -c "print(int($expr) // (1024 * 1024))" 2>/dev/null
+}
+
+# A count above the window means the frame allocator counted memory the boot
+# page tables never mapped -- the first write there triple-faults. Below 4GiB
+# every frame is inside the window, so only a big guest can show this at all.
+check_identity_window() {
+    local usable="$1" ram="$2" log="$3" window
+    if [[ -z "$usable" ]]; then
+        bad "the -m $ram boot printed no usable-memory line -- the kernel's frame count cannot be checked (see $log)"
+        return
+    fi
+    window="$(identity_window_mib || true)"
+    if [[ -z "$window" ]]; then
+        echo "  note: could not read IDENTITY_WINDOW_BYTES from src/identity_window.rs -- $usable MiB usable left unbounded"
+        return
+    fi
+    if [[ "$usable" -gt "$window" ]]; then
+        bad "the kernel counted $usable MiB usable at -m $ram, above the ${window} MiB identity window -- it counted frames a 32-bit pointer cannot reach"
+    else
+        ok "and it counted $usable MiB usable, inside the ${window} MiB identity window (-m $ram)"
+    fi
 }
 
 # Boot the BIOS disc at $1 MiB and require the transcript the verdict needs.
@@ -308,11 +417,15 @@ if [[ "$BOOT" == "1" ]]; then
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then
         for ram in 2048 8192; do
             LEG_FAILS=$FAILS
+            case "$ram" in
+                8192) LEG_NAME=bios-8192 ;;
+                *)    LEG_NAME=bios ;;
+            esac
             LOG="target/live-iso-check-$ram.log"
             if bios_boot_transcript "$ram" "$LOG"; then
                 ok "the disc boots the default entry, selects desktop, binds framebuffer + ps2-aux and verifies the display (-m $ram)"
             elif host_ram_refusal "$ram" "$LOG.qemu"; then
-                skip_host_ram "$ram" "$LOG.qemu"
+                skip_host_ram "$ram" "$LOG.qemu" "$LEG_NAME"
                 continue
             else
                 bad "the disc did not reach the kernel's device-mode/autoload verdict at -m $ram (see $LOG)"
@@ -322,14 +435,32 @@ if [[ "$BOOT" == "1" ]]; then
             # The boot verdict is evidence about a kernel, so name it: the
             # digest of the /boot/kernel.elf taken out of the image that was
             # just booted. Whatever the tree built elsewhere is irrelevant.
-            if [[ -z "${EMBEDDED:-}" ]]; then
-                bad "the BIOS boot at -m $ram cannot be tied to a kernel digest (no extracted /boot/kernel.elf -- is xorriso installed?)"
-            elif [[ -n "$KERNEL_BUILD_SHA" && "$EMBEDDED" != "$KERNEL_BUILD_SHA" ]]; then
-                bad "the disc booted kernel $EMBEDDED at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the image is not this build"
+            # A leg that never reached the verdict booted nothing, so it names
+            # no kernel either: ${EMBEDDED} would come from the disc rather than
+            # from a boot, and a booted_kernel_sha256 that a failed boot filled
+            # in reads as evidence it does not have.
+            BOOTED_KERNEL=""
+            USABLE_MIB=""
+            if [[ $FAILS -eq $LEG_FAILS ]]; then
+                BOOTED_KERNEL="${EMBEDDED:-}"
+                if [[ -z "$BOOTED_KERNEL" ]]; then
+                    bad "the BIOS boot at -m $ram cannot be tied to a kernel digest (no extracted /boot/kernel.elf -- is xorriso installed?)"
+                elif [[ -n "$KERNEL_BUILD_SHA" && "$EMBEDDED" != "$KERNEL_BUILD_SHA" ]]; then
+                    bad "the disc booted kernel $EMBEDDED at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the image is not this build"
+                else
+                    ok "and the kernel it booted is $EMBEDDED -- the build the tree records (-m $ram)"
+                fi
+                USABLE_MIB="$(usable_mib_from "$LOG")"
+                check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                if [[ "$ram" == "8192" ]]; then
+                    REC_BIOS8_USABLE_MIB="$USABLE_MIB"
+                else
+                    REC_BIOS_USABLE_MIB="$USABLE_MIB"
+                fi
             else
-                ok "and the kernel it booted is $EMBEDDED -- the build the tree records (-m $ram)"
+                echo "  note: -m $ram did not reach the verdict, so this leg names no booted kernel"
             fi
-            LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):${EMBEDDED:-}"
+            LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):$BOOTED_KERNEL"
             if [[ "$ram" == "8192" ]]; then
                 LEG_BIOS_8192="$LEG_SPEC"
             else
@@ -404,12 +535,16 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
             if [[ -s "$VARSTEMPLATE" && -s "$CODE" ]]; then
                 for ram in 2048 8192; do
                     LEG_FAILS=$FAILS
+                    case "$ram" in
+                        8192) LEG_NAME=uefi-8192 ;;
+                        *)    LEG_NAME=uefi ;;
+                    esac
                     VARS="target/live-uefi-vars-$ram.fd"
                     LOG="target/live-uefi-check-$ram.log"
                     if uefi_boot_transcript "$ram" "$LOG" "$VARS"; then
                         ok "OVMF boots the disc through OUR stub: carrier walked, GOP handed over, shell rendered and verified (-m $ram)"
                     elif host_ram_refusal "$ram" "$LOG.qemu"; then
-                        skip_host_ram "$ram" "$LOG.qemu"
+                        skip_host_ram "$ram" "$LOG.qemu" "$LEG_NAME"
                         continue
                     else
                         bad "the UEFI disc did not reach the stub+display verdict at -m $ram (see $LOG)"
@@ -427,6 +562,15 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                         bad "the stub booted kernel $UBLD_KERNEL at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the disc is not this build"
                     else
                         ok "and the kernel it loaded is $UBLD_KERNEL -- the build the tree records (-m $ram)"
+                    fi
+                    USABLE_MIB="$(usable_mib_from "$LOG")"
+                    if [[ $FAILS -eq $LEG_FAILS ]]; then
+                        check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                    fi
+                    if [[ "$ram" == "8192" ]]; then
+                        REC_UEFI8_USABLE_MIB="$USABLE_MIB"
+                    else
+                        REC_UEFI_USABLE_MIB="$USABLE_MIB"
                     fi
                     LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$UBLD_KERNEL"
                     if [[ "$ram" == "8192" ]]; then
@@ -506,6 +650,10 @@ else
             bad "the receipt's $leg boot loaded kernel $RECORDED_KERNEL but this tree records $KERNEL_BUILD_SHA -- stale claim"
             STALE=1
         fi
+    done
+    for skip_leg in bios-8192 uefi-8192; do
+        SKIP_REASON="$(receipt_skipped_reason "$skip_leg" || true)"
+        [[ -n "$SKIP_REASON" ]] && echo "  note: $skip_leg was not measured when this receipt was minted -- QEMU refused the guest RAM: $SKIP_REASON"
     done
     if [[ "$STALE" -eq 0 ]]; then
         if [[ "$CLAIM_VERDICT" == "PASS" ]]; then
