@@ -10,9 +10,10 @@
 #   - the UEFI stub section (everything above the kernel's first banner
 #     line: OVMF boot choice, stub banner, memory map, RSDP, MBI
 #     synthesis, EBS, CR3 switch -- the 2026-10-22 increment's subject)
-#   - `multiboot: memory map parsed` (GRUB's map and the UEFI map
-#     differ in usable-frame counts; both are facts about the firmware,
-#     not about the kernel)
+#   - `multiboot: memory map parsed` and `multiboot: memory map names`
+#     (GRUB's map and the UEFI map differ in usable-frame counts and in
+#     where any RAM above the identity window sits; both are facts about
+#     the firmware, not about the kernel)
 #   - `acpi:` and `acpi reclaim:` (RSDP v0/RSDT vs v2/XSDT and the
 #     presence/absence of REAL AcpiReclaimable regions differ per
 #     firmware; the kernel reports honestly either way)
@@ -93,6 +94,7 @@ normalize() {
     ' \
     | grep -v \
         -e '^  multiboot: memory map parsed' \
+        -e '^  multiboot: memory map names' \
         -e '^  acpi: RSDP' \
         -e '^  acpi reclaim:' \
         -e '^  ata' \

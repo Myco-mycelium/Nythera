@@ -32,11 +32,24 @@
 #               /boot/kernel.elf extracted from the disc (the file GRUB loads),
 #               and for the UEFI disc the stub's own "kernel image sha256
 #               computed" line, i.e. the digest it took over the bytes it
-#               loaded (it dies rather than load a kernel that disagrees with
+#               loaded (it dies rather than load a kernel that disagrees with it).
 #               Beside the digest, a leg records the usable memory its kernel
 #               counted (the "usable 4KiB frames" line): a count above the
 #               identity window is frames the boot page tables never mapped, so
 #               the gate bounds it rather than trusting the boot verdict alone.
+#
+#               That count cannot show that a BIG guest really was one: on this
+#               host the UEFI leg counts 2033 MiB at -m 8192 and 2025 at -m 2048,
+#               so a guest that never received the extra RAM would still pass on
+#               the number alone. Every build therefore prints the map fact
+#               itself -- "memory map names RAM at or above the <n> MiB identity
+#               window: <base> + <length>", or "names no RAM ..." -- and each
+#               leg records it as ram_above_window_mib (0 when the kernel named
+#               none) plus ram_above_window_base. An 8GiB leg whose kernel named
+#               no such region FAILS: the guest it measured was not bigger than
+#               the 2GiB one in the only way that matters. A 2GiB leg is expected
+#               to name none and records that it did, which is what makes the
+#               pair evidence instead of two similar counts.
 #               A leg that never reached its verdict records neither: no booted
 #               kernel and no usable count, because a digest or a frame count
 #               left behind by a boot that died is evidence the leg does not
@@ -137,6 +150,18 @@ REC_BIOS_USABLE_MIB=""
 REC_BIOS8_USABLE_MIB=""
 REC_UEFI_USABLE_MIB=""
 REC_UEFI8_USABLE_MIB=""
+# And the map fact the usable count cannot carry: the first Available region at
+# or above the identity window, from the kernel's own report. Base is empty when
+# the kernel named none; the MiB figure is 0 then (a measured absence) and empty
+# only when the leg produced no such line at all.
+REC_BIOS_ABOVE_BASE=""
+REC_BIOS_ABOVE_MIB=""
+REC_BIOS8_ABOVE_BASE=""
+REC_BIOS8_ABOVE_MIB=""
+REC_UEFI_ABOVE_BASE=""
+REC_UEFI_ABOVE_MIB=""
+REC_UEFI8_ABOVE_BASE=""
+REC_UEFI8_ABOVE_MIB=""
 
 # The reason the receipt records for a leg it did not measure. Exit 1 when
 # there is no such entry, which is how an older, two-leg receipt reads.
@@ -185,11 +210,15 @@ mint_receipt() {
     REC_BIOS8="$LEG_BIOS_8192" REC_UEFI8="$LEG_UEFI_8192" \
     REC_BIOS_USABLE="$REC_BIOS_USABLE_MIB" REC_BIOS8_USABLE="$REC_BIOS8_USABLE_MIB" \
     REC_UEFI_USABLE="$REC_UEFI_USABLE_MIB" REC_UEFI8_USABLE="$REC_UEFI8_USABLE_MIB" \
+    REC_BIOS_ABOVE_BASE="$REC_BIOS_ABOVE_BASE" REC_BIOS_ABOVE_MIB="$REC_BIOS_ABOVE_MIB" \
+    REC_BIOS8_ABOVE_BASE="$REC_BIOS8_ABOVE_BASE" REC_BIOS8_ABOVE_MIB="$REC_BIOS8_ABOVE_MIB" \
+    REC_UEFI_ABOVE_BASE="$REC_UEFI_ABOVE_BASE" REC_UEFI_ABOVE_MIB="$REC_UEFI_ABOVE_MIB" \
+    REC_UEFI8_ABOVE_BASE="$REC_UEFI8_ABOVE_BASE" REC_UEFI8_ABOVE_MIB="$REC_UEFI8_ABOVE_MIB" \
     REC_SKIP_BIOS8="$SKIP_BIOS_8192" REC_SKIP_UEFI8="$SKIP_UEFI_8192" \
     python3 - <<'PY'
 import json, os, time
 
-def leg(spec, iso, source, ram, usable):
+def leg(spec, iso, source, ram, usable, above_base, above_mib):
     if not spec:
         return None
     verdict, iso_sha, booted_kernel = spec.split(":", 2)
@@ -207,6 +236,16 @@ def leg(spec, iso, source, ram, usable):
             "the kernel's 'usable 4KiB frames' line in this leg's serial transcript"
             if usable else None
         ),
+        # The map fact the usable count cannot carry: 0 MiB means the kernel
+        # explicitly named no RAM at or above the identity window, None means
+        # the leg produced no such line (and therefore no evidence either way).
+        "ram_above_window_mib": int(above_mib) if above_mib != "" else None,
+        "ram_above_window_base": above_base or None,
+        "ram_above_window_source": (
+            "the kernel's 'memory map names RAM at or above the <n> MiB identity window' "
+            "line (or 'names no RAM ...') in this leg's serial transcript"
+            if above_mib != "" else None
+        ),
     }
 
 doc = {
@@ -219,16 +258,20 @@ doc = {
 }
 bios = leg(os.environ.get("REC_BIOS", ""), "dist/nyrqis-live.iso",
            "/boot/kernel.elf inside the disc -- the file GRUB loaded", 2048,
-           os.environ.get("REC_BIOS_USABLE", ""))
+           os.environ.get("REC_BIOS_USABLE", ""),
+           os.environ.get("REC_BIOS_ABOVE_BASE", ""), os.environ.get("REC_BIOS_ABOVE_MIB", ""))
 uefi = leg(os.environ.get("REC_UEFI", ""), "dist/nyrqis-live-uefi.iso",
            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 2048,
-           os.environ.get("REC_UEFI_USABLE", ""))
+           os.environ.get("REC_UEFI_USABLE", ""),
+           os.environ.get("REC_UEFI_ABOVE_BASE", ""), os.environ.get("REC_UEFI_ABOVE_MIB", ""))
 bios8 = leg(os.environ.get("REC_BIOS8", ""), "dist/nyrqis-live.iso",
             "/boot/kernel.elf inside the disc -- the file GRUB loaded", 8192,
-            os.environ.get("REC_BIOS8_USABLE", ""))
+            os.environ.get("REC_BIOS8_USABLE", ""),
+            os.environ.get("REC_BIOS8_ABOVE_BASE", ""), os.environ.get("REC_BIOS8_ABOVE_MIB", ""))
 uefi8 = leg(os.environ.get("REC_UEFI8", ""), "dist/nyrqis-live-uefi.iso",
             "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 8192,
-            os.environ.get("REC_UEFI8_USABLE", ""))
+            os.environ.get("REC_UEFI8_USABLE", ""),
+            os.environ.get("REC_UEFI8_ABOVE_BASE", ""), os.environ.get("REC_UEFI8_ABOVE_MIB", ""))
 for name, entry in (("bios", bios), ("uefi", uefi), ("bios-8192", bios8), ("uefi-8192", uefi8)):
     if entry:
         doc["legs"][name] = entry
@@ -257,7 +300,8 @@ print(f"receipt: {path}")
 for name in sorted(doc["legs"]):
     entry = doc["legs"][name]
     print(f"         {name}: {entry['verdict']}, booted kernel {entry['booted_kernel_sha256'] or 'unrecorded'}, "
-          f"usable {entry['usable_mib'] if entry['usable_mib'] is not None else 'unrecorded'} MiB")
+          f"usable {entry['usable_mib'] if entry['usable_mib'] is not None else 'unrecorded'} MiB, "
+          f"RAM above window {entry['ram_above_window_mib'] if entry['ram_above_window_mib'] is not None else 'unrecorded'} MiB")
 for entry in doc.get("skipped", []):
     print(f"         skipped {entry['leg']}: {entry['reason']}")
 print(f"         kernel this claim covers: {doc['kernel_sha256'] or 'unrecorded'}")
@@ -397,6 +441,59 @@ check_identity_window() {
     fi
 }
 
+# ---- RAM above the identity window: the big-guest evidence ---------------
+# A 2GiB guest cannot have any, so the 8GiB legs exist to see something the
+# small ones cannot. The usable count is a weak witness (2033 MiB against 2025
+# on this host), so each leg also records the map fact the kernel prints, and an
+# 8GiB leg that names none FAILS rather than passing on a number two digits
+# larger than the small leg's.
+#
+# Echoes "<base> <length>" when the map names a region at/above the window,
+# "none" when it explicitly names none, and NOTHING when the transcript has no
+# such line -- an older kernel is not evidence about this guest.
+ram_above_window_from() {
+    local log="$1"
+    if grep -q "memory map names RAM at or above the .*identity window:" "$log" 2>/dev/null; then
+        sed -n 's/.*identity window: \(0x[0-9a-f]*\) + \(0x[0-9a-f]*\).*/\1 \2/p' "$log" | tail -1
+    elif grep -q "memory map names no RAM at or above the .*identity window" "$log" 2>/dev/null; then
+        echo none
+    fi
+}
+
+# Judge that fact and record it. RAM_ABOVE_BASE / RAM_ABOVE_MIB are what the
+# receipt takes: 0 MiB means the kernel named none (a measured absence), empty
+# means the leg produced no evidence. Only the 8GiB legs require a region.
+RAM_ABOVE_BASE=""
+RAM_ABOVE_MIB=""
+check_ram_above_window() {
+    local ram="$1" seen="$2" log="$3" base length mib
+    RAM_ABOVE_BASE=""
+    RAM_ABOVE_MIB=""
+    if [[ -z "$seen" ]]; then
+        bad "the -m $ram boot printed no memory-map line about RAM at or above the identity window -- the kernel predates that report, so a big guest cannot be told from a small one (see $log)"
+        return
+    fi
+    if [[ "$seen" == "none" ]]; then
+        if [[ "$ram" == "8192" ]]; then
+            bad "the -m $ram boot's map named NO RAM at or above the identity window -- this guest never received the memory the 8GiB legs exist to test, so its PASS would be a claim about a 2GiB machine (see $log)"
+        else
+            RAM_ABOVE_MIB=0
+            ok "and its map named no RAM at or above the identity window (-m $ram), as a 2GiB guest should"
+        fi
+        return
+    fi
+    base="${seen%% *}"
+    length="${seen##* }"
+    mib=$(( length / 1048576 ))
+    if [[ "$mib" -le 0 ]]; then
+        bad "the -m $ram boot's map named RAM at or above the identity window with no usable length ($base + $length) -- that is not evidence of a bigger guest"
+        return
+    fi
+    RAM_ABOVE_BASE="$base"
+    RAM_ABOVE_MIB="$mib"
+    ok "and its map names RAM at or above the identity window at $base + $length ($mib MiB) (-m $ram)"
+}
+
 # Boot the BIOS disc at $1 MiB and require the transcript the verdict needs.
 # Wait for the TRANSCRIPT, not for a wall clock: a live disc stays up (there
 # is no exit of its own), but a fixed timeout is a claim about how fast the
@@ -469,10 +566,15 @@ if [[ "$BOOT" == "1" ]]; then
                 fi
                 USABLE_MIB="$(usable_mib_from "$LOG")"
                 check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                check_ram_above_window "$ram" "$(ram_above_window_from "$LOG")" "$LOG"
                 if [[ "$ram" == "8192" ]]; then
                     REC_BIOS8_USABLE_MIB="$USABLE_MIB"
+                    REC_BIOS8_ABOVE_BASE="$RAM_ABOVE_BASE"
+                    REC_BIOS8_ABOVE_MIB="$RAM_ABOVE_MIB"
                 else
                     REC_BIOS_USABLE_MIB="$USABLE_MIB"
+                    REC_BIOS_ABOVE_BASE="$RAM_ABOVE_BASE"
+                    REC_BIOS_ABOVE_MIB="$RAM_ABOVE_MIB"
                 fi
             else
                 echo "  note: -m $ram did not reach the verdict, so this leg names no booted kernel"
@@ -588,10 +690,15 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                     # evidence about a boot that did not finish.
                     if [[ $FAILS -eq $LEG_FAILS ]]; then
                         check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                        check_ram_above_window "$ram" "$(ram_above_window_from "$LOG")" "$LOG"
                         if [[ "$ram" == "8192" ]]; then
                             REC_UEFI8_USABLE_MIB="$USABLE_MIB"
+                            REC_UEFI8_ABOVE_BASE="$RAM_ABOVE_BASE"
+                            REC_UEFI8_ABOVE_MIB="$RAM_ABOVE_MIB"
                         else
                             REC_UEFI_USABLE_MIB="$USABLE_MIB"
+                            REC_UEFI_ABOVE_BASE="$RAM_ABOVE_BASE"
+                            REC_UEFI_ABOVE_MIB="$RAM_ABOVE_MIB"
                         fi
                     fi
                     # A leg that never reached the verdict names no booted

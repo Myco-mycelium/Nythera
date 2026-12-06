@@ -121,6 +121,38 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         total_usable * 4 / 1024
     );
 
+    // ---- RAM above the identity window: the big-guest evidence ------------
+    // A 2GiB guest cannot have any RAM at or above the 4GiB window, so the
+    // gate's 8GiB legs exist to see something a small guest cannot. The
+    // usable-frame count is a poor witness of that: the UEFI 8GiB leg counts
+    // 2033 MiB where the 2GiB leg counts 2025, so a guest that never received
+    // the extra RAM would still look like a pass. The map fact itself is
+    // reported here in EVERY build, from the same walk the mutant uses, so the
+    // boot receipt can record what the guest was actually given and a big leg
+    // whose map names no such region can fail instead of passing on a number
+    // that is nearly identical to the small leg's.
+    let window = identity_window::IDENTITY_WINDOW_BYTES;
+    let window_mib = window / (1024 * 1024);
+    let mut ram_above_window: Option<(u64, u64)> = None;
+    multiboot.for_each_memory_region(|region| {
+        if ram_above_window.is_none()
+            && region.region_type == multiboot::MemoryRegionType::Available
+            && region.base_addr >= window
+        {
+            ram_above_window = Some((region.base_addr, region.length));
+        }
+    });
+    match ram_above_window {
+        Some((base, length)) => serial_println!(
+            "  multiboot: memory map names RAM at or above the {} MiB identity window: {:#x} + {:#x}",
+            window_mib, base, length
+        ),
+        None => serial_println!(
+            "  multiboot: memory map names no RAM at or above the {} MiB identity window",
+            window_mib
+        ),
+    }
+
     // ---- mutant: a size-gated fault, armed only by the selfcheck ----------
     // `mutant_ram_above_window` is off in every shipped build. It exists so
     // tools/live_iso_selfcheck.sh can prove the boot gate's 8GiB legs can
@@ -131,17 +163,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // of bug this fault is here to make visible.
     #[cfg(feature = "mutant_ram_above_window")]
     {
-        let window = identity_window::IDENTITY_WINDOW_BYTES;
-        let mut above: Option<(u64, u64)> = None;
-        multiboot.for_each_memory_region(|region| {
-            if above.is_none()
-                && region.region_type == multiboot::MemoryRegionType::Available
-                && region.base_addr >= window
-            {
-                above = Some((region.base_addr, region.length));
-            }
-        });
-        if let Some((base, length)) = above {
+        if let Some((base, length)) = ram_above_window {
             serial_println!(
                 "  MUTANT: memory map names RAM at or above the identity window: {:#x} + {:#x}",
                 base,

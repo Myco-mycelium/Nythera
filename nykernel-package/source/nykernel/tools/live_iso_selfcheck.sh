@@ -680,6 +680,13 @@ if [[ "$MUTANT_ARMED" -eq 1 ]]; then
         else
             bad "the FAIL leg $leg records a usable-memory figure"
         fi
+        # The map fact is the same rule: the mutant prints its line before it
+        # dies, so a figure here would credit a guest the leg never measured.
+        if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.ram_above_window_mib" || true)" ]]; then
+            ok "and no RAM-above-the-window figure either -- the leg never measured that guest"
+        else
+            bad "the FAIL leg $leg records a RAM-above-the-window figure"
+        fi
     done
     cp "$RECEIPT" "$WORK/receipt-mutant-ram.json"
 
@@ -751,6 +758,24 @@ if [[ -n "$RE_BIOS_USE" && -n "$RE_BIOS8_USE" && -n "$WINDOW_MIB" \
     ok "and the 8GiB BIOS leg counted $RE_BIOS8_USE MiB usable against $RE_BIOS_USE MiB at 2GiB, inside the ${WINDOW_MIB} MiB identity window"
 else
     bad "the re-earned receipt's usable figures are missing or out of order (2GiB ${RE_BIOS_USE:-none}, 8GiB ${RE_BIOS8_USE:-none}, window ${WINDOW_MIB:-unknown})"
+fi
+# The usable count alone cannot show a big guest: the UEFI 8GiB leg counts 2033
+# MiB against 2025 at 2GiB. The map fact is what proves the extra RAM reached the
+# kernel, so a PASS receipt has to carry it -- a region on both 8GiB legs, and a
+# measured "none" (0) on both 2GiB legs.
+RE_BIOS_ABOVE="$(receipt field "$RECEIPT" legs.bios.ram_above_window_mib || true)"
+RE_BIOS8_ABOVE="$(receipt field "$RECEIPT" legs.bios-8192.ram_above_window_mib || true)"
+RE_UEFI_ABOVE="$(receipt field "$RECEIPT" legs.uefi.ram_above_window_mib || true)"
+RE_UEFI8_ABOVE="$(receipt field "$RECEIPT" legs.uefi-8192.ram_above_window_mib || true)"
+if [[ -n "$RE_BIOS8_ABOVE" && -n "$RE_UEFI8_ABOVE" && "$RE_BIOS8_ABOVE" -gt 0 && "$RE_UEFI8_ABOVE" -gt 0 ]]; then
+    ok "and both 8GiB legs record RAM above the identity window ($RE_BIOS8_ABOVE MiB BIOS, $RE_UEFI8_ABOVE MiB UEFI) -- the big guests really were big"
+else
+    bad "an 8GiB leg records no RAM above the identity window (bios-8192 ${RE_BIOS8_ABOVE:-none}, uefi-8192 ${RE_UEFI8_ABOVE:-none}): its PASS is not evidence about a bigger guest"
+fi
+if [[ "$RE_BIOS_ABOVE" == "0" && "$RE_UEFI_ABOVE" == "0" ]]; then
+    ok "and both 2GiB legs record a measured none (0 MiB), so the pair brackets the window"
+else
+    bad "a 2GiB leg does not record a measured absence above the window (bios ${RE_BIOS_ABOVE:-none}, uefi ${RE_UEFI_ABOVE:-none})"
 fi
 if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"
