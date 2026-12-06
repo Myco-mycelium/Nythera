@@ -48,6 +48,19 @@
 #               has to earn a new one by booting again. A receipt records the
 #               legs THAT run measured, so the full claim is the both-flag run.
 #
+#               A PASS is held to ALL FOUR legs, though: a receipt that reads
+#               PASS but covers only two (a --boot-only run, or a host that
+#               could not give QEMU 8GiB) FAILS this check rather than reading
+#               as the boot claim for these discs. The 8GiB legs are the only
+#               ones that can see a kernel whose frame count or fault sits above
+#               the identity window, so a PASS that never ran them is evidence
+#               about a smaller machine, not about what is in dist/. The legs it
+#               did record are quoted and every missing one is accounted for, so
+#               the refusal says what to run and where: --boot --uefi-boot on a
+#               host with 8GiB. A host without that RAM can still mint the
+#               two-leg receipt (it is not a kernel verdict), but it cannot mint
+#               a green gate.
+#
 # Both boot legs run at TWO RAM sizes: -m 2048 (the long-standing coverage)
 # and -m 8192. The 8GiB runs are not redundant: below 4GiB firmware can only
 # place memory inside the kernel's 4GiB identity window, so a stub loaded at
@@ -674,7 +687,24 @@ else
     done
     if [[ "$STALE" -eq 0 ]]; then
         if [[ "$CLAIM_VERDICT" == "PASS" ]]; then
-            ok "the receipt covers this build: kernel ${CLAIM_KERNEL:-unrecorded}, leg(s) ${LEGS_CLAIMED:-none} -- a rebuild must earn a new claim (rerun --boot --uefi-boot)"
+            # A PASS that covers fewer than all four legs is refused: the two
+            # 2GiB legs cannot see RAM above the identity window, which is the
+            # whole reason the 8GiB pair exists, so such a receipt is not the
+            # boot claim this tree needs -- whatever the reason it is narrow
+            # (flag not asked for, or this host could not give QEMU 8GiB). The
+            # skip reasons were already quoted above when there are any.
+            MISSING=""
+            MISSING_COUNT=0
+            for leg in bios uefi bios-8192 uefi-8192; do
+                [[ -n "$(receipt_field "legs.$leg.iso_sha256" || true)" ]] && continue
+                MISSING="${MISSING:+$MISSING, }$leg"
+                MISSING_COUNT=$((MISSING_COUNT + 1))
+            done
+            if [[ "$MISSING_COUNT" -ne 0 ]]; then
+                bad "the receipt reads PASS but covers only $((4 - MISSING_COUNT)) of the four legs (missing $MISSING) -- a PASS that never ran the 8GiB legs cannot see a kernel that dies above the identity window, so it is not the boot claim for the discs on disk; earn the four-leg claim with --boot --uefi-boot on a host with 8GiB"
+            else
+                ok "the receipt covers this build across all four legs: kernel ${CLAIM_KERNEL:-unrecorded}, leg(s) ${LEGS_CLAIMED:-none} -- a rebuild must earn a new claim (rerun --boot --uefi-boot)"
+            fi
         else
             echo "  note: the receipt covers this build but records verdict ${CLAIM_VERDICT:-UNKNOWN} -- this build has no PASS boot evidence"
         fi

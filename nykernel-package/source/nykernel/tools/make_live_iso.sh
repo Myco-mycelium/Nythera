@@ -28,6 +28,16 @@
 # held to the one property this script's own build guarantees: a kernel that
 # still carries `.debug_*` sections is REFUSED (see the check below), because a
 # disc this script produced never ships one.
+#
+# A kernel built with the `mutant_ram_above_window` feature is REFUSED as well
+# (see the check below): that feature arms a fault that kills any guest whose
+# memory map names RAM at or above the identity window -- every 8GiB machine,
+# while a 2GiB boot is untouched -- and it exists only so
+# tools/live_iso_selfcheck.sh can redden the gate's 8GiB legs. A disc packaged
+# from it is a disc that boots everywhere the cheap legs look and dies on a real
+# machine. tools/live_iso_selfcheck.sh sets NYKERNEL_PACK_MUTANT=1 around its
+# own packaging of such a kernel, under the backup that restores dist/ from its
+# EXIT trap; nothing outside that tool should ever need the escape hatch.
 #   ./tools/make_live_iso.sh --bios-only | --uefi-only
 #   ./tools/make_live_iso.sh --out /path/to/name.iso   (renames the BIOS one)
 #
@@ -143,6 +153,40 @@ EOF
 else
     echo "FAIL: readelf is not on PATH, so the packaged kernel's debug sections cannot be checked" >&2
     exit 1
+fi
+
+# ---- refuse the size-gated mutant -------------------------------------------
+# The feature in src/lib.rs arms a fault when the guest's memory map names RAM
+# at or above the identity window: it fires at -m 8192 and cannot fire at
+# -m 2048, which is what makes it useful to the selfcheck and useless -- worse,
+# dangerous -- as an artifact. On a host that cannot run the 8GiB legs the gate
+# would mint a PASS receipt for a disc that kills a real machine, so the refusal
+# belongs here, at packaging, not only in the gate.
+#
+# The marker is read out of the BINARY rather than from a build stamp on
+# purpose: --no-build packages whatever target/kernel.elf holds, and a stamp can
+# be stale, absent, or left by a different build, while this string is in
+# .rodata of exactly the builds that carry the fault.
+MUTANT_MARKER="MUTANT: memory map names RAM at or above the identity window"
+if grep -aq "$MUTANT_MARKER" target/kernel.elf; then
+    if [[ "${NYKERNEL_PACK_MUTANT:-}" == "1" ]]; then
+        echo "WARNING: target/kernel.elf carries mutant_ram_above_window; packaging it because" >&2
+        echo "         NYKERNEL_PACK_MUTANT=1 is set. These discs are test fixtures that kill an" >&2
+        echo "         8GiB guest on purpose -- restore dist/ before treating them as artifacts." >&2
+    else
+        cat >&2 <<'EOF'
+FAIL: target/kernel.elf was built with the `mutant_ram_above_window` feature, so
+this disc would carry a fault that kills any guest whose memory map names RAM at
+or above the identity window -- every 8GiB machine, while the 2GiB legs would
+still pass. That feature exists only so tools/live_iso_selfcheck.sh can redden
+the gate's 8GiB legs; it must never be packaged into dist/. Rebuild without it,
+then package that kernel:
+    NYKERNEL_STRIP_DEBUG=1 ./build.sh && ./tools/make_live_iso.sh --no-build
+(If you are the selfcheck itself: it packages the mutant under
+NYKERNEL_PACK_MUTANT=1 and restores dist/ from its EXIT trap afterwards.)
+EOF
+        exit 1
+    fi
 fi
 
 KERNEL_SHA="$(sha256sum target/kernel.elf | cut -d' ' -f1)"

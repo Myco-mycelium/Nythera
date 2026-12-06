@@ -580,7 +580,12 @@ if [[ "$MUTANT_ARMED" -eq 1 ]]; then
     # so the restore is armed BEFORE it runs: a failure halfway through the
     # repack must not leave a mutant BIOS disc beside a real UEFI one.
     MUTATED=1
-    if ./tools/make_live_iso.sh --no-build > "$WORK/make-mutant.log" 2>&1; then
+    # make_live_iso.sh refuses a mutant kernel outright, because a disc packaged
+    # from one kills a real 8GiB machine. This tool is the one caller allowed to
+    # package it: MUTATED (set just above) arms the restore of both discs, their
+    # recorded digests and the kernel digest from the EXIT trap, so the mutant
+    # disc exists only inside this run and dist/ comes back byte-identical.
+    if NYKERNEL_PACK_MUTANT=1 ./tools/make_live_iso.sh --no-build > "$WORK/make-mutant.log" 2>&1; then
         ok "packaged both discs from the mutant kernel"
     else
         bad "make_live_iso.sh --no-build failed on the mutant kernel -- see $WORK/make-mutant.log"
