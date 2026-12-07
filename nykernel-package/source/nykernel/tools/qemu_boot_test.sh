@@ -11,6 +11,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# See tools/win_toolchain.sh: on Windows this supplies QEMU and the ELF/PE
+# binutils the build needs; on Linux it is not reached.
+if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+    # shellcheck disable=SC1091
+    source tools/win_toolchain.sh || exit 1
+fi
+
 # Record what this run is testing before it tests anything: the commit, the
 # repo's dirty count and a digest of the kernel source set, so
 # tools/make_progress_zip.py can compare content rather than mtimes when it
