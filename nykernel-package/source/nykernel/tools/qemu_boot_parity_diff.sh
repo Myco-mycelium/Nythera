@@ -21,6 +21,12 @@
 #   - the RTC/timer count lines and the ring-3 preemption counters
 #     (nondeterminism by design: wall-clock seconds, tick counts,
 #     spin iterations)
+#   - `platform:` surface hashes and the `size class` word (both are
+#     derived from the loader's pane width: OVMF's GOP hands the kernel
+#     1280x800 where the BIOS path gets 1024x768, which moves the size
+#     class and therefore every surface hash drawn into that pane)
+#   - the win32 demo's GetTickCount readings (a real monotonic tick
+#     counter: the same code reads a different value in each run)
 #
 # A residual diff after allowlist removal is a FAIL with the residual
 # printed: the two boot paths ran different KERNEL behaviour, which the
@@ -88,6 +94,15 @@ normalize() {
             s/content <= [0-9]+px/content <= CONTW/
         }
         /^  devices: display/ s/-- [0-9]+x[0-9]+ 32bpp/-- RES 32bpp/
+        # the size class is a consequence of the pane width, like RES above.
+        /^  device-mode:/ s/size class [A-Za-z]+/size class CLASS/
+        # a platform identity redraws the same surfaces at the same
+        # geometry; only the hash VALUES move with the loader pane.
+        /^  platform:/ s/surface hash 0x[0-9a-f]+/surface hash HASH/g
+        # GetTickCount is monotonic wall-clock ticks by design.
+        /^  experimental win32-demo self-test:/ s/reading [0-9]+ \(>= [0-9]+\)/reading TICK (>= TICK)/g
+        /^  experimental win32-demo self-test:/ s/CALLED through, reading [0-9]+/CALLED through, reading TICK/g
+        /^  experimental win32-demo self-test:/ s/GetTickCount read [0-9]+ then [0-9]+/GetTickCount read TICK then TICK/
         /^  devices: autoload/ s/in the registry, [0-9]+ bound, [0-9]+ unbound, [0-9]+ absent/in the registry, BOUND-UNBOUND-ABSENT/
         /^  devices:   ata-pio/ s/^  devices:   ata-pio .*/  devices:   ata-pio        storage  ATA-ROW/
         /^  cursor:/ s/\([0-9]+,[0-9]+\)/(XY)/g

@@ -69,18 +69,22 @@ test -s uefi/dist/esp.img || {
 cp uefi/tools/OVMF_VARS_4M.fd uefi/dist/VARS.fd
 
 set +e
-# 480 s settle-bound, catalogued: under TCG (no KVM on this box) the
+# 1200 s settle-bound, catalogued: under TCG (no KVM on this box) the
 # WHOLE boot is emulated at roughly 1/50 native speed, and the dominant
-# cost is the kernel's ~3-minute selftest suite, not the stub's trust
-# walk (the trust work was rewritten onto Montgomery multiplication:
-# ~10^6 u32 operations per verification, sub-second even emulated --
-# the earlier bit-serial modpow that once cost tens of seconds per
-# verification and made the cap wander is gone). The cap is sized
-# from that measured budget with headroom, NOT trimmed to the
-# observed minimum; it also still acts as a real deadlock detector:
-# nothing in the boot path
-# proceeds to Ready, so a genuine hang still exits failing at 480 s.
-timeout 480 qemu-system-x86_64 \
+# cost is the kernel's selftest suite plus the five-surface platform
+# identity cycle, not the stub's trust walk (the trust work was rewritten
+# onto Montgomery multiplication: ~10^6 u32 operations per verification,
+# sub-second even emulated -- the earlier bit-serial modpow that once cost
+# tens of seconds per verification and made the cap wander is gone).
+#
+# 480 s was measured too tight on this host in December 2026: two parity
+# runs expired at the SAME transcript line, mid "platform: cycle -- android
+# applied", while the identical boot reached Ready inside 900 s. The cap is
+# sized from that measured budget with headroom, NOT trimmed to the observed
+# minimum; it still acts as a real deadlock detector, because nothing in the
+# boot path proceeds to Ready, so a genuine hang still exits failing at
+# 1200 s.
+timeout 1200 qemu-system-x86_64 \
     -machine q35 \
     -m 256 \
     -drive if=pflash,format=raw,readonly=on,file=uefi/tools/OVMF_CODE_4M.fd \
