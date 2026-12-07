@@ -44,6 +44,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
+
 # The environment this gate assumes, named before it is assumed: a missing
 # qemu, a path too long for proot's monitor socket, or a clippy-less host now
 # fails HERE with a sentence instead of later with a 127 or a hang. --quiet

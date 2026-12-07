@@ -93,9 +93,12 @@ Without root, `./tools/install_boot_tools.sh` installs QEMU, GRUB, xorriso
 and mtools into a user-space root (proot + an Ubuntu base rootfs) and puts
 shims on `PATH`, so the boot gates run unchanged.
 
-From Windows (Git Bash or MSYS2), `build.sh`, `tools/make_live_iso.sh` and
-`tools/check_live_iso.sh` source `tools/win_toolchain.sh`, which exposes a
-private userspace toolchain under `~/.cache/nyrqis-win-tools` (no admin
+From Windows (Git Bash or MSYS2), every entry point that builds or boots
+sources `tools/boot_env.sh`: a three-line file whose Windows branch sources
+`tools/win_toolchain.sh` and whose Linux path does nothing.
+`tools/check_toolchain_sourcing.sh` fails any script that boots QEMU without
+that line. `tools/win_toolchain.sh` exposes a private userspace toolchain
+under `~/.cache/nyrqis-win-tools` (no admin
 rights): MSYS2 with `mingw-w64-ucrt-x86_64-{binutils,gcc,qemu,mtools}` plus
 `xorriso`, the ELF cross binutils, GRUB's Windows build, and the OVMF blobs
 copied to `uefi/tools/OVMF_{CODE,VARS}_4M.fd`. That script's header lists the

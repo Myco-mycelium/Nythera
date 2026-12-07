@@ -11,12 +11,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# See tools/win_toolchain.sh: on Windows this supplies QEMU and the ELF/PE
-# binutils the build needs; on Linux it is not reached.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    # shellcheck disable=SC1091
-    source tools/win_toolchain.sh || exit 1
-fi
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 
 # Record what this run is testing before it tests anything: the commit, the
 # repo's dirty count and a digest of the kernel source set, so

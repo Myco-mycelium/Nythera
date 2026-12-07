@@ -43,12 +43,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# See tools/win_toolchain.sh: on Windows this supplies QEMU and the ELF/PE
-# binutils the gates' builds need; on Linux it is not reached.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    # shellcheck disable=SC1091
-    source tools/win_toolchain.sh || exit 1
-fi
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 
 echo "==> running the BIOS gate (qemu_boot_test.sh)"
 ./tools/qemu_boot_test.sh > target/parity-bios.txt 2>&1 || {
