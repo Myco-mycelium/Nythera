@@ -43,19 +43,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# On Windows (Git Bash / MSYS2) the gates' toolchain does not arrive on PATH by
-# itself: every other entry point here is run with tools/win_toolchain.sh
-# sourced, and this script drives those gates, so it sources the same file
-# rather than dying with "qemu-system-x86_64 is not on PATH". On a Unix host
-# the case falls through untouched, and a tree without the file is left alone.
-case "$(uname -s)" in
-    MINGW*|MSYS*)
-        if [[ -f tools/win_toolchain.sh ]]; then
-            # shellcheck source=tools/win_toolchain.sh
-            . tools/win_toolchain.sh
-        fi
-        ;;
-esac
+# See tools/win_toolchain.sh: on Windows this supplies QEMU and the ELF/PE
+# binutils the gates' builds need; on Linux it is not reached.
+if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+    # shellcheck disable=SC1091
+    source tools/win_toolchain.sh || exit 1
+fi
 
 echo "==> running the BIOS gate (qemu_boot_test.sh)"
 ./tools/qemu_boot_test.sh > target/parity-bios.txt 2>&1 || {
