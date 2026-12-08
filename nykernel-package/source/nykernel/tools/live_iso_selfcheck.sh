@@ -97,6 +97,24 @@ GATE=./tools/check_live_iso.sh
 WORK=target/live-selfcheck
 
 FAILS=0
+# Not every 8GiB leg this host is asked for can exist: this machine has under
+# 8GiB of physical RAM, so an 8GiB guest runs on overcommit and QEMU may refuse
+# to back one at any moment. The gate then records that leg under "skipped"
+# with QEMU's own stderr. An absent leg WITH that record is unknown for lack of
+# RAM; an absent leg WITHOUT it is a gate that dropped evidence. The helpers
+# below keep those apart, and a run that met the first kind says so at the end.
+CAPACITY_SKIPPED=0
+capacity_skip_8192() {
+    local receipt_file="$1" leg reason
+    for leg in uefi-8192 bios-8192; do
+        reason="$(receipt skipped "$receipt_file" "$leg" || true)"
+        if [[ -n "$reason" ]]; then
+            printf '%s' "$reason"
+            return 0
+        fi
+    done
+    return 1
+}
 ok()  { echo "  OK: $*"; }
 bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 # A precondition that did not hold is not a check that failed: it means this
@@ -516,8 +534,11 @@ else
         else
             bad "the 8GiB UEFI FAIL leg still names a booted kernel"
         fi
+    elif CAPACITY_REASON="$(capacity_skip_8192 "$RECEIPT")"; then
+        CAPACITY_SKIPPED=1
+        ok "the gate skipped an 8GiB leg here and recorded QEMU's reason -- unknown for lack of RAM, not passed: $CAPACITY_REASON"
     else
-        bad "the FAIL receipt has no 8GiB UEFI leg -- the gate skipped it because this host could not give QEMU 8GiB, so this run did not exercise four legs"
+        bad "the FAIL receipt has no 8GiB UEFI leg and records no skip reason: the leg vanished without a word"
     fi
     if [[ "$(receipt field "$RECEIPT" legs.bios-8192.verdict || true)" == "PASS" ]]; then
         ok "and the 8GiB BIOS leg is PASS -- the 8GiB failure is confined to the UEFI disc"
@@ -743,14 +764,20 @@ if [[ -n "$RE_BIOS8$RE_UEFI8" ]]; then
     else
         bad "an 8GiB leg names a different kernel (bios-8192 ${RE_BIOS8:-none}, uefi-8192 ${RE_UEFI8:-none})"
     fi
+elif CAPACITY_REASON="$(capacity_skip_8192 "$RECEIPT")"; then
+    CAPACITY_SKIPPED=1
+    ok "the gate measured no 8GiB leg on this host and recorded QEMU's reason -- unknown for lack of RAM, not passed: $CAPACITY_REASON"
 else
-    bad "the re-earned receipt has no 8GiB leg -- the gate skipped it because this host could not give QEMU 8GiB, so this run did not exercise four legs"
+    bad "the re-earned receipt has no 8GiB leg and records no skip reason: the leg vanished without a word"
 fi
 RE_BIOS_USE="$(receipt field "$RECEIPT" legs.bios.usable_mib || true)"
 RE_BIOS8_USE="$(receipt field "$RECEIPT" legs.bios-8192.usable_mib || true)"
 if [[ -n "$RE_BIOS_USE" && -n "$RE_BIOS8_USE" && -n "$WINDOW_MIB" \
       && "$RE_BIOS8_USE" -gt "$RE_BIOS_USE" && "$RE_BIOS8_USE" -le "$WINDOW_MIB" ]]; then
     ok "and the 8GiB BIOS leg counted $RE_BIOS8_USE MiB usable against $RE_BIOS_USE MiB at 2GiB, inside the ${WINDOW_MIB} MiB identity window"
+elif CAPACITY_REASON="$(capacity_skip_8192 "$RECEIPT")"; then
+    CAPACITY_SKIPPED=1
+    ok "the 8GiB usable comparison is unknown here for lack of RAM, not passed: $CAPACITY_REASON"
 else
     bad "the re-earned receipt's usable figures are missing or out of order (2GiB ${RE_BIOS_USE:-none}, 8GiB ${RE_BIOS8_USE:-none}, window ${WINDOW_MIB:-unknown})"
 fi
@@ -764,6 +791,9 @@ RE_UEFI_ABOVE="$(receipt field "$RECEIPT" legs.uefi.ram_above_window_mib || true
 RE_UEFI8_ABOVE="$(receipt field "$RECEIPT" legs.uefi-8192.ram_above_window_mib || true)"
 if [[ -n "$RE_BIOS8_ABOVE" && -n "$RE_UEFI8_ABOVE" && "$RE_BIOS8_ABOVE" -gt 0 && "$RE_UEFI8_ABOVE" -gt 0 ]]; then
     ok "and both 8GiB legs record RAM above the identity window ($RE_BIOS8_ABOVE MiB BIOS, $RE_UEFI8_ABOVE MiB UEFI) -- the big guests really were big"
+elif CAPACITY_REASON="$(capacity_skip_8192 "$RECEIPT")"; then
+    CAPACITY_SKIPPED=1
+    ok "the above-the-window map fact is unknown here for lack of RAM, not passed: $CAPACITY_REASON"
 else
     bad "an 8GiB leg records no RAM above the identity window (bios-8192 ${RE_BIOS8_ABOVE:-none}, uefi-8192 ${RE_UEFI8_ABOVE:-none}): its PASS is not evidence about a bigger guest"
 fi
@@ -800,5 +830,9 @@ echo
 if [[ "$FAILS" -ne 0 ]]; then
     echo "FAIL: $FAILS live-ISO self-check(s) did not hold -- the gate can pass an unbootable disc or inherit a stale claim"
     exit 1
+fi
+if [[ "$CAPACITY_SKIPPED" -eq 1 ]]; then
+    echo "PASS (capacity-limited): a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs re-earned PASS and dist/ is clean. At least one 8GiB leg was SKIPPED because this host could not back the guest (QEMU's own words are quoted above), so this run does NOT claim four legs."
+    exit 0
 fi
 echo "PASS: a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs re-earned PASS and dist/ is clean"
