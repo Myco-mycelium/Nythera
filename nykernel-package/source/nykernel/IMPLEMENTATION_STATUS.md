@@ -4955,7 +4955,11 @@ for the Linux backend):
     page-directory pages for the GiB spans above the window and a named
     refusal if an image would need more. The final switch/COM1/jump is
     one `nostack` asm block, so nothing after CR3 depends on the
-    firmware stack. Proved at `-m 8192` on both discs.
+    firmware stack. Proved at `-m 8192` on both discs. (The gate's big legs
+    now run at `BIG_RAM_MIB`, 6144 MiB by default and overridable with
+    `NYKERNEL_LIVE_ISO_BIG_RAM_MIB`, because the legs only have to cross the
+    4GiB identity window and an 8GiB guest does not fit every host -- so 8GiB
+    is the recording above, not a requirement.)
 
 ## Parity-gate catalogue update (2026-11-03): the host's OVMF/GOP grew p
 ast the 2026-10-23 allowlist, so the two boot paths' ENVIRONMENT now tell

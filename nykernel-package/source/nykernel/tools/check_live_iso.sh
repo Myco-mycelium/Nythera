@@ -39,13 +39,14 @@
 #               the gate bounds it rather than trusting the boot verdict alone.
 #
 #               That count cannot show that a BIG guest really was one: on this
-#               host the UEFI leg counts 2033 MiB at -m 6144 and 2025 at -m 2048,
+#               host the UEFI leg counts 2033 MiB at the big-leg size and 2025 at
+#               -m 2048,
 #               so a guest that never received the extra RAM would still pass on
 #               the number alone. Every build therefore prints the map fact
 #               itself -- "memory map names RAM at or above the <n> MiB identity
 #               window: <base> + <length>", or "names no RAM ..." -- and each
 #               leg records it as ram_above_window_mib (0 when the kernel named
-#               none) plus ram_above_window_base. An 6GiB leg whose kernel named
+#               none) plus ram_above_window_base. A big leg whose kernel named
 #               no such region FAILS: the guest it measured was not bigger than
 #               the 2GiB one in the only way that matters. A 2GiB leg is expected
 #               to name none and records that it did, which is what makes the
@@ -63,28 +64,33 @@
 #
 #               A PASS is held to ALL FOUR legs, though: a receipt that reads
 #               PASS but covers only two (a --boot-only run, or a host that
-#               could not give QEMU 6GiB) FAILS this check rather than reading
-#               as the boot claim for these discs. The 6GiB legs are the only
+#               could not give QEMU the big-leg size) FAILS this check rather than
+#               reading
+#               as the boot claim for these discs. The big legs are the only
 #               ones that can see a kernel whose frame count or fault sits above
 #               the identity window, so a PASS that never ran them is evidence
 #               about a smaller machine, not about what is in dist/. The legs it
 #               did record are quoted and every missing one is accounted for, so
 #               the refusal says what to run and where: --boot --uefi-boot on a
-#               host with 6GiB. A host without that RAM can still mint the
+#               host with the big-leg size. A host without that RAM can still mint
+#               the
 #               two-leg receipt (it is not a kernel verdict), but it cannot mint
 #               a green gate.
 #
 # Both boot legs run at TWO RAM sizes: -m 2048 (the long-standing coverage)
-# and -m 6144. The 6GiB runs are not redundant: below 4GiB firmware can only
-# place memory inside the kernel's 4GiB identity window, so a stub loaded at
-# its 5GiB preferred ImageBase -- the bug that killed the first 8GiB UEFI boot
-# while every 2GiB boot passed -- is unreachable on the smaller machine. The
-# 6GiB legs need 6GiB of host RAM that QEMU can actually allocate. That
-# number is chosen, not inherited: the legs only have to cross the 4GiB
-# identity window, and 6GiB leaves 2GiB above it while still fitting a host
-# with 8GiB of RAM. The earlier 8GiB guest did not fit such a machine -- QEMU
-# refused it here ("cannot set up guest memory 'pc.ram'") -- which quietly
-# turned a portable check into a machine-specific one.
+# and the big-leg size, BIG_RAM_MIB (6144 by default; override it with
+# NYKERNEL_LIVE_ISO_BIG_RAM_MIB). The big runs are not redundant: below 4GiB
+# firmware can only place memory inside the kernel's 4GiB identity window, so
+# a stub loaded at its 5GiB preferred ImageBase -- the bug that killed the
+# first 8GiB UEFI boot while every 2GiB boot passed -- is unreachable on the
+# smaller machine. The big legs need that much host RAM QEMU can actually
+# allocate. 6144 is chosen, not inherited: the legs only have to cross the
+# 4GiB identity window, and the big-leg size leaves 2GiB above it while still
+# fitting a
+# host with 8GiB of RAM. The earlier 8GiB guest did not fit such a machine --
+# QEMU refused it here ("cannot set up guest memory 'pc.ram'") -- which
+# quietly turned a portable check into a machine-specific one. The size is
+# one variable, so a bigger host can raise it without touching a leg.
 # When this
 # host cannot give QEMU that much, QEMU exits before the guest runs and says so
 # on stderr ("cannot set up guest memory"); that leg is reported as SKIP and
@@ -115,6 +121,23 @@ cd "$(dirname "$0")/.."
 # no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
 source tools/boot_env.sh || exit 1
 
+# The big-leg guest size, in MiB -- the ONE place this number lives. Both
+# discs boot at -m $BIG_RAM_MIB as well as -m 2048, and each leg is named
+# after the size it actually ran (bios-<MiB> / uefi-<MiB>), so an override
+# cannot be mistaken for the default in a receipt. 6144 is the default
+# because the legs only have to cross the kernel's 4GiB identity window: it
+# leaves 2GiB above it and still fits a host with 8GiB of RAM, where an 8GiB
+# guest was refused outright ("cannot set up guest memory"). Raise it on a
+# bigger host with NYKERNEL_LIVE_ISO_BIG_RAM_MIB=8192; tools/live_iso_selfcheck.sh
+# reads the same variable and hands it to this gate.
+BIG_RAM_MIB="${NYKERNEL_LIVE_ISO_BIG_RAM_MIB:-6144}"
+[[ "$BIG_RAM_MIB" =~ ^[0-9]+$ ]] || {
+    echo "NYKERNEL_LIVE_ISO_BIG_RAM_MIB must be guest MiB as an integer, got '$BIG_RAM_MIB'" >&2
+    exit 2
+}
+BIG_LEG_BIOS="bios-$BIG_RAM_MIB"
+BIG_LEG_UEFI="uefi-$BIG_RAM_MIB"
+
 ISO="dist/nyrqis-live.iso"
 BOOT=0
 UEFI_BOOT=0
@@ -142,29 +165,29 @@ KERNEL_BUILD_SHA=""
 [[ -s "$KERNEL_SHA_FILE" ]] && KERNEL_BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 LEG_BIOS=""
 LEG_UEFI=""
-LEG_BIOS_6144=""
-LEG_UEFI_6144=""
+LEG_BIOS_BIG=""
+LEG_UEFI_BIG=""
 HOST_SKIPS=0
-# Why an 6GiB leg was not measured, in QEMU's words -- minted into the receipt.
-SKIP_BIOS_6144=""
-SKIP_UEFI_6144=""
+# Why a big leg was not measured, in QEMU's words -- minted into the receipt.
+SKIP_BIOS_BIG=""
+SKIP_UEFI_BIG=""
 # What each leg's kernel counted as usable, taken from its own transcript.
 REC_BIOS_USABLE_MIB=""
-REC_BIOS8_USABLE_MIB=""
+REC_BIOS_BIG_USABLE_MIB=""
 REC_UEFI_USABLE_MIB=""
-REC_UEFI8_USABLE_MIB=""
+REC_UEFI_BIG_USABLE_MIB=""
 # And the map fact the usable count cannot carry: the first Available region at
 # or above the identity window, from the kernel's own report. Base is empty when
 # the kernel named none; the MiB figure is 0 then (a measured absence) and empty
 # only when the leg produced no such line at all.
 REC_BIOS_ABOVE_BASE=""
 REC_BIOS_ABOVE_MIB=""
-REC_BIOS8_ABOVE_BASE=""
-REC_BIOS8_ABOVE_MIB=""
+REC_BIOS_BIG_ABOVE_BASE=""
+REC_BIOS_BIG_ABOVE_MIB=""
 REC_UEFI_ABOVE_BASE=""
 REC_UEFI_ABOVE_MIB=""
-REC_UEFI8_ABOVE_BASE=""
-REC_UEFI8_ABOVE_MIB=""
+REC_UEFI_BIG_ABOVE_BASE=""
+REC_UEFI_BIG_ABOVE_MIB=""
 
 # The reason the receipt records for a leg it did not measure. Exit 1 when
 # there is no such entry, which is how an older, two-leg receipt reads.
@@ -210,16 +233,19 @@ PY
 mint_receipt() {
     RECEIPT_PATH="$RECEIPT" REC_VERDICT="$1" \
     REC_KERNEL="$KERNEL_BUILD_SHA" REC_BIOS="$LEG_BIOS" REC_UEFI="$LEG_UEFI" \
-    REC_BIOS8="$LEG_BIOS_6144" REC_UEFI8="$LEG_UEFI_6144" \
-    REC_BIOS_USABLE="$REC_BIOS_USABLE_MIB" REC_BIOS8_USABLE="$REC_BIOS8_USABLE_MIB" \
-    REC_UEFI_USABLE="$REC_UEFI_USABLE_MIB" REC_UEFI8_USABLE="$REC_UEFI8_USABLE_MIB" \
+    REC_BIOS_BIG="$LEG_BIOS_BIG" REC_UEFI_BIG="$LEG_UEFI_BIG" \
+    REC_BIOS_USABLE="$REC_BIOS_USABLE_MIB" REC_BIOS_BIG_USABLE="$REC_BIOS_BIG_USABLE_MIB" \
+    REC_UEFI_USABLE="$REC_UEFI_USABLE_MIB" REC_UEFI_BIG_USABLE="$REC_UEFI_BIG_USABLE_MIB" \
     REC_BIOS_ABOVE_BASE="$REC_BIOS_ABOVE_BASE" REC_BIOS_ABOVE_MIB="$REC_BIOS_ABOVE_MIB" \
-    REC_BIOS8_ABOVE_BASE="$REC_BIOS8_ABOVE_BASE" REC_BIOS8_ABOVE_MIB="$REC_BIOS8_ABOVE_MIB" \
+    REC_BIOS_BIG_ABOVE_BASE="$REC_BIOS_BIG_ABOVE_BASE" REC_BIOS_BIG_ABOVE_MIB="$REC_BIOS_BIG_ABOVE_MIB" \
     REC_UEFI_ABOVE_BASE="$REC_UEFI_ABOVE_BASE" REC_UEFI_ABOVE_MIB="$REC_UEFI_ABOVE_MIB" \
-    REC_UEFI8_ABOVE_BASE="$REC_UEFI8_ABOVE_BASE" REC_UEFI8_ABOVE_MIB="$REC_UEFI8_ABOVE_MIB" \
-    REC_SKIP_BIOS8="$SKIP_BIOS_6144" REC_SKIP_UEFI8="$SKIP_UEFI_6144" \
+    REC_UEFI_BIG_ABOVE_BASE="$REC_UEFI_BIG_ABOVE_BASE" REC_UEFI_BIG_ABOVE_MIB="$REC_UEFI_BIG_ABOVE_MIB" \
+    REC_SKIP_BIOS_BIG="$SKIP_BIOS_BIG" REC_SKIP_UEFI_BIG="$SKIP_UEFI_BIG" \
+    REC_BIG_RAM="$BIG_RAM_MIB" \
     python3 - <<'PY'
 import json, os, time
+
+big_ram = int(os.environ["REC_BIG_RAM"])
 
 def leg(spec, iso, source, ram, usable, above_base, above_mib):
     if not spec:
@@ -267,27 +293,27 @@ uefi = leg(os.environ.get("REC_UEFI", ""), "dist/nyrqis-live-uefi.iso",
            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 2048,
            os.environ.get("REC_UEFI_USABLE", ""),
            os.environ.get("REC_UEFI_ABOVE_BASE", ""), os.environ.get("REC_UEFI_ABOVE_MIB", ""))
-bios8 = leg(os.environ.get("REC_BIOS8", ""), "dist/nyrqis-live.iso",
-            "/boot/kernel.elf inside the disc -- the file GRUB loaded", 6144,
-            os.environ.get("REC_BIOS8_USABLE", ""),
-            os.environ.get("REC_BIOS8_ABOVE_BASE", ""), os.environ.get("REC_BIOS8_ABOVE_MIB", ""))
-uefi8 = leg(os.environ.get("REC_UEFI8", ""), "dist/nyrqis-live-uefi.iso",
-            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 6144,
-            os.environ.get("REC_UEFI8_USABLE", ""),
-            os.environ.get("REC_UEFI8_ABOVE_BASE", ""), os.environ.get("REC_UEFI8_ABOVE_MIB", ""))
-for name, entry in (("bios", bios), ("uefi", uefi), ("bios-6144", bios8), ("uefi-6144", uefi8)):
+bios8 = leg(os.environ.get("REC_BIOS_BIG", ""), "dist/nyrqis-live.iso",
+            "/boot/kernel.elf inside the disc -- the file GRUB loaded", big_ram,
+            os.environ.get("REC_BIOS_BIG_USABLE", ""),
+            os.environ.get("REC_BIOS_BIG_ABOVE_BASE", ""), os.environ.get("REC_BIOS_BIG_ABOVE_MIB", ""))
+uefi8 = leg(os.environ.get("REC_UEFI_BIG", ""), "dist/nyrqis-live-uefi.iso",
+            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", big_ram,
+            os.environ.get("REC_UEFI_BIG_USABLE", ""),
+            os.environ.get("REC_UEFI_BIG_ABOVE_BASE", ""), os.environ.get("REC_UEFI_BIG_ABOVE_MIB", ""))
+for name, entry in (("bios", bios), ("uefi", uefi), (f"bios-{big_ram}", bios8), (f"uefi-{big_ram}", uefi8)):
     if entry:
         doc["legs"][name] = entry
 
 # A leg the host could not run is evidence too: it says what this machine is
 # not, and without it a two-leg receipt cannot be told from an older gate's.
 skipped = []
-for name, reason in (("bios-6144", os.environ.get("REC_SKIP_BIOS8", "")),
-                     ("uefi-6144", os.environ.get("REC_SKIP_UEFI8", ""))):
+for name, reason in ((f"bios-{big_ram}", os.environ.get("REC_SKIP_BIOS_BIG", "")),
+                     (f"uefi-{big_ram}", os.environ.get("REC_SKIP_UEFI_BIG", ""))):
     if reason:
         skipped.append({
             "leg": name,
-            "ram_mib": 6144,
+            "ram_mib": big_ram,
             "reason": reason,
             "reason_source": "qemu's stderr, from the start-up that refused the guest RAM",
         })
@@ -379,38 +405,38 @@ fi
 # start in that case (it exits before the guest runs) and says so on stderr --
 # "cannot set up guest memory 'pc.ram'" on this Windows build, other wordings
 # elsewhere -- so this is evidence about the machine, not about the disc.
-# Only the 6GiB legs may be skipped this way: a 2GiB refusal means the gate's
+# Only the big legs may be skipped this way: a 2GiB refusal means the gate's
 # own machine cannot run the long-standing leg, which is a harness fault and
 # must stay red rather than quietly shrinking the claim.
 host_ram_refusal() {
     local ram="$1" err="$2"
-    [[ "$ram" == "6144" ]] || return 1
+    [[ "$ram" == "$BIG_RAM_MIB" ]] || return 1
     [[ -s "$err" ]] || return 1
     grep -qiE "cannot set up guest memory|cannot allocate|failed to allocate|out of memory|not enough memory" "$err"
 }
 
-# Report an 6GiB leg the host could not run, in the gate's own output and in
+# Report a big leg the host could not run, in the gate's own output and in
 # words that cannot be mistaken for a kernel verdict. The leg's LEG_* variable
 # stays empty, so "legs" lists only what was measured -- but the leg is not
 # silently gone: its name and QEMU's own refusal go into "skipped", so whoever
 # reads the receipt can tell a machine limit from a gate that never had the leg.
-# $3 is the leg name (bios-6144 / uefi-6144).
+# $3 is the leg name (bios-<MiB> / uefi-<MiB>).
 skip_host_ram() {
     local ram="$1" err="$2" leg="$3" reason
     reason="$(sed -n '1p' "$err" | tr -d '\r')"
     case "$leg" in
-        bios-6144) SKIP_BIOS_6144="$reason" ;;
-        uefi-6144) SKIP_UEFI_6144="$reason" ;;
+        "$BIG_LEG_BIOS") SKIP_BIOS_BIG="$reason" ;;
+        "$BIG_LEG_UEFI") SKIP_UEFI_BIG="$reason" ;;
     esac
     HOST_SKIPS=$((HOST_SKIPS + 1))
-    echo "  SKIP: -m $ram needs 6GiB of guest RAM this host cannot give QEMU (it refused to start: $reason)"
+    echo "  SKIP: -m $ram needs ${BIG_RAM_MIB}MiB of guest RAM this host cannot give QEMU (it refused to start: $reason)"
     echo "        that is a limit of the machine running the gate, NOT a verdict about this disc; the receipt records it under 'skipped'"
 }
 
 # The kernel prints the memory it counted once, before the verdict:
 #   multiboot: memory map parsed, 786303 usable 4KiB frames (3071 MiB)
 # That number is the evidence that a boot saw the RAM below the identity window
-# -- and nothing above it, which is what the 6GiB legs exist to expose.
+# -- and nothing above it, which is what the big legs exist to expose.
 usable_mib_from() {
     sed -n 's/.*usable 4KiB frames (\([0-9][0-9]*\) MiB).*/\1/p' "$1" | tail -1
 }
@@ -445,10 +471,10 @@ check_identity_window() {
 }
 
 # ---- RAM above the identity window: the big-guest evidence ---------------
-# A 2GiB guest cannot have any, so the 6GiB legs exist to see something the
+# A 2GiB guest cannot have any, so the big legs exist to see something the
 # small ones cannot. The usable count is a weak witness (2033 MiB against 2025
 # on this host), so each leg also records the map fact the kernel prints, and an
-# 6GiB leg that names none FAILS rather than passing on a number two digits
+# big leg that names none FAILS rather than passing on a number two digits
 # larger than the small leg's.
 #
 # Echoes "<base> <length>" when the map names a region at/above the window,
@@ -465,7 +491,7 @@ ram_above_window_from() {
 
 # Judge that fact and record it. RAM_ABOVE_BASE / RAM_ABOVE_MIB are what the
 # receipt takes: 0 MiB means the kernel named none (a measured absence), empty
-# means the leg produced no evidence. Only the 6GiB legs require a region.
+# means the leg produced no evidence. Only the big legs require a region.
 RAM_ABOVE_BASE=""
 RAM_ABOVE_MIB=""
 check_ram_above_window() {
@@ -477,8 +503,8 @@ check_ram_above_window() {
         return
     fi
     if [[ "$seen" == "none" ]]; then
-        if [[ "$ram" == "6144" ]]; then
-            bad "the -m $ram boot's map named NO RAM at or above the identity window -- this guest never received the memory the 6GiB legs exist to test, so its PASS would be a claim about a 2GiB machine (see $log)"
+        if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+            bad "the -m $ram boot's map named NO RAM at or above the identity window -- this guest never received the memory the ${BIG_RAM_MIB}MiB legs exist to test, so its PASS would be a claim about a 2GiB machine (see $log)"
         else
             RAM_ABOVE_MIB=0
             ok "and its map named no RAM at or above the identity window (-m $ram), as a 2GiB guest should"
@@ -529,13 +555,13 @@ bios_boot_transcript() {
 }
 
 if [[ "$BOOT" == "1" ]]; then
-    echo "==> behaviour (headless boot of the disc, 2GiB and 6GiB)"
+    echo "==> behaviour (headless boot of the disc, 2GiB and ${BIG_RAM_MIB}MiB)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 || { bad "qemu-system-x86_64 missing"; }
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then
-        for ram in 2048 6144; do
+        for ram in 2048 "$BIG_RAM_MIB"; do
             LEG_FAILS=$FAILS
             case "$ram" in
-                6144) LEG_NAME=bios-6144 ;;
+                "$BIG_RAM_MIB") LEG_NAME="$BIG_LEG_BIOS" ;;
                 *)    LEG_NAME=bios ;;
             esac
             LOG="target/live-iso-check-$ram.log"
@@ -570,10 +596,10 @@ if [[ "$BOOT" == "1" ]]; then
                 USABLE_MIB="$(usable_mib_from "$LOG")"
                 check_identity_window "$USABLE_MIB" "$ram" "$LOG"
                 check_ram_above_window "$ram" "$(ram_above_window_from "$LOG")" "$LOG"
-                if [[ "$ram" == "6144" ]]; then
-                    REC_BIOS8_USABLE_MIB="$USABLE_MIB"
-                    REC_BIOS8_ABOVE_BASE="$RAM_ABOVE_BASE"
-                    REC_BIOS8_ABOVE_MIB="$RAM_ABOVE_MIB"
+                if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                    REC_BIOS_BIG_USABLE_MIB="$USABLE_MIB"
+                    REC_BIOS_BIG_ABOVE_BASE="$RAM_ABOVE_BASE"
+                    REC_BIOS_BIG_ABOVE_MIB="$RAM_ABOVE_MIB"
                 else
                     REC_BIOS_USABLE_MIB="$USABLE_MIB"
                     REC_BIOS_ABOVE_BASE="$RAM_ABOVE_BASE"
@@ -583,8 +609,8 @@ if [[ "$BOOT" == "1" ]]; then
                 echo "  note: -m $ram did not reach the verdict, so this leg names no booted kernel"
             fi
             LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):$BOOTED_KERNEL"
-            if [[ "$ram" == "6144" ]]; then
-                LEG_BIOS_6144="$LEG_SPEC"
+            if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                LEG_BIOS_BIG="$LEG_SPEC"
             else
                 LEG_BIOS="$LEG_SPEC"
             fi
@@ -633,7 +659,7 @@ uefi_boot_transcript() {
 
 if [[ "$UEFI_BOOT" == "1" ]]; then
     echo
-    echo "==> UEFI disc (the signed stub, not GRUB; 2GiB and 6GiB)"
+    echo "==> UEFI disc (the signed stub, not GRUB; 2GiB and ${BIG_RAM_MIB}MiB)"
     UISO=dist/nyrqis-live-uefi.iso
     if [[ ! -s "$UISO" ]]; then
         bad "$UISO missing -- run ./tools/make_live_iso.sh"
@@ -655,10 +681,10 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
             VARSTEMPLATE=uefi/tools/OVMF_VARS_4M.fd
             CODE=uefi/tools/OVMF_CODE_4M.fd
             if [[ -s "$VARSTEMPLATE" && -s "$CODE" ]]; then
-                for ram in 2048 6144; do
+                for ram in 2048 "$BIG_RAM_MIB"; do
                     LEG_FAILS=$FAILS
                     case "$ram" in
-                        6144) LEG_NAME=uefi-6144 ;;
+                        "$BIG_RAM_MIB") LEG_NAME="$BIG_LEG_UEFI" ;;
                         *)    LEG_NAME=uefi ;;
                     esac
                     VARS="target/live-uefi-vars-$ram.fd"
@@ -694,10 +720,10 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                     if [[ $FAILS -eq $LEG_FAILS ]]; then
                         check_identity_window "$USABLE_MIB" "$ram" "$LOG"
                         check_ram_above_window "$ram" "$(ram_above_window_from "$LOG")" "$LOG"
-                        if [[ "$ram" == "6144" ]]; then
-                            REC_UEFI8_USABLE_MIB="$USABLE_MIB"
-                            REC_UEFI8_ABOVE_BASE="$RAM_ABOVE_BASE"
-                            REC_UEFI8_ABOVE_MIB="$RAM_ABOVE_MIB"
+                        if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                            REC_UEFI_BIG_USABLE_MIB="$USABLE_MIB"
+                            REC_UEFI_BIG_ABOVE_BASE="$RAM_ABOVE_BASE"
+                            REC_UEFI_BIG_ABOVE_MIB="$RAM_ABOVE_MIB"
                         else
                             REC_UEFI_USABLE_MIB="$USABLE_MIB"
                             REC_UEFI_ABOVE_BASE="$RAM_ABOVE_BASE"
@@ -708,13 +734,13 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
                     # kernel, exactly as the BIOS leg does: the stub's digest
                     # line says which bytes it LOADED, which is not the same
                     # claim as having booted them. Recording it would let a
-                    # failed 6GiB leg read as evidence about a kernel it never
+                    # failed big leg read as evidence about a kernel it never
                     # ran to a verdict.
                     LEG_KERNEL=""
                     [[ $FAILS -eq $LEG_FAILS ]] && LEG_KERNEL="$UBLD_KERNEL"
                     LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$LEG_KERNEL"
-                    if [[ "$ram" == "6144" ]]; then
-                        LEG_UEFI_6144="$LEG_SPEC"
+                    if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                        LEG_UEFI_BIG="$LEG_SPEC"
                     else
                         LEG_UEFI="$LEG_SPEC"
                     fi
@@ -733,9 +759,9 @@ fi
 if [[ "$BOOT" == "1" || "$UEFI_BOOT" == "1" ]]; then
     if [[ "$HOST_SKIPS" -gt 0 ]]; then
         echo
-        echo "  note: $HOST_SKIPS 6GiB leg(s) were NOT measured -- this host could not give QEMU 6GiB, so the"
+        echo "  note: $HOST_SKIPS ${BIG_RAM_MIB}MiB leg(s) were NOT measured -- this host could not give QEMU ${BIG_RAM_MIB}MiB, so the"
         echo "        receipt below covers 2GiB only. That is a host limit, not a kernel failure: run the gate"
-        echo "        on a machine with 6GiB to earn the 6GiB claim."
+        echo "        on a machine with ${BIG_RAM_MIB}MiB to earn the ${BIG_RAM_MIB}MiB claim."
     fi
     echo
     echo "==> boot receipt (a boot verdict is evidence about one kernel)"
@@ -764,7 +790,7 @@ else
         STALE=1
     fi
     LEGS_CLAIMED=""
-    for leg in bios uefi bios-6144 uefi-6144; do
+    for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
         RECORDED_ISO_SHA="$(receipt_field "legs.$leg.iso_sha256" || true)"
         [[ -n "$RECORDED_ISO_SHA" ]] || continue
         LEGS_CLAIMED="${LEGS_CLAIMED:+$LEGS_CLAIMED+}$leg"
@@ -791,7 +817,7 @@ else
             STALE=1
         fi
     done
-    for skip_leg in bios-6144 uefi-6144; do
+    for skip_leg in "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
         SKIP_REASON="$(receipt_skipped_reason "$skip_leg" || true)"
         [[ -n "$SKIP_REASON" ]] && echo "  note: $skip_leg was not measured when this receipt was minted -- QEMU refused the guest RAM: $SKIP_REASON"
     done
@@ -799,19 +825,19 @@ else
         if [[ "$CLAIM_VERDICT" == "PASS" ]]; then
             # A PASS that covers fewer than all four legs is refused: the two
             # 2GiB legs cannot see RAM above the identity window, which is the
-            # whole reason the 6GiB pair exists, so such a receipt is not the
+            # whole reason the big-leg pair exists, so such a receipt is not the
             # boot claim this tree needs -- whatever the reason it is narrow
-            # (flag not asked for, or this host could not give QEMU 6GiB). The
+            # (flag not asked for, or this host could not give QEMU the big-leg size). The
             # skip reasons were already quoted above when there are any.
             MISSING=""
             MISSING_COUNT=0
-            for leg in bios uefi bios-6144 uefi-6144; do
+            for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
                 [[ -n "$(receipt_field "legs.$leg.iso_sha256" || true)" ]] && continue
                 MISSING="${MISSING:+$MISSING, }$leg"
                 MISSING_COUNT=$((MISSING_COUNT + 1))
             done
             if [[ "$MISSING_COUNT" -ne 0 ]]; then
-                bad "the receipt reads PASS but covers only $((4 - MISSING_COUNT)) of the four legs (missing $MISSING) -- a PASS that never ran the 6GiB legs cannot see a kernel that dies above the identity window, so it is not the boot claim for the discs on disk; earn the four-leg claim with --boot --uefi-boot on a host with 6GiB"
+                bad "the receipt reads PASS but covers only $((4 - MISSING_COUNT)) of the four legs (missing $MISSING) -- a PASS that never ran the ${BIG_RAM_MIB}MiB legs cannot see a kernel that dies above the identity window, so it is not the boot claim for the discs on disk; earn the four-leg claim with --boot --uefi-boot on a host with ${BIG_RAM_MIB}MiB"
             else
                 ok "the receipt covers this build across all four legs: kernel ${CLAIM_KERNEL:-unrecorded}, leg(s) ${LEGS_CLAIMED:-none} -- a rebuild must earn a new claim (rerun --boot --uefi-boot)"
             fi
