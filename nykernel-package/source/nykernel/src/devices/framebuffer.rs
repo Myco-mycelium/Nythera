@@ -123,6 +123,24 @@ pub unsafe fn init(
     {
         return Err(FbError::BadGeometry);
     }
+    // A second init over the surface THIS driver already published is the
+    // same display, not a second mapping. The boot screen maps it before
+    // `devices::autoload` does, and remapping would fail -- a 4K page over
+    // the identity window's 2MiB entry is PageAlreadyMapped, and outside the
+    // window the same error would refuse a display that is in fact working.
+    // One mapping, two handles, is the documented ownership model here.
+    if SURFACE_BASE.load(Ordering::Relaxed) == info.addr
+        && SURFACE_STRIDE.load(Ordering::Relaxed) == (info.pitch / 4) as u32
+        && bound_mode() == Some((info.width, info.height))
+    {
+        return Ok(Framebuffer {
+            base: info.addr as *mut u32,
+            width: info.width,
+            height: info.height,
+            stride_px: (info.pitch / 4) as usize,
+            rgb_first: info.rgb_first,
+        });
+    }
     let bytes = info.pitch as u64 * info.height as u64;
     // Inside the identity window the surface is already mapped (writable,
     // 2MiB huge pages), and mapping 4K pages over a huge entry fails, so

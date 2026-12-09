@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 pub mod acpi;
 pub mod ata;
 pub mod boot_phase;
+pub mod boot_splash;
 pub mod cursor;
 pub mod device_mode;
 pub mod display;
@@ -275,6 +276,31 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     serial_println!("  paging: CR0.WP set by the kernel (supervisor writes honor PTE RO on both boot paths -- documented boot contract, not firmware state)");
     serial_println!("  paging: dynamic mapper live (CR3 read back, OffsetPageTable constructed), NX enabled (EFER.NXE)");
 
+    // ---- boot screen: the brand mark and a progress bar -----------------
+    // Painted here -- the first moment a framebuffer can be mapped, before
+    // the heap, the interrupt controller, the storage probe and the driver
+    // autoload -- because those are the steps where a machine that is not
+    // QEMU can stop. The shell's first frame only arrives after them, so an
+    // unexpected answer from any of them used to be a black screen that
+    // looked exactly like a dead kernel. The frame is the same on both boot
+    // paths and the line reports only that it was drawn; the geometry
+    // belongs to the autoload transcript, not here.
+    let boot_frame = match multiboot.framebuffer() {
+        Some(info) => match unsafe { devices::framebuffer::init(info, &mut mapper, &mut frame_allocator) } {
+            Ok(mut fb) => boot_splash::paint(&mut fb, 0),
+            Err(_) => false,
+        },
+        None => false,
+    };
+    serial_println!(
+        "  boot-screen: brand mark and progress bar painted, {}",
+        if boot_frame {
+            "the shell replaces them when the display is ready"
+        } else {
+            "no frame: the loader's framebuffer was not usable (the display driver repeats this as its own refusal)"
+        }
+    );
+
     unsafe { memory::heap::init(&mut mapper, &mut frame_allocator) }
         .unwrap_or_else(|e| panic!("heap init failed: {:?}", e));
     serial_println!(
@@ -300,6 +326,8 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     drop(v);
 
     serial_println!("  frames allocated so far: {}", frame_allocator.frames_allocated());
+    // boot screen checkpoint 1: the heap is live.
+    unsafe { boot_splash::step(1); }
 
     // TLB invalidation on unmap (IMPLEMENTATION_STATUS.md gap closure):
     // map -> unmap (`invlpg`) -> remap the same virtual address, and
@@ -337,6 +365,9 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
 
     x86_64::instructions::interrupts::enable(); // first `sti` anywhere in this kernel
     serial_println!("  interrupts: enabled (sti)");
+    // boot screen checkpoint 2: interrupts are live, so the bar's label has
+    // a clock to measure from.
+    unsafe { boot_splash::step(2); }
 
     // Real correctness proof, not just "the PIC calls didn't fault":
     // busy-wait until the timer handler has actually incremented the
@@ -440,6 +471,8 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             serial_println!("  ata: no IDE device on either channel -- IRQ14/IRQ15 handlers installed but left masked (nothing to prove)");
         }
     }
+    // boot screen checkpoint 3: the storage probe is behind us.
+    unsafe { boot_splash::step(3); }
 
     // ---- device modes + driver autoload ---------------------------------
     // The machine decides which drivers bind and which of the four form
@@ -451,6 +484,10 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     let cmdline = multiboot.cmdline();
     let hardware = devices::probe(&multiboot);
     let mut devices = devices::autoload(hardware, &mut mapper, &mut frame_allocator);
+    // boot screen checkpoint 4: every driver that this machine has is bound.
+    if let Some(fb) = devices.framebuffer.as_mut() {
+        boot_splash::paint(fb, 4);
+    }
     let (mode, mode_source, mode_problem) = device_mode::select(&devices.hardware, cmdline);
     if let Some(problem) = mode_problem {
         serial_println!(
@@ -467,6 +504,9 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             // and the gesture hint on it is the part still waiting on a session.
             let lock_screen = cmdline.windows(b"nyrqis.lock=1".len())
                 .any(|w| w == b"nyrqis.lock=1");
+            // Last checkpoint: the bar is full at the instant the shell
+            // takes the screen, so "done" is the shell's first frame.
+            boot_splash::paint(fb, boot_splash::STEPS);
             let rendered = if lock_screen {
                 device_mode::render_locked(mode, fb)
             } else {
