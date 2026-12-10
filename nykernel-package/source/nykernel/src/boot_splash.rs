@@ -19,19 +19,25 @@
 //! runs, and at the first and last positions, the label is absent rather
 //! than guessed.
 //!
-//! A FAILED SELF-TEST SAYS SO ON THE SCREEN. `note` prints one short line
-//! under the bar. A machine whose firmware never raises the RTC line, or
-//! whose 8042 does not answer the injected scancode, keeps booting and shows
-//! which proof it could not make -- the alternative, a panic on the way to a
-//! machine that was about to come up, is the black screen this screen exists
-//! to end.
+//! EVERY FAILED PROOF STAYS ON SCREEN. `note` records a [`Note`] in a bitmask
+//! and redraws the whole list, so a machine that loses the timer line AND the
+//! clock line reads both under the mark instead of only the last one. The
+//! list lives above the bar and below the mark, in the order the kernel
+//! proves those lines, and it is redrawn after any later paint.
+//!
+//! ONE FONT. Every line this module draws goes through
+//! `device_mode::draw_text`, which is the kernel's own 5x7 glyph table
+//! (`shell::text`) at one scale, `LABEL_SCALE`. The label and the notes are
+//! therefore the same typeface and the same size as each other and as the
+//! kernel's console text; a boot screen with its own font would be a second
+//! typographic system to keep in step.
 //!
 //! SIZE. The sheet's own pixels are larger than a boot screen wants: the
 //! mark is blitted at half size (each output pixel the mean of a 2x2 source
 //! block, so the facets stay smooth), the bar is 30% of the width and a few
-//! pixels tall, and the label is drawn at scale 1. Earlier this painted the
-//! mark at full size with a 60%-wide bar, which read as a splash poster
-//! rather than a boot screen.
+//! pixels tall, and the label is drawn at scale 2 over a 4 px track. Earlier
+//! this painted the mark at full size with a 60%-wide bar, which read as a
+//! splash poster rather than a boot screen.
 //!
 //! THE MARK, NOT THE WORDMARK. `assets/boot-logo.rgba` is the brand sheet
 //! cropped to the saturated mark: the crop is chosen by colour (the blue
@@ -75,17 +81,53 @@ pub const FULL: u32 = 1000;
 /// converts the same ticks to 55 ms.
 const TICKS_PER_SEC: u64 = 18;
 
-/// The label's scale: two screen pixels per 5x7 glyph pixel, because a
-/// one-pixel label on a 1024-wide panel is not readable at arm's length even
-/// though the bar beside it is the right size.
+/// One text size for everything this screen says, in screen pixels per glyph
+/// pixel: the label and the notes share it, and it is the kernel's own font.
 const LABEL_SCALE: i32 = 2;
 /// One text row, in screen pixels.
 const ROW_H: u32 = 7;
+
+/// A failed proof the boot screen has to report.
+///
+/// The screen keeps EVERY note it is given, in this order, so a boot that
+/// lost the timer line and the clock line says both instead of replacing one
+/// with the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Note {
+    NoTimerIrq = 0,
+    NoRtcIrq = 1,
+    RtcUnreadable = 2,
+    NoKeyboardIrq = 3,
+    AtaFailed = 4,
+}
+
+impl Note {
+    /// Every note, in the order the kernel proves those lines.
+    const ALL: [Note; 5] = [
+        Note::NoTimerIrq,
+        Note::NoRtcIrq,
+        Note::RtcUnreadable,
+        Note::NoKeyboardIrq,
+        Note::AtaFailed,
+    ];
+
+    fn text(self) -> &'static [u8] {
+        match self {
+            Note::NoTimerIrq => b"no timer irq",
+            Note::NoRtcIrq => b"no rtc irq",
+            Note::RtcUnreadable => b"rtc unreadable",
+            Note::NoKeyboardIrq => b"no keyboard irq",
+            Note::AtaFailed => b"ata self-test failed",
+        }
+    }
+}
 
 /// The boot screen has painted at least once: its first frame fixes the
 /// origin the time-left label measures from.
 static PAINTED: AtomicU32 = AtomicU32::new(0);
 static FIRST_TICK: AtomicU64 = AtomicU64::new(0);
+/// One bit per [`Note`] this boot has failed to prove.
+static NOTES: AtomicU32 = AtomicU32::new(0);
 
 /// Where the bar and its label sit on a `w` x `h` display, and the band a
 /// repaint must cover to leave no stale pixels of either.
@@ -116,15 +158,15 @@ fn bar(w: u32, h: u32) -> Bar {
     }
 }
 
-/// The top row of the note under the bar, or `None` when the display is too
-/// short for one.
-fn note_top(w: u32, h: u32) -> Option<u32> {
-    let b = bar(w, h);
-    let top = b.y + b.h + 6;
-    if top + ROW_H * LABEL_SCALE as u32 >= h || w < 96 {
-        return None;
-    }
-    Some(top)
+/// The first row of the note list: below the mark's band, well above the
+/// label, so the two never collide.
+fn notes_top(h: u32) -> u32 {
+    (h * 11) / 20
+}
+
+/// One note's row, including the gap under it.
+fn note_line_h() -> u32 {
+    ROW_H * LABEL_SCALE as u32 + 4
 }
 
 /// Paints the boot screen at `done` permille of bring-up and remembers the
@@ -173,6 +215,9 @@ pub fn paint(fb: &mut Framebuffer, done: u32) -> bool {
         let ty = b.y.saturating_sub(ROW_H * LABEL_SCALE as u32 + 8);
         crate::device_mode::draw_text(fb, tx, ty, &label, LABEL_SCALE, LABEL);
     }
+    // A failed proof is part of the screen, so a later paint redraws it
+    // rather than leaving an earlier frame's list to be overpainted.
+    draw_notes(fb);
     true
 }
 
@@ -190,29 +235,40 @@ pub unsafe fn step(done: u32) -> bool {
     }
 }
 
-/// Prints one short line under the bar: the proof this boot could not make.
-/// Called through the bound surface so a self-test can report before the
-/// boot session holds a handle.
+/// Records a failed proof and redraws the list, so the screen keeps every
+/// failure instead of the last one. Called through the bound surface so a
+/// self-test can report before the boot session holds a handle.
 ///
 /// # Safety
 /// As [`step`]: no other `&mut Framebuffer` over the surface may be borrowed.
-pub unsafe fn note(msg: &[u8]) -> bool {
+pub unsafe fn note(which: Note) -> bool {
+    NOTES.fetch_or(1 << which as u32, Ordering::Relaxed);
     match unsafe { crate::devices::framebuffer::from_bound() } {
-        Some(mut fb) => note_on(&mut fb, msg),
+        Some(mut fb) => draw_notes(&mut fb),
         None => false,
     }
 }
 
-/// Prints `msg` under the bar, clearing the row first so a later note cannot
-/// leave the tail of an earlier one behind.
-pub fn note_on(fb: &mut Framebuffer, msg: &[u8]) -> bool {
+/// Draws every recorded note, one per row, clearing the whole list area
+/// first so a shorter list can never leave the tail of a longer one.
+fn draw_notes(fb: &mut Framebuffer) -> bool {
     let (w, h) = (fb.width, fb.height);
-    let Some(top) = note_top(w, h) else {
+    let recorded = NOTES.load(Ordering::Relaxed);
+    if recorded == 0 || w < 96 || h < 96 {
         return false;
-    };
-    fb.fill_rect(0, top, w, ROW_H * LABEL_SCALE as u32, BG);
-    let tw = crate::shell::text_w(msg, LABEL_SCALE).max(0) as u32;
-    crate::device_mode::draw_text(fb, w.saturating_sub(tw) / 2, top, msg, LABEL_SCALE, WARN);
+    }
+    let top = notes_top(h);
+    let line = note_line_h();
+    fb.fill_rect(0, top, w, line * Note::ALL.len() as u32, BG);
+    let mut y = top;
+    for note in Note::ALL {
+        if recorded & (1 << note as u32) != 0 {
+            let msg = note.text();
+            let tw = crate::shell::text_w(msg, LABEL_SCALE).max(0) as u32;
+            crate::device_mode::draw_text(fb, w.saturating_sub(tw) / 2, y, msg, LABEL_SCALE, WARN);
+        }
+        y += line;
+    }
     true
 }
 

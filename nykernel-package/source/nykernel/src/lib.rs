@@ -396,7 +396,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         idt::timer_ticks()
     );
     if idt::timer_ticks() < TARGET_TICKS {
-        unsafe { boot_splash::note(b"no timer irq") };
+        unsafe { boot_splash::note(boot_splash::Note::NoTimerIrq) };
     }
     // boot screen checkpoint 2.1: the timer line answered (or did not).
     unsafe { boot_splash::step(430); }
@@ -427,7 +427,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         rtc::ticks()
     );
     if rtc::ticks() < rtc_before + TARGET_RTC_TICKS {
-        unsafe { boot_splash::note(b"no rtc irq") };
+        unsafe { boot_splash::note(boot_splash::Note::NoRtcIrq) };
     }
     // boot screen checkpoint 2.2: the slave-PIC cascade answered (or did not).
     unsafe { boot_splash::step(460); }
@@ -439,7 +439,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         // That is a fact about this machine, not a reason to stop a boot that
         // is otherwise healthy, so it is reported on the screen and in the
         // transcript and the bring-up continues.
-        unsafe { boot_splash::note(b"rtc unreadable") };
+        unsafe { boot_splash::note(boot_splash::Note::RtcUnreadable) };
     }
     // boot screen checkpoint 2.3: the wall-clock registers were read (or not).
     unsafe { boot_splash::step(520); }
@@ -475,7 +475,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         // not answer (an EC owns the 8042 and swallows it). The line above
         // says so; the boot continues, because a machine without this proof
         // can still have a working keyboard.
-        unsafe { boot_splash::note(b"no keyboard irq") };
+        unsafe { boot_splash::note(boot_splash::Note::NoKeyboardIrq) };
     }
     // boot screen checkpoint 2.4: the keyboard line was proved (or not).
     unsafe { boot_splash::step(560); }
@@ -505,7 +505,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             if !(ata_ok && ata_interrupts >= 1) {
                 // A device that answers the probe but not the IDENTIFY is a
                 // machine fact, reported on the screen rather than a panic.
-                unsafe { boot_splash::note(b"ata self-test failed") };
+                unsafe { boot_splash::note(boot_splash::Note::AtaFailed) };
             }
         }
         None => {
