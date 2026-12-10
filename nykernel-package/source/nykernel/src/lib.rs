@@ -327,7 +327,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
 
     serial_println!("  frames allocated so far: {}", frame_allocator.frames_allocated());
     // boot screen checkpoint 1: the heap is live.
-    unsafe { boot_splash::step(1); }
+    unsafe { boot_splash::step(200); }
 
     // TLB invalidation on unmap (IMPLEMENTATION_STATUS.md gap closure):
     // map -> unmap (`invlpg`) -> remap the same virtual address, and
@@ -367,7 +367,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     serial_println!("  interrupts: enabled (sti)");
     // boot screen checkpoint 2: interrupts are live, so the bar's label has
     // a clock to measure from.
-    unsafe { boot_splash::step(2); }
+    unsafe { boot_splash::step(400); }
 
     // Real correctness proof, not just "the PIC calls didn't fault":
     // busy-wait until the timer handler has actually incremented the
@@ -377,13 +377,29 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // interrupts after the first), this either hangs here forever or
     // never gets past a tick count of 1 -- not a silent false pass.
     const TARGET_TICKS: u64 = 20;
-    while idt::timer_ticks() < TARGET_TICKS {
-        x86_64::instructions::hlt(); // sleep between ticks instead of busy-spinning
+    // The spin budget one hardware self-test may spend before it reports
+    // the proof as missing: >2 s on a real core (100M pause iterations
+    // measured at ~0.1 s), never reached by a machine whose line answers.
+    // A boot must never sit in a wait with only a bar on screen.
+    const SELFTEST_SPINS: u32 = 2_000_000_000;
+    // Bounded, because this wait had no bound at all: a machine whose PIT
+    // never reaches the handler sat here forever with a bar on screen and
+    // nothing to say about it. A machine whose line answers leaves the loop
+    // on its first few ticks.
+    let mut timer_spins = 0u32;
+    while idt::timer_ticks() < TARGET_TICKS && timer_spins < SELFTEST_SPINS {
+        core::hint::spin_loop();
+        timer_spins += 1;
     }
     serial_println!(
         "  timer self-test: {} real hardware timer interrupts observed and handled",
         idt::timer_ticks()
     );
+    if idt::timer_ticks() < TARGET_TICKS {
+        unsafe { boot_splash::note(b"no timer irq") };
+    }
+    // boot screen checkpoint 2.1: the timer line answered (or did not).
+    unsafe { boot_splash::step(430); }
 
     // Second real IRQ line: same evidence standard as the timer -- wait
     // until the RTC periodic handler has actually fired several times.
@@ -398,16 +414,35 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // N more after a snapshot does.
     let rtc_before = rtc::ticks();
     const TARGET_RTC_TICKS: u64 = 4;
-    while rtc::ticks() < rtc_before + TARGET_RTC_TICKS {
-        x86_64::instructions::hlt();
-    }    serial_println!("  rtc self-test: {} additional RTC periodic interrupts observed and handled after a snapshot ({} total; IRQ8, via the slave-PIC cascade)",
+    // Bounded for the same reason as the timer, and this is the wait the
+    // real machine is most likely to lose: firmware that owns the RTC can
+    // leave the periodic-interrupt enable with no line behind it.
+    let mut rtc_spins = 0u32;
+    while rtc::ticks() < rtc_before + TARGET_RTC_TICKS && rtc_spins < SELFTEST_SPINS {
+        core::hint::spin_loop();
+        rtc_spins += 1;
+    }
+    serial_println!("  rtc self-test: {} additional RTC periodic interrupts observed and handled after a snapshot ({} total; IRQ8, via the slave-PIC cascade)",
         rtc::ticks() - rtc_before,
         rtc::ticks()
     );
+    if rtc::ticks() < rtc_before + TARGET_RTC_TICKS {
+        unsafe { boot_splash::note(b"no rtc irq") };
+    }
+    // boot screen checkpoint 2.2: the slave-PIC cascade answered (or did not).
+    unsafe { boot_splash::step(460); }
 
     // ---- RTC wall-clock time registers (the 2026-10-11 increment) ----
     let rtc_time_ok = rtc::self_test_time_registers();
-    assert!(rtc_time_ok, "RTC wall-clock self-test failed");
+    if !rtc_time_ok {
+        // A firmware that owns the CMOS can leave the wall clock unreadable.
+        // That is a fact about this machine, not a reason to stop a boot that
+        // is otherwise healthy, so it is reported on the screen and in the
+        // transcript and the bring-up continues.
+        unsafe { boot_splash::note(b"rtc unreadable") };
+    }
+    // boot screen checkpoint 2.3: the wall-clock registers were read (or not).
+    unsafe { boot_splash::step(520); }
 
     // Third real IRQ line, same evidence standard as the timer and RTC:
     // drive the 8042 to inject a known scancode into its own output
@@ -435,10 +470,15 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         keyboard_last,
         if keyboard_ok { "OK" } else { "FAILED" }
     );
-    assert!(
-        keyboard_ok,
-        "keyboard IRQ1 self-test failed: injected scancode was not received by the handler"
-    );
+    if !keyboard_ok {
+        // The 0xD2 injection is a controller command many real machines do
+        // not answer (an EC owns the 8042 and swallows it). The line above
+        // says so; the boot continues, because a machine without this proof
+        // can still have a working keyboard.
+        unsafe { boot_splash::note(b"no keyboard irq") };
+    }
+    // boot screen checkpoint 2.4: the keyboard line was proved (or not).
+    unsafe { boot_splash::step(560); }
 
     // Fourth/fifth real IRQ lines: the IDE channels (IRQ14 primary,
     // IRQ15 secondary, both slave PIC -- the cascade line IRQ2 is
@@ -462,17 +502,18 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
                 ata::irq_for(channel),
                 if ata_ok { "OK, data-ready" } else { "FAILED (error or no data)" }
             );
-            assert!(
-                ata_ok && ata_interrupts >= 1,
-                "ATA IRQ self-test failed: IDENTIFY did not complete cleanly"
-            );
+            if !(ata_ok && ata_interrupts >= 1) {
+                // A device that answers the probe but not the IDENTIFY is a
+                // machine fact, reported on the screen rather than a panic.
+                unsafe { boot_splash::note(b"ata self-test failed") };
+            }
         }
         None => {
             serial_println!("  ata: no IDE device on either channel -- IRQ14/IRQ15 handlers installed but left masked (nothing to prove)");
         }
     }
     // boot screen checkpoint 3: the storage probe is behind us.
-    unsafe { boot_splash::step(3); }
+    unsafe { boot_splash::step(600); }
 
     // ---- device modes + driver autoload ---------------------------------
     // The machine decides which drivers bind and which of the four form
@@ -486,7 +527,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     let mut devices = devices::autoload(hardware, &mut mapper, &mut frame_allocator);
     // boot screen checkpoint 4: every driver that this machine has is bound.
     if let Some(fb) = devices.framebuffer.as_mut() {
-        boot_splash::paint(fb, 4);
+        boot_splash::paint(fb, 800);
     }
     let (mode, mode_source, mode_problem) = device_mode::select(&devices.hardware, cmdline);
     if let Some(problem) = mode_problem {
@@ -506,7 +547,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
                 .any(|w| w == b"nyrqis.lock=1");
             // Last checkpoint: the bar is full at the instant the shell
             // takes the screen, so "done" is the shell's first frame.
-            boot_splash::paint(fb, boot_splash::STEPS);
+            boot_splash::paint(fb, boot_splash::FULL);
             let rendered = if lock_screen {
                 device_mode::render_locked(mode, fb)
             } else {
