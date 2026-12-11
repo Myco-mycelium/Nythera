@@ -348,8 +348,12 @@ pub fn self_test_time_registers() -> bool {
     // the first tick that arrives inside it is counted, and a host that can
     // never produce one still fails, because the bound is finite.
     let mut spins = 0u32;
+    // `spin_loop`, not `hlt`: with interrupts enabled `hlt` returns only on
+    // the next interrupt, so a machine whose RTC line is dead spent one PIT
+    // period (~55 ms) on each of 50M iterations -- hours, at 52% of a boot
+    // screen. The spin bound is finite and costs a fraction of a second.
     while ticks() == ticks_before && spins < 50_000_000 {
-        x86_64::instructions::hlt();
+        core::hint::spin_loop();
         spins += 1;
     }
     let ticks_between = ticks() - ticks_before;

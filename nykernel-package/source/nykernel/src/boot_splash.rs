@@ -13,11 +13,18 @@
 //! THE BAR IS A POSITION IN BRING-UP, NOT A CLOCK. Callers pass a permille of
 //! bring-up done (200 = the heap is live, 400 = interrupts are live, ...),
 //! and the checkpoints between those are small steps inside one phase, so a
-//! boot that stops somewhere says WHERE it stopped. The label above the bar
-//! is the measured time left: timer ticks since the first frame the timer
-//! could time, extrapolated by the fraction still to go. Before the timer
-//! runs, and at the first and last positions, the label is absent rather
-//! than guessed.
+//! boot that stops somewhere says WHERE it stopped.
+//!
+//! THE LABEL IS MEASURED, NOT PREDICTED. An earlier version extrapolated a
+//! "seconds left" from the ticks elapsed per permille so far. That number was
+//! a lie on the machine it was measured on: it read "2 SEC LEFT" about 30 s
+//! before the shell painted, because the slow step (the shell's own first
+//! frame) had not started when the estimate was made. Nothing can bound a
+//! step that has not run, so the label now reports only what the timer has
+//! measured: "NN SEC SO FAR" while the checkpoints still come, and a plain
+//! "FINISHING" once the last checkpoint (800) is passed -- no number at all
+//! while the shell paints its first frame. Before the timer runs, and at the
+//! first and last positions, the label is absent rather than guessed.
 //!
 //! EVERY FAILED PROOF STAYS ON SCREEN. `note` records a [`Note`] in a bitmask
 //! and redraws the whole list, so a machine that loses the timer line AND the
@@ -34,10 +41,16 @@
 //!
 //! SIZE. The sheet's own pixels are larger than a boot screen wants: the
 //! mark is blitted at half size (each output pixel the mean of a 2x2 source
-//! block, so the facets stay smooth), the bar is 30% of the width and a few
-//! pixels tall, and the label is drawn at scale 2 over a 4 px track. Earlier
-//! this painted the mark at full size with a 60%-wide bar, which read as a
-//! splash poster rather than a boot screen.
+//! block, so the facets stay smooth). The bar sits DIRECTLY UNDER the mark
+//! and is exactly the mark's width, so the two read as one object; the
+//! measured-time label is drawn under the bar at scale 2. Mark, bar and label
+//! are centred as one block. Earlier the bar spanned 30% of the screen at
+//! the bottom edge, far from the mark it belongs to.
+//!
+//! THE BAR MOVES INSIDE A WAIT. The timer and RTC self-tests hand their own
+//! progress to `step`, so the bar advances as their ticks arrive instead of
+//! holding one position for the whole wait -- a boot that looks stopped is
+//! the failure this screen exists to prevent.
 //!
 //! THE MARK, NOT THE WORDMARK. `assets/boot-logo.rgba` is the brand sheet
 //! cropped to the saturated mark: the crop is chosen by colour (the blue
@@ -86,6 +99,12 @@ const TICKS_PER_SEC: u64 = 18;
 const LABEL_SCALE: i32 = 2;
 /// One text row, in screen pixels.
 const ROW_H: u32 = 7;
+/// From this checkpoint on, the only step left is the shell's first frame,
+/// whose duration nothing has measured yet: the label names that step
+/// instead of counting towards it.
+const FINISH_FROM: u32 = 800;
+/// The longest label this module draws: "999 SEC SO FAR".
+const LABEL_LEN: usize = 14;
 
 /// A failed proof the boot screen has to report.
 ///
@@ -123,51 +142,69 @@ impl Note {
 }
 
 /// The boot screen has painted at least once: its first frame fixes the
-/// origin the time-left label measures from.
+/// origin the label measures from.
 static PAINTED: AtomicU32 = AtomicU32::new(0);
 static FIRST_TICK: AtomicU64 = AtomicU64::new(0);
 /// One bit per [`Note`] this boot has failed to prove.
 static NOTES: AtomicU32 = AtomicU32::new(0);
 
-/// Where the bar and its label sit on a `w` x `h` display, and the band a
-/// repaint must cover to leave no stale pixels of either.
-struct Bar {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+/// Where the boot screen puts things, in screen pixels: the mark, the bar
+/// directly under it, the label under the bar, then the note list.
+/// The bar is the mark's own width, so mark and bar read as one object.
+struct Layout {
+    logo_x: u32,
+    logo_y: u32,
+    bar_x: u32,
+    bar_y: u32,
+    bar_w: u32,
+    bar_h: u32,
+    label_y: u32,
+    notes_y: u32,
+    /// Every row a later checkpoint may repaint: everything below the mark.
     band_top: u32,
     band_bottom: u32,
 }
 
-fn bar(w: u32, h: u32) -> Bar {
-    // 30% of the width, centred: half of the 60% this used to be.
-    let bar_w = (w * 3) / 10;
-    let bar_h = (h / 192).max(4);
-    let x = w.saturating_sub(bar_w) / 2;
-    let y = h.saturating_sub(h / 10);
-    Bar {
-        x,
-        y,
-        w: bar_w,
-        h: bar_h,
-        // The label sits 8 px above the bar's top edge; 4 px of slack below
-        // the bar keeps its own bottom row inside the band.
-        band_top: y.saturating_sub(ROW_H * LABEL_SCALE as u32 + 8),
-        band_bottom: y.saturating_add(bar_h).saturating_add(4).min(h),
+fn layout(w: u32, h: u32) -> Layout {
+    let logo_w = LOGO_W / LOGO_DIV;
+    let logo_h = LOGO_H / LOGO_DIV;
+    // The gap between the mark, the bar and the label, scaled to the display
+    // and never below 12 px so the three never touch on a small panel.
+    let gap = (h / 48).max(12);
+    let bar_h = (h / 128).max(4);
+    let label_h = ROW_H * LABEL_SCALE as u32;
+    // The bar is the mark's width -- it fits the mark above it instead of
+    // spanning a fraction of the screen.
+    let bar_w = logo_w;
+    // The whole group (mark, bar, label) is centred as one block, so the bar
+    // sits under the mark rather than at the bottom of the screen.
+    let block_h = logo_h + gap + bar_h + gap / 2 + label_h;
+    let top = h.saturating_sub(block_h) / 2;
+    let bar_y = top + logo_h + gap;
+    let label_y = bar_y + bar_h + gap / 2;
+    let notes_y = label_y + label_h + gap;
+    Layout {
+        logo_x: w.saturating_sub(logo_w) / 2,
+        logo_y: top,
+        bar_x: w.saturating_sub(bar_w) / 2,
+        bar_y,
+        bar_w,
+        bar_h,
+        label_y,
+        notes_y,
+        band_top: bar_y.saturating_sub(4),
+        band_bottom: notes_y
+            .saturating_add(note_line_h() * Note::ALL.len() as u32)
+            .saturating_add(4)
+            .min(h),
     }
-}
-
-/// The first row of the note list: below the mark's band, well above the
-/// label, so the two never collide.
-fn notes_top(h: u32) -> u32 {
-    (h * 11) / 20
 }
 
 /// One note's row, including the gap under it.
 fn note_line_h() -> u32 {
     ROW_H * LABEL_SCALE as u32 + 4
 }
+
 
 /// Paints the boot screen at `done` permille of bring-up and remembers the
 /// time of the first frame. Returns false when the surface cannot carry the
@@ -188,32 +225,34 @@ pub fn paint(fb: &mut Framebuffer, done: u32) -> bool {
         FIRST_TICK.store(now, Ordering::Relaxed);
     }
     let done = done.min(FULL);
-    let b = bar(w, h);
+    let lay = layout(w, h);
 
     if first {
         fb.fill_rect(0, 0, w, h, BG);
-        let lw = LOGO_W / LOGO_DIV;
-        let lh = LOGO_H / LOGO_DIV;
-        let lx = w.saturating_sub(lw) / 2;
-        let ly = (h.saturating_sub(lh) / 2).saturating_sub(h / 10);
-        blit(fb, lx, ly);
+        blit(fb, lay.logo_x, lay.logo_y);
     } else {
-        // The mark and the backdrop are already right; only the bar's band
-        // changes from one checkpoint to the next.
-        fb.fill_rect(0, b.band_top, w, b.band_bottom.saturating_sub(b.band_top), BG);
+        // The mark and the backdrop are already right; only the rows under the
+        // mark change from one checkpoint to the next.
+        fb.fill_rect(0, lay.band_top, w, lay.band_bottom.saturating_sub(lay.band_top), BG);
     }
 
-    fb.fill_rect(b.x, b.y, b.w, b.h, TRACK);
-    let filled = ((b.w as u64) * (done as u64) / (FULL as u64)) as u32;
+    fb.fill_rect(lay.bar_x, lay.bar_y, lay.bar_w, lay.bar_h, TRACK);
+    let filled = ((lay.bar_w as u64) * (done as u64) / (FULL as u64)) as u32;
     if filled > 0 {
-        fb.fill_rect(b.x, b.y, filled, b.h, ACCENT);
+        fb.fill_rect(lay.bar_x, lay.bar_y, filled, lay.bar_h, ACCENT);
     }
 
-    if let Some(label) = label(done) {
-        let tw = crate::shell::text_w(&label, LABEL_SCALE).max(0) as u32;
-        let tx = w.saturating_sub(tw) / 2;
-        let ty = b.y.saturating_sub(ROW_H * LABEL_SCALE as u32 + 8);
-        crate::device_mode::draw_text(fb, tx, ty, &label, LABEL_SCALE, LABEL);
+    if let Some((label, len)) = label(done) {
+        let text = &label[..len];
+        let tw = crate::shell::text_w(text, LABEL_SCALE).max(0) as u32;
+        crate::device_mode::draw_text(
+            fb,
+            w.saturating_sub(tw) / 2,
+            lay.label_y,
+            text,
+            LABEL_SCALE,
+            LABEL,
+        );
     }
     // A failed proof is part of the screen, so a later paint redraws it
     // rather than leaving an earlier frame's list to be overpainted.
@@ -257,7 +296,8 @@ fn draw_notes(fb: &mut Framebuffer) -> bool {
     if recorded == 0 || w < 96 || h < 96 {
         return false;
     }
-    let top = notes_top(h);
+    let lay = layout(w, h);
+    let top = lay.notes_y;
     let line = note_line_h();
     fb.fill_rect(0, top, w, line * Note::ALL.len() as u32, BG);
     let mut y = top;
@@ -272,24 +312,52 @@ fn draw_notes(fb: &mut Framebuffer) -> bool {
     true
 }
 
-/// The time-left label, as "NNs left". Absent where the measurement cannot
-/// exist: position 0 is the origin, the last position is "no time left", and
-/// a first frame painted before the timer runs has no ticks to read.
-fn label(done: u32) -> Option<[u8; 9]> {
-    if done == 0 || done >= FULL {
+/// The label under the bar: the time the timer has MEASURED, never a guess at
+/// the time still to come.
+///
+/// "SEC SO FAR", not a lone `s` in its place: at this size the kernel's own
+/// glyph for `s` reads as a `5`, and the line looked like a three-digit number.
+/// The length comes back with the bytes because the kernel's text width
+/// measures the glyphs it is given, so a shorter string is a shorter row
+/// rather than a padded one.
+///
+/// Absent where a measurement cannot exist: position 0 is the origin, the last
+/// position is the shell taking the screen, and a first frame painted before
+/// the timer runs has no ticks to read. From [`FINISH_FROM`] on the label is
+/// the word "FINISHING" alone, because the remaining step has not run and any
+/// number for it would be a prediction.
+fn label(done: u32) -> Option<([u8; LABEL_LEN], usize)> {
+    if done == 0 {
         return None;
+    }
+    let mut buf = [b' '; LABEL_LEN];
+    // At FULL the bar is full and the shell is about to take the screen. The
+    // frame painted at FULL is the one a visitor looks at while the shell
+    // paints, so it keeps the word rather than going blank.
+    if done >= FINISH_FROM {
+        buf[..9].copy_from_slice(b"FINISHING");
+        return Some((buf, 9));
     }
     let now = crate::idt::timer_ticks();
     let elapsed = now.saturating_sub(FIRST_TICK.load(Ordering::Relaxed));
     if elapsed == 0 {
         return None;
     }
-    let left_ticks = elapsed.saturating_mul((FULL - done) as u64) / done as u64;
-    let secs = (left_ticks + TICKS_PER_SEC - 1) / TICKS_PER_SEC;
-    let secs = secs.clamp(1, 99) as u8;
-    let tens = b'0' + secs / 10;
-    let ones = b'0' + secs % 10;
-    Some([tens, ones, b's', b' ', b'l', b'e', b'f', b't', b' '])
+    // Rounded up: the label says how long the timer has run, to the second.
+    let secs = ((elapsed + TICKS_PER_SEC - 1) / TICKS_PER_SEC).min(999);
+    let mut n = 0;
+    if secs >= 100 {
+        buf[n] = b'0' + (secs / 100) as u8;
+        n += 1;
+    }
+    if secs >= 10 {
+        buf[n] = b'0' + ((secs / 10) % 10) as u8;
+        n += 1;
+    }
+    buf[n] = b'0' + (secs % 10) as u8;
+    n += 1;
+    buf[n..n + 11].copy_from_slice(b" SEC SO FAR");
+    Some((buf, n + 11))
 }
 
 /// Blits the mark at half size: each output pixel is the mean of a 2x2 source

@@ -380,16 +380,29 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // The spin budget one hardware self-test may spend before it reports
     // the proof as missing: >2 s on a real core (100M pause iterations
     // measured at ~0.1 s), never reached by a machine whose line answers.
-    // A boot must never sit in a wait with only a bar on screen.
-    const SELFTEST_SPINS: u32 = 2_000_000_000;
+    // A boot must never sit in a wait with only a bar on screen. Measured
+    // at ~0.1 s per 100M `pause` iterations on this tree's host, so 400M is
+    // a few seconds at worst; 2e9 held the bar at 40% for minutes on real
+    // cores, which read as a stopped boot.
+    const SELFTEST_SPINS: u32 = 400_000_000;
     // Bounded, because this wait had no bound at all: a machine whose PIT
     // never reaches the handler sat here forever with a bar on screen and
     // nothing to say about it. A machine whose line answers leaves the loop
     // on its first few ticks.
     let mut timer_spins = 0u32;
+    let mut shown_ticks = 0u64;
     while idt::timer_ticks() < TARGET_TICKS && timer_spins < SELFTEST_SPINS {
         core::hint::spin_loop();
         timer_spins += 1;
+        // Paint the sub-step as the ticks arrive, so the bar moves during the
+        // wait instead of holding 40% for the whole budget.
+        if timer_spins % 65_536 == 0 {
+            let ticks = idt::timer_ticks().min(TARGET_TICKS);
+            if ticks != shown_ticks {
+                shown_ticks = ticks;
+                unsafe { boot_splash::step(400 + (30 * ticks / TARGET_TICKS) as u32); }
+            }
+        }
     }
     serial_println!(
         "  timer self-test: {} real hardware timer interrupts observed and handled",
@@ -418,9 +431,22 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // real machine is most likely to lose: firmware that owns the RTC can
     // leave the periodic-interrupt enable with no line behind it.
     let mut rtc_spins = 0u32;
-    while rtc::ticks() < rtc_before + TARGET_RTC_TICKS && rtc_spins < SELFTEST_SPINS {
+    let mut shown_rtc = 0u64;
+    // Bounded by the PIT, which just proved it ticks: a machine whose RTC line
+    // is dead leaves this wait after about two timer ticks (~110 ms) instead of
+    // spinning at 43% for a minute with nothing on screen to say why.
+    let pit_deadline = idt::timer_ticks() + 2;
+    while rtc::ticks() < rtc_before + TARGET_RTC_TICKS
+        && idt::timer_ticks() < pit_deadline
+        && rtc_spins < SELFTEST_SPINS
+    {
         core::hint::spin_loop();
         rtc_spins += 1;
+        let got = (rtc::ticks() - rtc_before).min(TARGET_RTC_TICKS);
+        if got != shown_rtc {
+            shown_rtc = got;
+            unsafe { boot_splash::step(430 + (30 * got / TARGET_RTC_TICKS) as u32); }
+        }
     }
     serial_println!("  rtc self-test: {} additional RTC periodic interrupts observed and handled after a snapshot ({} total; IRQ8, via the slave-PIC cascade)",
         rtc::ticks() - rtc_before,
