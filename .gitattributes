@@ -26,3 +26,8 @@
 # pick up carriage returns on Windows, and whose diffs someone will want to read.
 *.sha256 text eol=lf
 .gitattributes text eol=lf
+# make_carrier.sh caches the neg-attrs carrier by writing the kernel digest
+# into this stamp and comparing the file back on the next build. A CRLF
+# checkout would add a carriage return the comparison cannot see, so every
+# build would re-sign the clock-dated fixture and the UEFI disc would move.
+nykernel-package/source/nykernel/uefi/tools/trust/carrier-neg-attrs.kernel text eol=lf
