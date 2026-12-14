@@ -92,8 +92,9 @@ fi
 grep -a "shell: live session" "$SERIAL"
 
 # Let the clock repaint at least once so the shot shows the live time, not
-# the mock's first frame.
-sleep 3
+# the mock's first frame. A larger SHOT_DELAY lets the once-a-minute chrome
+# re-render (the home screen's own clock) finish on a slow host.
+sleep "${SHOT_DELAY:-3}"
 
 printf 'screendump %s\n' "$SHOT" >&3
 sleep 4

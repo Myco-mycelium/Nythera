@@ -806,6 +806,127 @@ pub fn clock_text() -> alloc::vec::Vec<u8> {
     out
 }
 
+/// The home screen's `#hhead` date line, as three atomics (24 ASCII bytes).
+/// The mock hard-codes `Thursday 21 November`; a live session sets the
+/// machine's own date, and the renderer keeps the mock's text until it does.
+static HOME_DATE: [core::sync::atomic::AtomicU64; 3] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+/// Sets the home screen's date line (up to 24 ASCII bytes, e.g.
+/// `Thursday 21 November`). Shorter text is space-padded; the reader trims
+/// the padding.
+pub fn set_home_date(text: &[u8]) {
+    let mut bytes = [b' '; 24];
+    for (slot, ch) in bytes.iter_mut().zip(text.iter().take(24)) {
+        *slot = *ch;
+    }
+    for (w, word) in HOME_DATE.iter().enumerate() {
+        let mut bits = 0u64;
+        for i in 0..8 {
+            bits |= (bytes[w * 8 + i] as u64) << (8 * i);
+        }
+        word.store(bits, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The home screen's date line, trimmed of the padding `set_home_date` adds.
+/// Empty until a live session sets it.
+pub fn home_date_text() -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(24);
+    for word in HOME_DATE.iter() {
+        let bits = word.load(core::sync::atomic::Ordering::Relaxed);
+        for i in 0..8 {
+            out.push((bits >> (8 * i)) as u8);
+        }
+    }
+    while matches!(out.last(), Some(b' ')) {
+        out.pop();
+    }
+    out
+}
+
+/// Where `home` draws its clock: left edge, top edge and clock size. The live
+/// session saves the pixels under that corner and redraws the minute there,
+/// so a new minute does not need a whole-chrome render.
+pub fn home_clock_rect(posture: Posture, w: i32) -> (i32, i32, i32) {
+    let t = top_h(posture);
+    let console = posture == Posture::Console;
+    let full = console || posture == Posture::Phone;
+    let panel_w = if full { w } else { (w - 44).min(880) };
+    let px = if console { 0 } else { (w - panel_w) / 2 };
+    let gutter = if console { 44 } else { 22 };
+    let py = if console { t } else { t + 22 };
+    let clock_px = if console { 64 } else { 40 };
+    (px + gutter, py, clock_px)
+}
+
+/// The corner the home clock occupies, as the live session must name it when
+/// it hands the repainted band to the display.
+pub const HOME_BAND_W: i32 = 460;
+
+/// The rows that corner needs: the clock, the date line under it, and a little
+/// clear space. It must stop before the search field, which the phone puts
+/// directly below the date (a taller band erased the field's top edge).
+pub fn home_band_h(posture: Posture) -> i32 {
+    let clock_px = if posture == Posture::Console { 64 } else { 40 };
+    clock_px + 26
+}
+
+/// The tallest band any posture needs.
+const HOME_BAND_ROWS: usize = 90;
+
+/// Repaints ONLY the home screen's clock and date. The colours are the dark
+/// theme's, which is what every live chrome renders with (an identity
+/// changes the accent, not the text colours).
+pub fn draw_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u8]) {
+    let k = *theme_colors(Theme::Dark);
+    let (x, y, clock_px) = home_clock_rect(posture, fb.w);
+    atype(fb, x, y, clock, Font::Display700, clock_px, k.fg);
+    atype(fb, x, y + clock_px + 6, date, Font::Body500, 13, k.fg2);
+}
+
+/// The pixels under the home clock, saved just before the clock is drawn.
+static mut HOME_BAND: [u32; (HOME_BAND_W as usize) * HOME_BAND_ROWS] =
+    [0; (HOME_BAND_W as usize) * HOME_BAND_ROWS];
+
+fn home_band() -> *mut u32 {
+    core::ptr::addr_of_mut!(HOME_BAND) as *mut u32
+}
+
+/// Saves the corner the clock is about to be drawn into. `home` calls this
+/// before the clock's own pixels exist, so the copy is pure background.
+fn save_home_band(fb: &Fb, posture: Posture, x: i32, y: i32) {
+    let mut out = home_band();
+    for row in 0..home_band_h(posture) {
+        for col in 0..HOME_BAND_W {
+            let px = fb.peek(x + col, y + row);
+            unsafe {
+                core::ptr::write(out, px);
+                out = out.add(1);
+            }
+        }
+    }
+}
+
+/// Redraws the home screen's clock and date over that saved corner, so the
+/// minute ticks without a whole-chrome render -- that render takes most of a
+/// minute on a slow host and left the clock a minute behind.
+pub fn repaint_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u8]) {
+    let (x, y, _) = home_clock_rect(posture, fb.w);
+    let mut saved = home_band();
+    for row in 0..home_band_h(posture) {
+        for col in 0..HOME_BAND_W {
+            let px = unsafe { core::ptr::read(saved) };
+            fb.poke(x + col, y + row, px);
+            unsafe { saved = saved.add(1) }
+        }
+    }
+    draw_home_clock(fb, posture, clock, date);
+}
+
 /// Height of the top bar for a posture -- the strip a live session must
 /// repaint when only the clock changed.
 pub fn top_bar_height(posture: Posture) -> i32 {
@@ -1210,19 +1331,26 @@ fn home(fb: &mut Fb, k: &Colors, posture: Posture, t: i32) -> (i32, i32, i32) {
     }
     let inner = if phone { w - 28 } else { panel_w - 44 };
 
-    // .hhead: 40px display clock, date under it, search field to the right
-    let clock_px = if posture == Posture::Console { 64 } else { 40 };
-    atype(fb, px + gutter, py, b"12:30", Font::Display700, clock_px, k.fg);
-    let cw = atype_w(b"12:30", Font::Display700, clock_px);
-    atype(
-        fb,
-        px + gutter,
-        py + clock_px + 6,
-        b"Thursday 21 November",
-        Font::Body500,
-        13,
-        k.fg2,
-    );
+    // .hhead: 40px display clock, date under it, search field to the right.
+    // The bar's clock is the same reading: `HH:MM`, without the seconds the
+    // bar keeps, and the date line follows it once a session has set one.
+    let (clock_px, clock_x, clock_y) = {
+        let (x, y, px_size) = home_clock_rect(posture, w);
+        (px_size, x, y)
+    };
+    let clock_home: alloc::vec::Vec<u8> = clock_text().into_iter().take(5).collect();
+    // Before the clock's glyphs land: keep the corner a live session draws back
+    // over when only the minute changed.
+    save_home_band(fb, posture, clock_x, clock_y);
+    atype(fb, clock_x, clock_y, &clock_home, Font::Display700, clock_px, k.fg);
+    let cw = atype_w(&clock_home, Font::Display700, clock_px);
+    let date_home = home_date_text();
+    let date: &[u8] = if date_home.is_empty() {
+        b"Thursday 21 November"
+    } else {
+        &date_home
+    };
+    atype(fb, clock_x, clock_y + clock_px + 6, date, Font::Body500, 13, k.fg2);
     if posture != Posture::Console {
         let (qw, qx, qy) = if posture == Posture::Phone {
             (inner, px + 14, py + clock_px + 44)
