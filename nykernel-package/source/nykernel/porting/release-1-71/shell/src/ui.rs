@@ -848,6 +848,14 @@ pub fn home_date_text() -> alloc::vec::Vec<u8> {
     out
 }
 
+/// The home clock's size in a posture.
+const fn home_clock_px(posture: Posture) -> i32 {
+    match posture {
+        Posture::Console => 64,
+        _ => 40,
+    }
+}
+
 /// Where `home` draws its clock: left edge, top edge and clock size. The live
 /// session saves the pixels under that corner and redraws the minute there,
 /// so a new minute does not need a whole-chrome render.
@@ -859,8 +867,7 @@ pub fn home_clock_rect(posture: Posture, w: i32) -> (i32, i32, i32) {
     let px = if console { 0 } else { (w - panel_w) / 2 };
     let gutter = if console { 44 } else { 22 };
     let py = if console { t } else { t + 22 };
-    let clock_px = if console { 64 } else { 40 };
-    (px + gutter, py, clock_px)
+    (px + gutter, py, home_clock_px(posture))
 }
 
 /// The corner the home clock occupies, as the live session must name it when
@@ -870,27 +877,24 @@ pub const HOME_BAND_W: i32 = 460;
 /// The rows that corner needs: the clock, the date line under it, and a little
 /// clear space. It must stop before the search field, which the phone puts
 /// directly below the date (a taller band erased the field's top edge).
-pub fn home_band_h(posture: Posture) -> i32 {
-    let clock_px = if posture == Posture::Console { 64 } else { 40 };
-    clock_px + 26
+pub const fn home_band_h(posture: Posture) -> i32 {
+    home_clock_px(posture) + 26
 }
-
-/// The tallest band any posture needs.
-const HOME_BAND_ROWS: usize = 90;
 
 /// Repaints ONLY the home screen's clock and date. The colours are the dark
 /// theme's, which is what every live chrome renders with (an identity
 /// changes the accent, not the text colours).
-pub fn draw_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u8]) {
+fn draw_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u8]) {
     let k = *theme_colors(Theme::Dark);
     let (x, y, clock_px) = home_clock_rect(posture, fb.w);
     atype(fb, x, y, clock, Font::Display700, clock_px, k.fg);
     atype(fb, x, y + clock_px + 6, date, Font::Body500, 13, k.fg2);
 }
 
-/// The pixels under the home clock, saved just before the clock is drawn.
-static mut HOME_BAND: [u32; (HOME_BAND_W as usize) * HOME_BAND_ROWS] =
-    [0; (HOME_BAND_W as usize) * HOME_BAND_ROWS];
+/// The pixels under the home clock, saved just before the clock is drawn. The
+/// array is the tallest band any posture needs (the console's 64px clock).
+static mut HOME_BAND: [u32; (HOME_BAND_W as usize) * (home_band_h(Posture::Console) as usize)] =
+    [0; (HOME_BAND_W as usize) * (home_band_h(Posture::Console) as usize)];
 
 fn home_band() -> *mut u32 {
     core::ptr::addr_of_mut!(HOME_BAND) as *mut u32

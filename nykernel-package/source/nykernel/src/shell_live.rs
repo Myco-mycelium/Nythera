@@ -152,27 +152,11 @@ fn format_date(wd: u8, day: u8, mon: u8) -> ([u8; 24], usize) {
 }
 
 /// Hands the home screen its date line through the same statics the bar's
-/// clock uses; the chrome reads it on its next render. The session also
-/// keeps its own copy: repainting the clock's corner restores that corner's
-/// pixels first, which erases the date with them.
-fn publish_date(wd: u8, day: u8, mon: u8) {
-    let (buf, n) = format_date(wd, day, mon);
+/// clock uses; the chrome reads it on its next render, and the minute repaint
+/// reads it back out of the same place.
+fn publish_date(date: (u8, u8, u8)) {
+    let (buf, n) = format_date(date.0, date.1, date.2);
     crate::shell::set_home_date(&buf[..n]);
-    let dst = date_text();
-    for (i, ch) in buf[..n].iter().enumerate() {
-        unsafe { core::ptr::write(dst.add(i), *ch) };
-    }
-    unsafe { DATE_LEN = n }
-}
-
-/// The date line the session last published. The shell keeps the pixels under
-/// the home clock; this is the text redrawn over them, which the session must
-/// repeat because restoring the corner erases the old date with the old time.
-static mut DATE_TEXT: [u8; 24] = [0; 24];
-static mut DATE_LEN: usize = 0;
-
-fn date_text() -> *mut u8 {
-    core::ptr::addr_of_mut!(DATE_TEXT) as *mut u8
 }
 
 /// Draws the new minute and date over the corner the shell saved under the
@@ -185,12 +169,8 @@ fn repaint_home_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
     if mode == crate::device_mode::DeviceMode::Desktop {
         return;
     }
-    let len = unsafe { DATE_LEN };
-    let mut date = [0u8; 24];
-    let saved_date = date_text();
-    for (i, slot) in date.iter_mut().enumerate().take(len) {
-        *slot = unsafe { core::ptr::read(saved_date.add(i)) };
-    }
+    let posture = crate::device_mode::posture_of(mode);
+    let date = crate::shell::home_date_text();
     let (base, pitch) = fb.surface();
     let mut surface = crate::shell::Fb {
         base,
@@ -198,8 +178,7 @@ fn repaint_home_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
         w: fb.width as i32,
         h: fb.height as i32,
     };
-    let posture = crate::device_mode::posture_of(mode);
-    crate::shell::repaint_home_clock(&mut surface, posture, &clock[..5], &date[..len]);
+    crate::shell::repaint_home_clock(&mut surface, posture, &clock[..5], &date);
     let (x, y, _) = crate::shell::home_clock_rect(posture, fb.width as i32);
     fb.convert_scanout_region(
         x.max(0) as u32,
@@ -268,8 +247,7 @@ pub fn run() -> ! {
     crate::shell::set_clock(&format(h, m, s));
     // The home screen's clock reads the bar's text and its date line reads
     // the same RTC, so the first chrome frame is already the real time.
-    let (mut dwd, mut dday, mut dmon) = read_date();
-    publish_date(dwd, dday, dmon);
+    publish_date(read_date());
     let skin = crate::platform_mode::switch(&mut fb, mode, identity);
     // A whole-chrome repaint paints over any arrow the pointer left on
     // screen; tell the tick service so it does not restore stale pixels.
@@ -336,13 +314,7 @@ pub fn run() -> ! {
             // render: the chrome takes most of a minute to draw here, so a
             // per-minute re-render left the clock a minute behind.
             if minute_changed {
-                let (wd, day, mon) = read_date();
-                if (wd, day, mon) != (dwd, dday, dmon) {
-                    dwd = wd;
-                    dday = day;
-                    dmon = mon;
-                    publish_date(dwd, dday, dmon);
-                }
+                publish_date(read_date());
                 repaint_home_clock(&mut fb, &clock);
                 crate::serial_println!("  shell: clock {}", core::str::from_utf8(&clock).unwrap_or("?"));
             }
