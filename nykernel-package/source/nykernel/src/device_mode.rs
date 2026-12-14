@@ -424,15 +424,10 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mo
 }
 
 /// The device mode IS the posture: one shell, four arrangements, which is Tide's
-/// own model (its mock switches `data-mode` between the same four).
-/// The shell posture a device mode draws. Public for the live session,
-/// which must name the same posture the chrome was rendered with when it
-/// repaints only the top bar.
-pub fn posture_for(mode: DeviceMode) -> shell::Posture {
-    posture_of(mode)
-}
-
-fn posture_of(mode: DeviceMode) -> shell::Posture {
+/// own model (its mock switches `data-mode` between the same four). Public for
+/// the live session, which must name the same posture the chrome was rendered
+/// with when it repaints only the top bar.
+pub fn posture_of(mode: DeviceMode) -> shell::Posture {
     match mode {
         DeviceMode::Desktop => shell::Posture::Desktop,
         DeviceMode::Tablet => shell::Posture::Tablet,

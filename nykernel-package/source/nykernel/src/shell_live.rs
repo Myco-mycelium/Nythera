@@ -21,15 +21,10 @@
 //! consumes it. What this session claims is only what it does: keys switch
 //! identity, the clock ticks, and the pointer moves.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use x86_64::instructions::port::Port;
 
 use crate::devices::framebuffer::Framebuffer;
 use crate::platform_mode::Platform;
-
-/// One clock repaint per second, counted so the transcript can show it.
-static CLOCK_REPAINTS: AtomicU32 = AtomicU32::new(0);
 
 /// CMOS register reads. Index 0x70 selects, 0x71 returns -- the same two
 /// ports `crate::rtc` uses for its own test.
@@ -103,23 +98,15 @@ fn format(h: u8, m: u8, s: u8) -> [u8; 8] {
     ]
 }
 
-/// Number of clock repaints so far, for the boot transcript and tests.
-pub fn clock_repaints() -> u32 {
-    CLOCK_REPAINTS.load(Ordering::Relaxed)
-}
-
 /// Shows a new clock reading. Only the top bar is repainted: the clock is
 /// part of the status group, so the renderer lays the battery out to the LEFT
 /// of the wider text instead of the text covering it -- and the bar alone is
 /// cheap enough to do every second, where a whole-chrome render made the
 /// session unresponsive on a slow host.
-fn repaint_clock(fb: &mut Framebuffer, publish: bool) -> bool {
-    if publish {
-        let (h, m, s) = read_clock();
-        crate::shell::set_clock(&format(h, m, s));
-    }
+fn repaint_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
+    crate::shell::set_clock(clock);
     let accent = crate::platform_mode::current().palette().accent;
-    let posture = crate::device_mode::posture_for(mode_of(fb));
+    let posture = crate::device_mode::posture_of(crate::device_mode::current());
     let bar_h = crate::shell::top_bar_height(posture).max(1) as u32;
     // The bar is painted over any arrow, so its saved pixels are stale.
     crate::cursor::forget_arrow();
@@ -137,14 +124,6 @@ fn repaint_clock(fb: &mut Framebuffer, publish: bool) -> bool {
         Some(accent),
     );
     fb.convert_scanout_region(0, 0, fb.width, bar_h);
-    CLOCK_REPAINTS.fetch_add(1, Ordering::Relaxed);
-    true
-}
-
-/// The device mode the session was started with (the posture does not change
-/// during a session; only the identity does).
-fn mode_of(_fb: &Framebuffer) -> crate::device_mode::DeviceMode {
-    crate::device_mode::current()
 }
 
 /// Hands the machine to the shell. Never returns: this IS the last state of a
@@ -162,8 +141,7 @@ pub fn run() -> ! {
     // so the identity read-back is re-verified here rather than assumed.
     let identity = crate::platform_mode::current();
     let (mut h, mut m, mut s) = read_clock();
-    let mut clock = format(h, m, s);
-    crate::shell::set_clock(&clock);
+    crate::shell::set_clock(&format(h, m, s));
     let skin = crate::platform_mode::switch(&mut fb, mode, identity);
     // A whole-chrome repaint paints over any arrow the pointer left on
     // screen; tell the tick service so it does not restore stale pixels.
@@ -222,8 +200,8 @@ pub fn run() -> ! {
             h = nh;
             m = nm;
             s = ns;
-            clock = format(h, m, s);
-            repaint_clock(&mut fb, true);
+            let clock = format(h, m, s);
+            repaint_clock(&mut fb, &clock);
             // One line per minute, so a log (and a test) can see the bar's
             // clock change without a screenshot.
             if minute_changed {

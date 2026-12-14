@@ -33,14 +33,14 @@ pub fn pointer_kind() -> u8 {
 
 /// Reports what the driver bound, for the autoload transcript.
 pub fn name() -> &'static str {
-    match pointer_kind() {
+    match unsafe { KIND } {
         1 => "boot mouse",
         2 => "absolute tablet",
         _ => "none",
     }
 }
 
-pub fn delay_ms(ms: u32) {
+fn delay_ms(ms: u32) {
     let mut p: Port<u8> = Port::new(0x80);
     for _ in 0..ms * 1000 {
         unsafe { p.write(0) };
@@ -76,14 +76,38 @@ unsafe fn deliver(r: *const u8, tablet: bool) {
             CY += dy;
             guard += 1;
         }
-        if b != BTN || !SEEN {
-            if (CX, CY) == (tx, ty) {
-                pkt(b, 0, 0);
-            }
+        // A button change (or the first report) is sent even when the
+        // pointer already sits on the reported place, so a press and a
+        // release reach the decoder with no motion beside them.
+        if (b != BTN || !SEEN) && (CX, CY) == (tx, ty) {
+            pkt(b, 0, 0);
         }
         BTN = b;
         SEEN = true;
     }
+}
+
+/// Walks a configuration descriptor and returns (HID protocol, interrupt-IN
+/// endpoint number, wMaxPacketSize). `ep == 0` means the device offers no
+/// HID interrupt-IN endpoint. Both controllers read the same bytes from the
+/// same place, so they decode them with the same walk.
+unsafe fn hid_endpoint(d: *const u8, tot: usize) -> (u8, u8, u32) {
+    let (mut proto, mut ep, mut mps, mut inhid) = (0u8, 0u8, 0u32, false);
+    let mut i = 0usize;
+    while i + 2 <= tot && *d.add(i) >= 2 {
+        let (l, t) = (*d.add(i) as usize, *d.add(i + 1));
+        if t == 4 {
+            inhid = *d.add(i + 5) == 3;
+            if inhid && ep == 0 {
+                proto = *d.add(i + 7);
+            }
+        } else if t == 5 && inhid && ep == 0 && *d.add(i + 2) & 0x80 != 0 && *d.add(i + 3) & 3 == 3 {
+            ep = *d.add(i + 2) & 15;
+            mps = *d.add(i + 4) as u32 | ((*d.add(i + 5) as u32) << 8);
+        }
+        i += l;
+    }
+    (proto, ep, mps)
 }
 
 // ---------------------------------------------------------------- xHCI ----
@@ -173,22 +197,23 @@ pub fn map_mmio(mapper: &mut OffsetPageTable<'static>, fa: &mut BumpFrameAllocat
     }
 }
 
-unsafe fn enq(r: &mut Ring, d0: u32, d1: u32, d2: u32, d3: u32) {
-    let p = (r.base + 16 * r.idx as u64) as *mut u32;
+unsafe fn enq(r: *mut Ring, d0: u32, d1: u32, d2: u32, d3: u32) {
+    let q = &mut *r;
+    let p = (q.base + 16 * q.idx as u64) as *mut u32;
     wv(p, d0);
     wv(p.add(1), d1);
     wv(p.add(2), d2);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    wv(p.add(3), d3 | r.pcs);
-    r.idx += 1;
-    if r.idx == RN - 1 {
-        let l = (r.base + 16 * (RN as u64 - 1)) as *mut u32;
-        wv(l, r.base as u32);
-        wv(l.add(1), (r.base >> 32) as u32);
+    wv(p.add(3), d3 | q.pcs);
+    q.idx += 1;
+    if q.idx == RN - 1 {
+        let l = (q.base + 16 * (RN as u64 - 1)) as *mut u32;
+        wv(l, q.base as u32);
+        wv(l.add(1), (q.base >> 32) as u32);
         wv(l.add(2), 0);
-        wv(l.add(3), (6 << 10) | 2 | r.pcs);
-        r.idx = 0;
-        r.pcs ^= 1;
+        wv(l.add(3), (6 << 10) | 2 | q.pcs);
+        q.idx = 0;
+        q.pcs ^= 1;
     }
 }
 
@@ -213,7 +238,7 @@ unsafe fn next_event(wait_ms: u32) -> Option<[u32; 4]> {
 }
 
 unsafe fn command(d0: u32, d1: u32, d3: u32) -> Option<(u32, u32)> {
-    enq(&mut CMD, d0, d1, 0, d3);
+    enq(core::ptr::addr_of_mut!(CMD), d0, d1, 0, d3);
     w32(DB, 0);
     for _ in 0..2000 {
         let Some(ev) = next_event(1) else { continue };
@@ -238,10 +263,10 @@ unsafe fn ctrl(req: [u8; 8], len: usize, dir_in: bool) -> bool {
     } else {
         2
     };
-    enq(&mut EP0, d0, d1, 8, (2 << 10) | (1 << 6) | (trt << 16));
+    enq(core::ptr::addr_of_mut!(EP0), d0, d1, 8, (2 << 10) | (1 << 6) | (trt << 16));
     if len > 0 {
         enq(
-            &mut EP0,
+            core::ptr::addr_of_mut!(EP0),
             pool(DBUF) as u32,
             (pool(DBUF) >> 32) as u32,
             len as u32,
@@ -249,7 +274,7 @@ unsafe fn ctrl(req: [u8; 8], len: usize, dir_in: bool) -> bool {
         );
     }
     enq(
-        &mut EP0,
+        core::ptr::addr_of_mut!(EP0),
         0,
         0,
         0,
@@ -275,7 +300,7 @@ unsafe fn zero(a: u64, n: usize) {
 unsafe fn queue_report() {
     PENDING = PENDING.saturating_add(1);
     enq(
-        &mut INT,
+        core::ptr::addr_of_mut!(INT),
         pool(RBUF) as u32,
         (pool(RBUF) >> 32) as u32,
         RLEN,
@@ -418,31 +443,17 @@ unsafe fn xhci_init() -> u8 {
             crate::serial_println!("  usb: xHCI full config descriptor read failed");
             continue;
         }
-        let (mut proto, mut ep, mut epmps, mut inhid) = (0u8, 0u8, 0u32, false);
-        let mut i = 0usize;
-        while i + 2 <= tot && *d.add(i) >= 2 {
-            let (l, t) = (*d.add(i) as usize, *d.add(i + 1));
-            if t == 4 {
-                inhid = *d.add(i + 5) == 3;
-                if inhid && ep == 0 {
-                    proto = *d.add(i + 7);
-                }
-            } else if t == 5 && inhid && ep == 0 && *d.add(i + 2) & 0x80 != 0 && *d.add(i + 3) & 3 == 3 {
-                ep = *d.add(i + 2) & 15;
-                epmps = *d.add(i + 4) as u32 | ((*d.add(i + 5) as u32) << 8);
-            }
-            i += l;
-        }
+        let (proto, ep, mps16) = hid_endpoint(d, tot);
         if ep == 0 {
             crate::serial_println!("  usb: xHCI port {}: no HID interrupt-IN endpoint", port);
             continue;
         }
         DCI = ep as u32 * 2 + 1;
         TABLET = proto == 0;
-        RLEN = if TABLET { 6 } else { 4 };
-        if RLEN > (epmps & 0x7FF) {
-            RLEN = epmps & 0x7FF;
-        }
+        let want = if TABLET { 6 } else { 4 };
+        let ep_mps = mps16 & 0x7FF;
+        let rlen = want.min(ep_mps);
+        RLEN = rlen;
         zero(pool(INCTX), 33 * CS as usize);
         for k in 0..8 {
             wv(ctx(pool(INCTX), 1).add(k), rv(ctx(pool(OUTCTX), 0).add(k)));
@@ -452,10 +463,10 @@ unsafe fn xhci_init() -> u8 {
         wv(ctx(pool(INCTX), 1), (s0 & !(31 << 27)) | (DCI << 27));
         let e = ctx(pool(INCTX), 1 + DCI as u64);
         wv(e, (if speed == 3 { 5u32 } else { 6 }) << 16);
-        wv(e.add(1), (3 << 1) | (7 << 3) | ((epmps & 0x7FF) << 16));
+        wv(e.add(1), (3 << 1) | (7 << 3) | (ep_mps << 16));
         wv(e.add(2), (pool(INTR) as u32) | 1);
         wv(e.add(3), (pool(INTR) >> 32) as u32);
-        wv(e.add(4), (epmps & 0x7FF) | ((epmps & 0x7FF) << 16));
+        wv(e.add(4), ep_mps | (ep_mps << 16));
         let Some((cfg_cc, _)) = command(
             pool(INCTX) as u32,
             (pool(INCTX) >> 32) as u32,
@@ -479,7 +490,7 @@ unsafe fn xhci_init() -> u8 {
             port,
             speed,
             ep,
-            RLEN,
+            rlen,
             if TABLET { "absolute tablet" } else { "boot mouse" }
         );
         return if TABLET { 2 } else { 1 };
@@ -689,26 +700,7 @@ unsafe fn uhci_init() -> u8 {
         if !control([0x80, 0x06, 0, 2, 0, 0, tot as u8, 0], tot, true) {
             continue;
         }
-        let (mut proto, mut ep, mut mps, mut inhid) = (0u8, 0u8, 0u8, false);
-        let mut i = 0usize;
-        while i + 2 <= tot && DBUF_U.0[i] >= 2 {
-            let (l, t) = (DBUF_U.0[i] as usize, DBUF_U.0[i + 1]);
-            if t == 4 {
-                inhid = DBUF_U.0[i + 5] == 3;
-                if inhid && ep == 0 {
-                    proto = DBUF_U.0[i + 7];
-                }
-            } else if t == 5
-                && inhid
-                && ep == 0
-                && DBUF_U.0[i + 2] & 0x80 != 0
-                && DBUF_U.0[i + 3] & 3 == 3
-            {
-                ep = DBUF_U.0[i + 2] & 15;
-                mps = DBUF_U.0[i + 4];
-            }
-            i += l;
-        }
+        let (proto, ep, mps16) = hid_endpoint(core::ptr::addr_of!(DBUF_U.0) as *const u8, tot);
         if ep == 0 {
             continue;
         }
@@ -717,10 +709,9 @@ unsafe fn uhci_init() -> u8 {
         }
         TABLET = proto == 0;
         EP = ep as u32;
-        RLEN = if TABLET { 6 } else { 4 };
-        if RLEN > mps as u32 {
-            RLEN = mps as u32;
-        }
+        let want = if TABLET { 6 } else { 4 };
+        let rlen = want.min(mps16 & 0xFF);
+        RLEN = rlen;
         TOGGLE = 0;
         uarm();
         UACTIVE = true;
@@ -729,7 +720,7 @@ unsafe fn uhci_init() -> u8 {
             if po == 0x10 { 1 } else { 2 },
             LS as u8,
             ep,
-            RLEN,
+            rlen,
             if TABLET { "absolute tablet" } else { "boot mouse" }
         );
         return if TABLET { 2 } else { 1 };
@@ -754,11 +745,13 @@ pub fn init() -> u8 {
 
 /// Called from the pointer loop: reap a finished report (if any), turn it
 /// into PS/2 bytes, and queue the next transfer.
-/// Non-reentrancy latch. `poll` is called from IRQ0 (the pointer service)
-/// AND from the live shell's own loop; a tick landing inside a poll would
-/// otherwise enqueue and reap on the same rings at the same time and leave
-/// the event-ring indices disagreeing with the controller -- after which
-/// no report is ever reaped again, with every register still looking sane.
+///
+/// Non-reentrancy latch. `poll` runs inside IRQ0's pointer service AND inside
+/// the live shell's own call to that same service, so a tick can land in the
+/// middle of a poll; two of them would enqueue and reap on the same rings at
+/// once and leave the event-ring indices disagreeing with the controller --
+/// after which no report is ever reaped again, with every register looking
+/// sane.
 static IN_POLL: AtomicBool = AtomicBool::new(false);
 
 pub fn poll() {
@@ -772,12 +765,10 @@ pub fn poll() {
 fn poll_inner() {
     unsafe {
         if XACTIVE {
-            let mut reaped = false;
             while let Some(ev) = next_event(0) {
                 if (ev[3] >> 10) & 63 != 32 {
                     continue;
                 }
-                reaped = true;
                 PENDING = PENDING.saturating_sub(1);
                 let cc = ev[2] >> 24;
                 if cc == 1 || cc == 13 {
@@ -789,7 +780,6 @@ fn poll_inner() {
             // completion. What this DOES guarantee is that a completion which
             // was reaped (or an event of another kind) leaves exactly one
             // report request armed, whichever rate the caller polls at.
-            let _ = reaped;
             if PENDING == 0 {
                 queue_report();
             }
