@@ -19,7 +19,7 @@
 //! screen being repainted, and on a machine with no compositor the
 //! pointer owns exactly the pixels it covers.
 
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::devices::framebuffer::Framebuffer;
 
@@ -201,23 +201,17 @@ pub fn boot_session(fb: &mut Framebuffer) -> bool {
         if synthetic_ok { "OK" } else { "FAILED" }
     );
 
-    // Then the same path from actual IRQ12 bytes. A headless run has no
-    // motion to apply; the line says so rather than implying a test.
+    // Then the same path from actual hardware bytes: IRQ12 for the PS/2
+    // port, the USB HID driver's report poll for a USB pointer. A headless
+    // run has no motion to apply; the line says so rather than implying a
+    // test.
     let mut real_moves = 0u32;
     let mut seen_packets = crate::ps2_aux::packets();
     let listen_start = crate::idt::timer_ticks();
     while crate::idt::timer_ticks() - listen_start < 36 {
         // ~2 s at the PIT's 18.2 Hz: enough for a host-driven pointer to
         // move, short enough not to delay a boot gate.
-        let now = crate::ps2_aux::packets();
-        if now != seen_packets {
-            seen_packets = now;
-            let real = crate::ps2_aux::facts().last;
-            if real.dx != 0 || real.dy != 0 {
-                ptr.move_by(real.dx, real.dy, fb);
-                real_moves += 1;
-            }
-        }
+        real_moves += pump(&mut ptr, fb, &mut seen_packets);
         x86_64::instructions::hlt();
     }
     let (px, py) = ptr.position();
@@ -226,5 +220,136 @@ pub fn boot_session(fb: &mut Framebuffer) -> bool {
         real_moves, px, py,
         if synthetic_ok { "synthetic path verified" } else { "synthetic path FAILED" }
     );
+    // Lift the arrow again: the live session draws its own at this last
+    // position, and a second Cursor that saved the arrow's OWN pixels as
+    // background would leave a white silhouette behind on the first move.
+    ptr.erase(fb);
     synthetic_ok
+}
+
+/// Polls every pointer source once: reaps a USB HID report (if any) and
+/// takes the last PS/2 packet, then moves the pointer if something
+/// arrived. Returns 1 when a packet was applied.
+fn pump(ptr: &mut Cursor, fb: &mut Framebuffer, seen: &mut u64) -> u32 {
+    crate::usb_hid::poll();
+    let now = crate::ps2_aux::packets();
+    if now == *seen {
+        return 0;
+    }
+    *seen = now;
+    let m = crate::ps2_aux::facts().last;
+    if m.dx == 0 && m.dy == 0 {
+        return 0;
+    }
+    ptr.move_by(m.dx, m.dy, fb);
+    1
+}
+
+// ---- the pointer as a timer-tick service --------------------------------
+//
+// The boot session above is a two-second proof. A usable pointer has to run
+// WHILE the rest of the boot works: the 0x84 gate, the scheduler proofs and
+// the ring-3 chain take minutes, and a loop that owns the CPU for that time
+// would skip every one of them. So the pointer is not a loop at all -- the
+// timer tick reaps one report per pass, and the boot continues untouched.
+//
+// The arrow is drawn on MOTION and hidden again after a second of quiet.
+// That is deliberate rather than cosmetic: the render proofs in this tree
+// verify their own pixels (hashes and read-backs), so an arrow parked on
+// screen while those run would change the pixels they measure. An idle
+// screen carries no arrow, and an automated gate moves no mouse.
+
+/// One second at the PIT's 18.2 Hz.
+const HIDE_AFTER_TICKS: u64 = 18;
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static SEEN_PACKETS: AtomicU64 = AtomicU64::new(0);
+static SERVICE_RUNS: AtomicU32 = AtomicU32::new(0);
+/// Non-reentrancy latch: the shell calls the service, and IRQ0 can land
+/// inside that call. One report is handled at a time.
+static IN_SERVICE: AtomicBool = AtomicBool::new(false);
+static LAST_MOVE_TICK: AtomicU64 = AtomicU64::new(0);
+static MOVES: AtomicU32 = AtomicU32::new(0);
+static mut LIVE: Cursor = Cursor {
+    x: 0,
+    y: 0,
+    saved: [0; (W * H) as usize],
+    drawn: false,
+};
+
+/// Arms the timer-tick service at the position the boot proof left the
+/// pointer at. Called once, after `boot_session`, when a USB pointer bound.
+pub fn arm() {
+    let (x, y) = last_position();
+    unsafe {
+        LIVE.x = x;
+        LIVE.y = y;
+        LIVE.drawn = false;
+    }
+    SEEN_PACKETS.store(crate::ps2_aux::packets(), Ordering::Relaxed);
+    LAST_MOVE_TICK.store(crate::idt::timer_ticks(), Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
+    crate::serial_println!(
+        "  pointer: session armed -- USB {} reports are reaped on the timer tick from here on, so the boot proofs below still run",
+        crate::usb_hid::name()
+    );
+}
+
+/// Drops the arrow's saved pixels without restoring them. A whole-chrome
+/// repaint paints over the arrow, so the saved pixels are stale; the next
+/// motion must draw fresh rather than restore them.
+pub fn forget_arrow() {
+    if ARMED.load(Ordering::Relaxed) {
+        unsafe { LIVE.drawn = false };
+    }
+}
+
+/// Timer ticks the service has run since it was armed.
+pub fn service_runs() -> u32 {
+    SERVICE_RUNS.load(Ordering::Relaxed)
+}
+
+/// What the service has done so far, for the boot transcript.
+pub fn stats() -> (u32, (i32, i32), bool) {
+    (
+        MOVES.load(Ordering::Relaxed),
+        (unsafe { LIVE.x }, unsafe { LIVE.y }),
+        unsafe { LIVE.drawn },
+    )
+}
+
+/// Called from the timer tick (IRQ0): reap one USB report, take the last
+/// PS/2 packet, and move the arrow if motion arrived. Drawing needs a
+/// second handle on the bound surface -- the trap holds none, which is the
+/// same contract the `0x84` identity row works under.
+pub fn service() {
+    if !ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if IN_SERVICE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    SERVICE_RUNS.fetch_add(1, Ordering::Relaxed);
+    let now = crate::idt::timer_ticks();
+    crate::usb_hid::poll();
+    let packets = crate::ps2_aux::packets();
+    if packets != SEEN_PACKETS.load(Ordering::Relaxed) {
+        SEEN_PACKETS.store(packets, Ordering::Relaxed);
+        let m = crate::ps2_aux::facts().last;
+        if m.dx != 0 || m.dy != 0 {
+            if let Some(mut fb) = unsafe { crate::devices::framebuffer::from_bound() } {
+                unsafe { LIVE.move_by(m.dx, m.dy, &mut fb) };
+                MOVES.fetch_add(1, Ordering::Relaxed);
+                LAST_MOVE_TICK.store(now, Ordering::Relaxed);
+            }
+        }
+    }
+    if unsafe { LIVE.drawn }
+        && now.saturating_sub(LAST_MOVE_TICK.load(Ordering::Relaxed)) >= HIDE_AFTER_TICKS
+    {
+        if let Some(mut fb) = unsafe { crate::devices::framebuffer::from_bound() } {
+            unsafe { LIVE.erase(&mut fb) };
+        }
+    }
+    IN_SERVICE.store(false, Ordering::Release);
 }

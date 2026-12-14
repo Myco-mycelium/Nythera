@@ -67,8 +67,11 @@ pub mod font_data;
 #[allow(clippy::approx_constant)]
 #[path = "../porting/release-1-71/shell/src/ui.rs"]
 pub mod shell;
+#[path = "shell_live.rs"]
+pub mod shell_live;
 pub mod devices;
 pub mod experimental;
+pub mod usb_hid;
 pub mod gdt;
 pub mod idt;
 pub mod identity_window;
@@ -744,6 +747,17 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             pointer_ok,
             "cursor self-test failed: a known motion packet did not move the pointer to the expected pixels"
         );
+
+        // ---- the pointer: armed HERE, served by the timer tick -----------
+        // Not a loop, and deliberately not at the end of this function.
+        // A loop here would either hold the CPU (skipping every proof
+        // below) or start after them (leaving the shell deaf for minutes).
+        // `cursor::service` runs from IRQ0 instead, one report per tick, so
+        // the 0x84 gate, the scheduler proofs and the ring-3 chain all run
+        // normally while the pointer answers a hand.
+        if usb_hid::pointer_kind() != 0 {
+            cursor::arm();
+        }
     }
 
     // ---- ring-3 proof of the 0x84 gate (opt-in boot mode) ----------------
@@ -1024,6 +1038,19 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // phase -> pie -> elf-dyn -> cross -> PE/isolation demos ->
     // guard_demo's exit) handles final reporting and halt/exit from
     // here.
+    // The pointer's own tally, printed after every proof above and before
+    // the ring-3 chain: motion counted here was applied WHILE those proofs
+    // ran, which is the fact a loop-for-the-pointer would have destroyed.
+    let (pointer_moves, pointer_at, pointer_drawn) = cursor::stats();
+    serial_println!(
+        "  pointer: {} motion packet(s) applied over {} timer tick(s) since the session was armed, pointer at ({},{}), arrow {}",
+        pointer_moves,
+        cursor::service_runs(),
+        pointer_at.0,
+        pointer_at.1,
+        if pointer_drawn { "drawn" } else { "hidden after a quiet second" }
+    );
+
     unsafe { experimental::ring3_scheduler::start(frame_allocator) }
     // unreachable: start() is `-> !`.
 }    static TASK_A_RUNS: AtomicU32 = AtomicU32::new(0);

@@ -391,6 +391,11 @@ extern "x86-interrupt" fn page_fault_handler(
 /// this call, on every path).
 pub(crate) fn count_timer_tick() {
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    // The pointer is serviced HERE, not in a loop: one USB HID report per
+    // tick, so the shell answers a hand while the boot's own proofs keep
+    // running. A no-op until `crate::cursor::arm` ran, and per tick it is
+    // an armed flag plus (when armed) two counters and one report reap.
+    crate::cursor::service();
 }
 
 /// IRQ8 (RTC periodic). `crate::rtc::handle` reads the RTC's register C

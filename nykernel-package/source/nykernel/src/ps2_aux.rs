@@ -298,27 +298,36 @@ pub fn handle() {
             return;
         }
         let byte = read_data();
-        BYTES.fetch_add(1, Ordering::Relaxed);
-        // Queue the byte RAW in the input ring (`experimental::input`),
-        // exactly as the controller delivered it INCLUDING the protocol
-        // words (the release's INPUT_POLL contract: the kernel reports,
-        // never decides -- the user-space assembler is what filters).
-        crate::experimental::input::push_mouse_byte(byte);
-        // 0xFA (acknowledge) and 0xFE (resend request) are protocol
-        // words, never packet data. This is not cosmetic: 0xFA has bit 3
-        // SET, so feeding it to the assembler starts a bogus packet whose
-        // remaining bytes are whatever arrives next. The first version
-        // counted the ACK and then assembled it, and the device ID went
-        // missing exactly as that predicts.
-        if byte == 0xFA {
-            ACKS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if byte == 0xFE {
-            return;
-        }
-        assemble(byte);
+        feed(byte);
     }
+}
+
+/// One pointer byte from ANY device, handled exactly as IRQ12 handles a
+/// controller byte: counted, queued RAW in the input ring, and handed to
+/// the packet assembler. The USB HID driver calls this with the three
+/// bytes it derives from a report, so a USB pointer reaches the same
+/// cursor path as the PS/2 one.
+pub fn feed(byte: u8) {
+    BYTES.fetch_add(1, Ordering::Relaxed);
+    // Queue the byte RAW in the input ring (`experimental::input`),
+    // exactly as the controller delivered it INCLUDING the protocol
+    // words (the release's INPUT_POLL contract: the kernel reports,
+    // never decides -- the user-space assembler is what filters).
+    crate::experimental::input::push_mouse_byte(byte);
+    // 0xFA (acknowledge) and 0xFE (resend request) are protocol
+    // words, never packet data. This is not cosmetic: 0xFA has bit 3
+    // SET, so feeding it to the assembler starts a bogus packet whose
+    // remaining bytes are whatever arrives next. The first version
+    // counted the ACK and then assembled it, and the device ID went
+    // missing exactly as that predicts.
+    if byte == 0xFA {
+        ACKS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if byte == 0xFE {
+        return;
+    }
+    assemble(byte);
 }
 
 /// The 3-byte packet assembler. Byte 0 always carries bit 3 set, so a

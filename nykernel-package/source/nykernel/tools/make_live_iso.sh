@@ -208,13 +208,15 @@ cat > "$WORK/boot/grub/grub.cfg" <<'EOF'
 set timeout=10
 set default=0
 
-# The kernel's Multiboot2 header asks for 1024x768x32. GRUB takes that mode
+# The kernel's Multiboot2 header asks for 1280x800x32 -- the same panel the
+# UEFI leg boots -- so both discs show the boot screen and the shell at one
+# scale. GRUB takes that mode
 # as an all-or-nothing request: on a machine whose firmware cannot grant it,
 # the entry is refused outright and the screen is black before the kernel has
 # run at all. Name the fallbacks here, in the order the kernel's renderer can
 # use them -- every one is 32bpp, because a palette or 24bpp mode is refused
 # by the framebuffer driver rather than drawn into blind.
-set gfxpayload=1024x768x32;800x600x32;640x480x32;auto
+set gfxpayload=1280x800x32;1024x768x32;800x600x32;640x480x32;auto
 
 # Resolve the disc's own root instead of trusting $root. A loader that reads
 # this grub.cfg from somewhere other than the disc -- chainloading it, mapping

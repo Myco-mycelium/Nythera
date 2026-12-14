@@ -769,11 +769,87 @@ fn mode_name(posture: Posture) -> &'static [u8] {
     }
 }
 
+/// The top bar's clock text, as the model's atomics: the mock hard-coded
+/// `12:30`, but a live session shows the machine's own time, and the
+/// status group must lay out AROUND it -- the battery moves left when
+/// the text is wider, instead of being painted over.
+static CLOCK_BITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Sets the bar's clock text (up to 8 ASCII bytes: `HH:MM` or
+/// `HH:MM:SS`). Shorter text is space-padded to 8; the status group
+/// trims trailing spaces before measuring.
+pub fn set_clock(text: &[u8]) {
+    let mut bytes = [b' '; 8];
+    for (slot, ch) in bytes.iter_mut().zip(text.iter().take(8)) {
+        *slot = *ch;
+    }
+    let mut bits = 0u64;
+    for (i, ch) in bytes.iter().enumerate() {
+        bits |= (*ch as u64) << (8 * i);
+    }
+    CLOCK_BITS.store(bits, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bar's clock text, trimmed of the padding `set_clock` adds.
+pub fn clock_text() -> alloc::vec::Vec<u8> {
+    let bits = CLOCK_BITS.load(core::sync::atomic::Ordering::Relaxed);
+    if bits == 0 {
+        return b"12:30".to_vec();
+    }
+    let mut out = alloc::vec::Vec::with_capacity(8);
+    for i in 0..8 {
+        let ch = (bits >> (8 * i)) as u8;
+        if ch != b' ' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Height of the top bar for a posture -- the strip a live session must
+/// repaint when only the clock changed.
+pub fn top_bar_height(posture: Posture) -> i32 {
+    top_h(posture)
+}
+
+/// Repaints ONLY the top bar with the current clock text. The bar is a
+/// glass blend over the wallpaper, so the caller MUST restore the pixels
+/// beneath the bar first (two blends would darken it more every
+/// second); `crate::shell_live` saves exactly that band at session start.
+pub fn repaint_top_bar(
+    fb: &mut Fb,
+    theme: Theme,
+    posture: Posture,
+    accent: Option<u32>,
+) {
+    let mut k = *theme_colors(theme);
+    if let Some(a) = accent {
+        k.accent = a;
+        k.primary = a;
+    }
+    let (w, h) = (fb.w, top_h(posture));
+    // OPAQUE, not another glass blend: the strip is a blend over a
+    // wallpaper whose top row IS `DARK.w0`, so this is the bar's own
+    // colour. Filling it lets a one-per-second clock repaint run
+    // without darkening the bar each time.
+    fb.rect(0, 0, w, h, overlay(DARK.w0, DARK.glass, GLASS_A));
+    fb.rect_a(0, h - 1, w, 1, k.line, LINE_A);
+    top_bar_body(fb, &k, posture, Some(b"Monitor"));
+}
+
 /// `#top` -- glass bar, brand, app name, menus, load wave, chip, battery, clock.
 fn top_bar(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
     let (w, h) = (fb.w, top_h(posture));
     fb.rect_a(0, 0, w, h, k.glass, GLASS_A);
     fb.rect_a(0, h - 1, w, 1, k.line, LINE_A);
+    top_bar_body(fb, k, posture, app);
+}
+
+/// The bar's contents, over a strip that is already painted. Split out
+/// so a live session can repaint the clock without re-blending the glass
+/// underneath it.
+fn top_bar_body(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
+    let (w, h) = (fb.w, top_h(posture));
     let pad = if posture == Posture::Phone { 14 } else { 8 };
     let mut x = pad;
     if posture == Posture::Phone {
@@ -786,7 +862,8 @@ fn top_bar(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
         atype(fb, pad + 6, (h - 16) / 2 + 2, chip, Font::Mono500, 11, k.accent);
         let bat = b"86%";
         atype(fb, pad + chip_w + 6, by + 5, bat, Font::Body500, 13, k.fg);
-        let clock = b"12:30";
+        let clock_live = clock_text();
+        let clock: &[u8] = &clock_live;
         atype(
             fb,
             pad + chip_w + 6 + atype_w(bat, Font::Body500, 13) + 6,
@@ -838,7 +915,8 @@ fn top_bar(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
 /// The mock's `#statusBtn`: load wave, mode chip, battery, clock, right-aligned.
 fn status_group(fb: &mut Fb, k: &Colors, posture: Posture, _left: i32, right_edge: i32) {
     let h = top_h(posture);
-    let clock = b"12:30";
+    let clock_live = clock_text();
+    let clock: &[u8] = &clock_live;
     let bat = b"86%";
     let chip = mode_name(posture);
     let chip_w = atype_w(chip, Font::Mono500, 11) + 12;

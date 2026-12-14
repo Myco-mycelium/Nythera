@@ -161,6 +161,15 @@ pub struct MultibootInfo {
 }
 
 impl MultibootInfo {
+    /// The loader's info structure as a physical range
+    /// `[start, end)`. The memory map this kernel walks on every frame
+    /// allocation lives INSIDE this range, so the frame allocator must
+    /// never hand it out: overwriting it makes every later allocation
+    /// fail while the boot still reports the map it read at entry.
+    pub fn info_range(&self) -> (u64, u64) {
+        (self.addr as u64, self.addr as u64 + self.total_size as u64)
+    }
+
     /// # Safety
     /// `addr` must be the physical (== virtual, under Phase 1/2's
     /// identity mapping) address of a real Multiboot2 info structure,

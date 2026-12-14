@@ -75,12 +75,18 @@ pub struct BumpFrameAllocator {
     /// reclaiming before the tables are read would be wrong.
     acpi_reclaimable: [(u64, u64); MAX_ACPI_RANGES],
     acpi_reclaimable_count: usize,
+    /// The loader's Multiboot2 info structure, as a physical range. It
+    /// is re-read on every `is_frame_usable` call (the memory map lives
+    /// inside it), so handing out a frame that overlaps it corrupts the
+    /// map and starves every allocation after that.
+    boot_info: (u64, u64),
 }
 
 impl BumpFrameAllocator {
     pub fn new(multiboot: MultibootInfo) -> Self {
         let kernel_start = unsafe { &_kernel_start as *const u8 as u64 };
         let kernel_end = unsafe { &_kernel_end as *const u8 as u64 };
+        let boot_info = multiboot.info_range();
         BumpFrameAllocator {
             multiboot,
             next_frame_number: LOW_MEMORY_RESERVED / 4096,
@@ -91,6 +97,7 @@ impl BumpFrameAllocator {
             free_list: Vec::new(),
             acpi_reclaimable: [(0, 0); MAX_ACPI_RANGES],
             acpi_reclaimable_count: 0,
+            boot_info,
         }
     }
 
@@ -205,6 +212,11 @@ impl BumpFrameAllocator {
         let frame_addr = frame_number * 4096;
         if frame_addr >= IDENTITY_WINDOW_BYTES {
             return false; // above the identity map: not addressable at all
+        }
+        // The loader's tags: the memory map this very function walks is
+        // inside them. One frame is enough to destroy it.
+        if frame_addr < self.boot_info.1 && frame_addr + 4096 > self.boot_info.0 {
+            return false;
         }
         if self.acpi_reclaimable[..self.acpi_reclaimable_count]
             .iter()
