@@ -237,16 +237,23 @@ unsafe fn next_event(wait_ms: u32) -> Option<[u32; 4]> {
     None
 }
 
-unsafe fn command(d0: u32, d1: u32, d3: u32) -> Option<(u32, u32)> {
-    enq(core::ptr::addr_of_mut!(CMD), d0, d1, 0, d3);
-    w32(DB, 0);
+/// Waits for a completion event of the given type, discarding others.
+unsafe fn wait_event(kind: u32) -> Option<[u32; 4]> {
     for _ in 0..2000 {
-        let Some(ev) = next_event(1) else { continue };
-        if (ev[3] >> 10) & 63 == 33 {
-            return Some((ev[2] >> 24, ev[3] >> 24));
+        if let Some(ev) = next_event(1) {
+            if (ev[3] >> 10) & 63 == kind {
+                return Some(ev);
+            }
         }
     }
     None
+}
+
+unsafe fn command(d0: u32, d1: u32, d3: u32) -> Option<(u32, u32)> {
+    enq(core::ptr::addr_of_mut!(CMD), d0, d1, 0, d3);
+    w32(DB, 0);
+    let ev = wait_event(33)?;
+    Some((ev[2] >> 24, ev[3] >> 24))
 }
 
 unsafe fn ctx(base: u64, i: u64) -> *mut u32 {
@@ -281,20 +288,13 @@ unsafe fn ctrl(req: [u8; 8], len: usize, dir_in: bool) -> bool {
         (4 << 10) | (1 << 5) | ((!(len > 0 && dir_in) as u32) << 16),
     );
     w32(DB + 4 * SLOT as u64, 1);
-    for _ in 0..2000 {
-        let Some(ev) = next_event(1) else { continue };
-        if (ev[3] >> 10) & 63 == 32 {
-            let cc = ev[2] >> 24;
-            return cc == 1 || cc == 13;
-        }
-    }
-    false
+    let Some(ev) = wait_event(32) else { return false };
+    let cc = ev[2] >> 24;
+    cc == 1 || cc == 13
 }
 
 unsafe fn zero(a: u64, n: usize) {
-    for i in 0..n {
-        wv((a + i as u64) as *mut u8, 0);
-    }
+    core::ptr::write_bytes(a as *mut u8, 0, n);
 }
 
 unsafe fn queue_report() {
@@ -589,10 +589,6 @@ unsafe fn control(req: [u8; 8], len: usize, dir_in: bool) -> bool {
     }
     let last_pid = if dir_in && len > 0 { 0xE1 } else { 0x69 };
     td_set(n, true, last_pid, 1, 0, 0);
-    wr(
-        core::ptr::addr_of_mut!(TDS[n].token),
-        (rd(core::ptr::addr_of!(TDS[n].token)) & !(0x7FF << 21)) | (0x7FF << 21),
-    );
     wr(core::ptr::addr_of_mut!(QH_CTRL.elem), core::ptr::addr_of!(TDS[0]) as u32);
     let mut spins = 0u32;
     loop {
