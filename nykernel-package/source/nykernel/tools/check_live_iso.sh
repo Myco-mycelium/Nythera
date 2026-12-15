@@ -14,6 +14,9 @@
 #   behaviour     (--boot) the disc actually boots and reaches the kernel's
 #                 device-mode verdict plus the driver autoload transcript,
 #                 measured through the serial console with -display none.
+#                 It also boots the tablet entry with a USB mouse, moves the
+#                 pointer across clock repaints, and checks the final
+#                 screenshot has no leftover arrow pixels.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -554,6 +557,277 @@ bios_boot_transcript() {
        && grep -q "read-back verified" "$log"
 }
 
+# QEMU on Windows needs a native path for its screendump target; an MSYS
+# /c/... path is not one. On Unix hosts cygpath is absent and the path passes
+# through unchanged.
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+# Boots the disc's own tablet entry with a USB mouse, moves the pointer across
+# several clock repaints, and requires the final screenshot (after the arrow
+# hides) to have no leftover arrow pixels. The top bar clock and the home
+# clock band change by design, so the comparison ignores those two areas.
+pointer_ghost_check() {
+    local log="target/live-iso-pointer.log"
+    local qlog="target/live-iso-pointer.qemu.log"
+    local base="target/live-iso-pointer-baseline.ppm"
+    local mid1="target/live-iso-pointer-mid1.ppm"
+    local mid2="target/live-iso-pointer-mid2.ppm"
+    local mid3="target/live-iso-pointer-mid3.ppm"
+    local after="target/live-iso-pointer-after.ppm"
+    local port=$((6100 + RANDOM % 300))
+    local qpid="" drain="" mon_open=0
+
+    rm -f "$log" "$qlog" "$base" "$mid1" "$mid2" "$mid3" "$after"
+
+    cleanup_pointer() {
+        if [[ "$mon_open" -eq 1 ]]; then
+            printf 'quit\n' >&3 2>/dev/null || true
+        fi
+        if [[ -n "$drain" ]]; then
+            kill "$drain" 2>/dev/null || true
+        fi
+        if [[ "$mon_open" -eq 1 ]]; then
+            exec 3>&- 2>/dev/null || true
+        fi
+        if [[ -n "$qpid" ]]; then
+            local i=0
+            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if kill -0 "$qpid" 2>/dev/null; then
+                if [[ -r "/proc/$qpid/winpid" ]]; then
+                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
+                else
+                    kill "$qpid" 2>/dev/null || true
+                fi
+            fi
+            wait "$qpid" 2>/dev/null || true
+        fi
+    }
+
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0 \
+        -serial "file:$log" -display none -vga std \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
+        >"$qlog" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            mon_open=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$mon_open" -ne 1 ]]; then
+        bad "the pointer check could not open the QEMU monitor (see $qlog)"
+        cleanup_pointer
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    drain=$!
+
+    # GRUB's menu is on the display: pick the second entry, "Nyrqis (tablet)".
+    sleep 2.5
+    printf 'sendkey down\n' >&3
+    sleep 0.4
+    printf 'sendkey ret\n' >&3
+
+    local waited=0
+    while [[ $waited -lt 300 ]]; do
+        grep -aq "device-mode: tablet (source: kernel cmdline)" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "device-mode: tablet (source: kernel cmdline)" "$log" 2>/dev/null; then
+        bad "the pointer check did not boot the tablet entry from $ISO (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+
+    waited=0
+    while [[ $waited -lt 1200 ]]; do
+        grep -aq "shell: live session" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+        bad "the pointer check did not reach the live shell (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+    if ! grep -aq "pointer: session armed -- USB" "$log" 2>/dev/null; then
+        bad "the pointer check reached the shell without a USB pointer armed (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+
+    sleep 3
+
+    shot_pointer() {
+        local rel="$1" nat
+        nat="$(native_path "$rel")"
+        rm -f "$rel"
+        printf 'screendump %s\n' "$nat" >&3
+        local i=0
+        while [[ $i -lt 80 ]]; do
+            [[ -s "$rel" ]] && return 0
+            sleep 0.1
+            i=$((i + 1))
+        done
+        return 1
+    }
+
+    local shots_ok=1
+    shot_pointer "$base" || shots_ok=0
+    # Sweep the pointer across several clock ticks, keeping the arrow drawn
+    # while the top bar repaints once per second.
+    for _ in $(seq 1 12); do
+        printf 'mouse_move -35 25\n' >&3
+        sleep 0.25
+    done
+    shot_pointer "$mid1" || shots_ok=0
+    for _ in $(seq 1 12); do
+        printf 'mouse_move 45 -30\n' >&3
+        sleep 0.25
+    done
+    shot_pointer "$mid2" || shots_ok=0
+    for _ in $(seq 1 20); do
+        printf 'mouse_move 25 15\n' >&3
+        sleep 0.3
+    done
+    shot_pointer "$mid3" || shots_ok=0
+    # Stop moving so the arrow hides (~1 s), then take the final screenshot.
+    sleep 3.5
+    shot_pointer "$after" || shots_ok=0
+
+    # The shell's 10 s heartbeat must show that USB mouse motion reached the
+    # pointer; wait for the next one before closing QEMU.
+    waited=0
+    while [[ $waited -lt 15 ]]; do
+        grep -aqE "shell: alive at .* -- [1-9][0-9]* motion packet" "$log" 2>/dev/null && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    local moves_ok=1
+    grep -aqE "shell: alive at .* -- [1-9][0-9]* motion packet" "$log" 2>/dev/null || moves_ok=0
+
+    printf 'quit\n' >&3
+    sleep 1
+    cleanup_pointer
+
+    if [[ "$shots_ok" -ne 1 ]]; then
+        bad "the pointer check could not take a screenshot (see $qlog)"
+        return 1
+    fi
+    if [[ "$moves_ok" -ne 1 ]]; then
+        bad "no USB mouse motion reached the pointer in the live shell (see $log)"
+        return 1
+    fi
+
+    local verdict
+    if verdict="$(python3 - "$base" "$mid1" "$mid2" "$mid3" "$after" <<'PY'
+import sys
+
+base_path, mid1, mid2, mid3, after = sys.argv[1:6]
+
+
+def read_ppm(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    fields = []
+    i = 0
+    while len(fields) < 4:
+        while i < len(data) and data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b"#":
+            while i < len(data) and data[i] != 0x0A:
+                i += 1
+            continue
+        start = i
+        while i < len(data) and not data[i:i + 1].isspace():
+            i += 1
+        fields.append(data[start:i])
+    i += 1
+    if fields[0] != b"P6" or int(fields[3]) != 255:
+        raise SystemExit("%s is not an 8-bit P6 PPM" % path)
+    w, h = int(fields[1]), int(fields[2])
+    return w, h, data[i:]
+
+
+def diff(a, b, ignore):
+    w, h, pa = a
+    w2, h2, pb = b
+    if (w, h) != (w2, h2):
+        raise SystemExit("screenshot sizes differ: %dx%d vs %dx%d" % (w, h, w2, h2))
+    count = 0
+    minx, miny, maxx, maxy = w, h, -1, -1
+    for y in range(h):
+        row = y * w * 3
+        for x in range(w):
+            if any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in ignore):
+                continue
+            off = row + x * 3
+            if pa[off:off + 3] != pb[off:off + 3]:
+                count += 1
+                if x < minx:
+                    minx = x
+                if x > maxx:
+                    maxx = x
+                if y < miny:
+                    miny = y
+                if y > maxy:
+                    maxy = y
+    if count == 0:
+        return 0, None
+    return count, (minx, miny, maxx, maxy)
+
+
+base = read_ppm(base_path)
+w, h, _ = base
+# The tablet layout changes two areas on purpose while the clock runs: the
+# top bar (y < 34) and the home clock band. The formulas match shell/ui.rs
+# (TOP = 34, home_clock_rect = px + 22, TOP + 22, HOME_BAND_W = 460,
+# home_band_h = 40 + 26).
+panel_w = min(w - 44, 880)
+clock_x = (w - panel_w) // 2 + 22
+clock_y = 34 + 22
+ignore = ((0, 0, w, 34), (clock_x, clock_y, clock_x + 460, clock_y + 66))
+
+errors = []
+details = []
+for name, path in (("mid1", mid1), ("mid2", mid2), ("mid3", mid3)):
+    count, box = diff(base, read_ppm(path), ignore)
+    if count == 0:
+        errors.append("%s shows no pointer arrow" % name)
+    else:
+        details.append("%s %d px at %s" % (name, count, box))
+count, box = diff(base, read_ppm(after), ignore)
+if count != 0:
+    errors.append("after shows %d leftover pixel(s) at %s" % (count, box))
+if errors:
+    print("; ".join(errors))
+    sys.exit(1)
+print("mid-move arrows: " + ", ".join(details) + "; after: 0 leftover pixels")
+PY
+)"; then
+        ok "the tablet entry boots with a USB mouse, the pointer moves across clock repaints, and the screen has no leftover arrow pixels ($verdict)"
+    else
+        bad "the pointer ghost-arrow check failed: $verdict (screenshots in target/live-iso-pointer-*.ppm, log $log)"
+    fi
+}
+
 if [[ "$BOOT" == "1" ]]; then
     echo "==> behaviour (headless boot of the disc, 2GiB and ${BIG_RAM_MIB}MiB)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 || { bad "qemu-system-x86_64 missing"; }
@@ -616,6 +890,14 @@ if [[ "$BOOT" == "1" ]]; then
             fi
         done
     fi
+fi
+
+# The pointer ghost-arrow check is part of the --boot gate: the tablet entry
+# with a USB mouse, moved across clock repaints, must leave no arrow pixels.
+if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> pointer (tablet entry with a USB mouse, no ghost arrow after clock repaints)"
+    command -v qemu-system-x86_64 >/dev/null 2>&1 && pointer_ghost_check
 fi
 
 # Boot the UEFI disc under OVMF at $1 MiB into $2 and require the stub+display
