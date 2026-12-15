@@ -304,6 +304,38 @@ pub fn forget_arrow() {
     }
 }
 
+/// Hides the arrow for a partial repaint, restoring the pixels it covered.
+/// Returns whether the arrow was visible so `resume_arrow` can draw it again
+/// and save the freshly painted pixels behind it. Holds the service latch so
+/// the timer tick cannot move the arrow in the middle of the repaint.
+pub fn suspend_arrow(fb: &mut Framebuffer) -> bool {
+    if !ARMED.load(Ordering::Relaxed) {
+        return false;
+    }
+    while IN_SERVICE.swap(true, Ordering::AcqRel) {
+        core::hint::spin_loop();
+    }
+    unsafe {
+        if !LIVE.drawn {
+            IN_SERVICE.store(false, Ordering::Release);
+            return false;
+        }
+        LIVE.erase(fb);
+        true
+    }
+}
+
+/// Draws the arrow again after a partial repaint and releases the service
+/// latch taken by `suspend_arrow`. Does nothing when the arrow was hidden.
+pub fn resume_arrow(fb: &mut Framebuffer, was_drawn: bool) {
+    if ARMED.load(Ordering::Relaxed) {
+        if was_drawn {
+            unsafe { LIVE.draw(fb) };
+        }
+        IN_SERVICE.store(false, Ordering::Release);
+    }
+}
+
 /// Timer ticks the service has run since it was armed.
 pub fn service_runs() -> u32 {
     SERVICE_RUNS.load(Ordering::Relaxed)

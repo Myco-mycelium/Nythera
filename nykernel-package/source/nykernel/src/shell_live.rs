@@ -211,8 +211,9 @@ fn repaint_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
     let accent = crate::platform_mode::current().palette().accent;
     let posture = crate::device_mode::posture_of(crate::device_mode::current());
     let bar_h = crate::shell::top_bar_height(posture).max(1) as u32;
-    // The bar is painted over any arrow, so its saved pixels are stale.
-    crate::cursor::forget_arrow();
+    // Restore the pixels under the arrow first, so the bar does not leave a
+    // ghost arrow behind; the arrow is drawn again after the repaint.
+    let arrow_drawn = crate::cursor::suspend_arrow(fb);
     let (base, pitch) = fb.surface();
     let mut surface = crate::shell::Fb {
         base,
@@ -227,6 +228,7 @@ fn repaint_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
         Some(accent),
     );
     fb.convert_scanout_region(0, 0, fb.width, bar_h);
+    crate::cursor::resume_arrow(fb, arrow_drawn);
 }
 
 /// Hands the machine to the shell. Never returns: this IS the last state of a
