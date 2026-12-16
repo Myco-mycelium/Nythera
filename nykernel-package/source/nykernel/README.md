@@ -268,6 +268,25 @@ executable format). It's still not Windows *application* compatibility
 (see "What's honestly still missing" below), but it's a genuinely
 different category of progress than everything else in this table.
 
+## Live session: what it saves, and its keys
+
+The live session runs from a read-only disc and has no writable filesystem.
+Nothing you do in the session is saved. A plugged-in USB stick is not a save
+location. Each boot starts from the same clean state.
+
+The shell reads these keys:
+
+* `1..5` switch the platform identity (see below) and repaint the chrome.
+* `Ctrl+Alt+Del` reboots the machine through the PCI reset register, with the
+  8042 keyboard-controller reset as a fallback.
+* `Ctrl+Alt+P` asks ACPI for soft off (S5). It halts with a serial message when
+  the firmware names no usable PM1 control block and `\_S5` package.
+
+At shell start it prints one `shell: hardware report` line to the serial port:
+panel size, posture, identity, pointer kind (USB or PS/2), firmware OEM id and
+table id, and whether ACPI poweroff is available. A real-hardware test can
+capture that line from the host serial port; the guest cannot write it to disk.
+
 ## Platform identities
 
 `crate::device_mode` picks the **form factor** (desktop, tablet, phone,

@@ -257,6 +257,49 @@ pub fn run() -> ! {
 
     x86_64::instructions::interrupts::enable();
 
+    // Publish the areas the clock repaints change by design, so a screenshot
+    // check can skip them without copying the layout constants. Sourced from
+    // the same shell functions that draw the chrome.
+    let posture = crate::device_mode::posture_of(mode);
+    let bar_h = crate::shell::top_bar_height(posture);
+    if mode == crate::device_mode::DeviceMode::Desktop {
+        crate::serial_println!("  shell: ignore-areas top={} clock=none", bar_h);
+    } else {
+        let (cx, cy, _) = crate::shell::home_clock_rect(posture, fb.width as i32);
+        crate::serial_println!(
+            "  shell: ignore-areas top={} clock={},{},{},{}",
+            bar_h,
+            cx,
+            cy,
+            crate::shell::HOME_BAND_W,
+            crate::shell::home_band_h(posture)
+        );
+    }
+
+    // A short hardware report for the serial log: what this machine showed
+    // the session, so a real-hardware test needs no debugger to be useful.
+    let oem = crate::acpi::reported_oem_id();
+    let oem_table = crate::acpi::reported_oem_table();
+    let posture_name = match posture {
+        crate::shell::Posture::Desktop => "desktop",
+        crate::shell::Posture::Tablet => "tablet",
+        crate::shell::Posture::Phone => "phone",
+        crate::shell::Posture::Console => "console",
+    };
+    crate::serial_println!(
+        "  shell: hardware report -- panel {}x{}, posture {}, identity {}, pointer {} ({}), firmware {}{} / {}, ACPI poweroff {}",
+        fb.width,
+        fb.height,
+        posture_name,
+        identity.as_str(),
+        if crate::usb_hid::pointer_kind() != 0 { "USB" } else { "PS/2" },
+        crate::usb_hid::name(),
+        core::str::from_utf8(&oem).unwrap_or("??????").trim_end(),
+        if crate::acpi::reported_fadt_found() { "" } else { " (no FADT)" },
+        core::str::from_utf8(&oem_table).unwrap_or("????????").trim_end(),
+        if crate::acpi::poweroff_available() { "available" } else { "unavailable" }
+    );
+
     let mut seen = crate::keyboard::scancodes_received();
     crate::serial_println!(
         "  shell: live session -- identity {} (read-back {}), keys 1..5 switch it, the pointer is served by IRQ0, clock {}:{:02} follows the CMOS RTC",
@@ -272,6 +315,19 @@ pub fn run() -> ! {
         // woken by the RTC's periodic line, so a hand moving the mouse is
         // answered at wakeup rate even on a machine whose IRQ0 is quiet.
         crate::cursor::service();
+
+        if crate::keyboard::take_reboot_request() {
+            crate::serial_println!("  shell: Ctrl+Alt+Del -- rebooting");
+            crate::acpi::reboot();
+        }
+        if crate::keyboard::take_poweroff_request() {
+            if crate::acpi::poweroff() {
+                crate::serial_println!("  shell: Ctrl+Alt+P -- power off requested");
+            } else {
+                crate::serial_println!("  shell: Ctrl+Alt+P -- no ACPI S5 path named, halting");
+            }
+            crate::hlt_loop();
+        }
 
         let keys = crate::keyboard::scancodes_received();
         if keys != seen {

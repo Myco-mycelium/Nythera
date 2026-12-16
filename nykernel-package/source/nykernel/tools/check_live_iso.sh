@@ -323,11 +323,30 @@ for name, reason in ((f"bios-{big_ram}", os.environ.get("REC_SKIP_BIOS_BIG", "")
 if skipped:
     doc["skipped"] = skipped
 path = os.environ["RECEIPT_PATH"]
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as out:
-    json.dump(doc, out, indent=2, sort_keys=True)
-    out.write("\n")
-os.replace(tmp, path)
+# Same claim, same file: do not bump 'generated' or rewrite the receipt when
+# every measured field matches, so a passing run leaves the tree clean.
+old = None
+try:
+    with open(path, encoding="utf-8") as inp:
+        old = json.load(inp)
+except Exception:
+    old = None
+if isinstance(old, dict):
+    old_body = {k: v for k, v in old.items() if k != "generated"}
+    new_body = {k: v for k, v in doc.items() if k != "generated"}
+    if old_body == new_body and isinstance(old.get("generated"), str):
+        doc = old
+        write = False
+    else:
+        write = True
+else:
+    write = True
+if write:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as out:
+        json.dump(doc, out, indent=2, sort_keys=True)
+        out.write("\n")
+    os.replace(tmp, path)
 print(f"receipt: {path}")
 for name in sorted(doc["legs"]):
     entry = doc["legs"][name]
@@ -671,6 +690,18 @@ pointer_ghost_check() {
         return 1
     fi
 
+    # The kernel names the two areas its clock repaints by design, using the
+    # same layout functions that draw them. Read them from the boot log so
+    # the check follows the shell layout and the actual panel width.
+    local geom top cx cy cw ch
+    geom="$(tr -d '\r' < "$log" | sed -n 's/^  shell: ignore-areas top=\([0-9][0-9]*\) clock=\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\)$/\1 \2 \3 \4 \5/p' | tail -1)"
+    if [[ -z "$geom" ]]; then
+        bad "the pointer check found no ignore-areas line in the shell log (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+    read -r top cx cy cw ch <<< "$geom"
+
     sleep 3
 
     shot_pointer() {
@@ -695,41 +726,17 @@ pointer_ghost_check() {
         return 1
     }
 
-    local shots_ok=1
-    shot_pointer "$base" || shots_ok=0
-    # Sweep the pointer across several clock ticks, keeping the arrow drawn
-    # while the top bar repaints once per second.
-    for _ in $(seq 1 12); do
-        printf 'mouse_move -35 25\n' >&3
-        sleep 0.25
-    done
-    for _ in $(seq 1 12); do
-        printf 'mouse_move 45 -30\n' >&3
-        sleep 0.25
-    done
-    for _ in $(seq 1 20); do
-        printf 'mouse_move 25 15\n' >&3
-        sleep 0.3
-    done
-    shot_pointer "$mid" || shots_ok=0
-    # Stop moving so the arrow hides (~1 s), then take the final screenshot.
-    sleep 3.5
-    shot_pointer "$after" || shots_ok=0
-
-    printf 'quit\n' >&3
-    sleep 1
-    cleanup_pointer
-
-    if [[ "$shots_ok" -ne 1 ]]; then
-        bad "the pointer check could not take a screenshot (see $qlog)"
-        return 1
-    fi
-
-    local verdict
-    if verdict="$(python3 - "$base" "$mid" "$after" <<'PY'
+    pointer_python() {
+        python3 - "$@" <<'PY'
 import sys
 
-base_path, mid, after = sys.argv[1:4]
+mode = sys.argv[1]
+if mode == "mid":
+    base_path, mid_path = sys.argv[2:4]
+    top, cx, cy, cw, ch = (int(v) for v in sys.argv[4:9])
+else:
+    base_path, mid_path, after_path = sys.argv[2:5]
+    top, cx, cy, cw, ch = (int(v) for v in sys.argv[5:10])
 
 
 def read_ppm(path):
@@ -774,21 +781,18 @@ def diff(a, b, ignore):
 
 base = read_ppm(base_path)
 w, h, _ = base
-# The tablet layout changes two areas on purpose while the clock runs: the
-# top bar and the home clock band. The check boots the tablet entry, so these
-# are the tablet values from porting/release-1-71/shell/src/ui.rs (TOP = 34,
-# panel_w = min(w - 44, 880), clock gutter 22, HOME_BAND_W = 460, clock 40 px
-# plus a 26 px date line). They scale with the screenshot width, and the diff
-# skips coordinates outside the image.
-panel_w = max(0, min(w - 44, 880))
-clock_x = (w - panel_w) // 2 + 22
-clock_y = 34 + 22
-ignore = ((0, 0, w, 34), (clock_x, clock_y, clock_x + 460, clock_y + 66))
+# The kernel's own ignore-areas line names the two areas the clock changes by
+# design: the top bar and the home clock band, in this boot's real geometry.
+ignore = ((0, 0, w, top), (cx, cy, cx + cw, cy + ch))
+mid_shot = read_ppm(mid_path)
+
+if mode == "mid":
+    sys.exit(0 if diff(base, mid_shot, ignore) > 0 else 1)
 
 errors = []
-if diff(base, read_ppm(mid), ignore) == 0:
+if diff(base, mid_shot, ignore) == 0:
     errors.append("mid shows no pointer arrow")
-count = diff(base, read_ppm(after), ignore)
+count = diff(base, read_ppm(after_path), ignore)
 if count != 0:
     errors.append("after shows %d leftover pixel(s)" % count)
 if errors:
@@ -796,7 +800,53 @@ if errors:
     sys.exit(1)
 print("mid has the arrow; after: 0 leftover pixels")
 PY
-)"; then
+    }
+
+    pointer_mid_has_arrow() {
+        pointer_python mid "$base" "$mid" "$top" "$cx" "$cy" "$cw" "$ch"
+    }
+
+    local shots_ok=1
+    shot_pointer "$base" || shots_ok=0
+    # Sweep the pointer across several clock ticks, keeping the arrow drawn
+    # while the top bar repaints once per second.
+    for _ in $(seq 1 12); do
+        printf 'mouse_move -35 25\n' >&3
+        sleep 0.25
+    done
+    for _ in $(seq 1 12); do
+        printf 'mouse_move 45 -30\n' >&3
+        sleep 0.25
+    done
+    for _ in $(seq 1 20); do
+        printf 'mouse_move 25 15\n' >&3
+        sleep 0.3
+    done
+    # The arrow hides about a second after the last motion. Dump while a move
+    # is fresh, and if the dump still catches a hidden window on a slow host,
+    # wiggle again and retry before judging the screen.
+    for _ in $(seq 1 8); do
+        printf 'mouse_move 25 15\n' >&3
+        sleep 0.2
+        shot_pointer "$mid" || { shots_ok=0; break; }
+        pointer_mid_has_arrow && break
+        sleep 0.2
+    done
+    # Stop moving so the arrow hides (~1 s), then take the final screenshot.
+    sleep 3.5
+    shot_pointer "$after" || shots_ok=0
+
+    printf 'quit\n' >&3
+    sleep 1
+    cleanup_pointer
+
+    if [[ "$shots_ok" -ne 1 ]]; then
+        bad "the pointer check could not take a screenshot (see $qlog)"
+        return 1
+    fi
+
+    local verdict
+    if verdict="$(pointer_python verdict "$base" "$mid" "$after" "$top" "$cx" "$cy" "$cw" "$ch")"; then
         ok "the tablet entry boots with a USB mouse, the pointer moves across clock repaints, and the screen has no leftover arrow pixels ($verdict)"
     else
         bad "the pointer ghost-arrow check failed: $verdict (screenshots in target/live-iso-pointer-*.ppm, log $log)"
@@ -1022,11 +1072,12 @@ if [[ "$BOOT" == "1" || "$UEFI_BOOT" == "1" ]]; then
     fi
     echo
     echo "==> boot receipt (a boot verdict is evidence about one kernel)"
-    rm -f "$RECEIPT"
+    # On a mint failure leave NO claim: remove the old receipt, rather than
+    # letting yesterday's PASS stand in for a boot nobody wrote down.
     if [[ "$FAILS" -eq 0 ]]; then
-        mint_receipt PASS || bad "could not write $RECEIPT"
+        mint_receipt PASS || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
     else
-        mint_receipt FAIL || bad "could not write $RECEIPT"
+        mint_receipt FAIL || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
     fi
 fi
 

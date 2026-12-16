@@ -22,7 +22,7 @@
 //! installed. Per `pic.rs`'s rule, the handler is installed by
 //! `idt::init` *before* the line is ever unmasked.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::instructions::port::Port;
 
 const PS2_DATA: u16 = 0x60; // read: output buffer; write: data to device
@@ -55,6 +55,23 @@ const MAX_WAIT_SPINS: u32 = 1_000_000;
 static SCANCODES: AtomicU64 = AtomicU64::new(0);
 /// The most recently read scancode (`0xFF` until one arrives).
 static LAST_SCANCODE: AtomicU64 = AtomicU64::new(0xFF);
+/// Modifier state and the extended-code prefix, for the session's
+/// Ctrl+Alt+Del (reboot) and Ctrl+Alt+P (power off) requests.
+static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static EXT_NEXT: AtomicBool = AtomicBool::new(false);
+static REBOOT_WANTED: AtomicBool = AtomicBool::new(false);
+static POWEROFF_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Takes and clears a Ctrl+Alt+Del request seen by the keyboard IRQ.
+pub fn take_reboot_request() -> bool {
+    REBOOT_WANTED.swap(false, Ordering::AcqRel)
+}
+
+/// Takes and clears a Ctrl+Alt+P request seen by the keyboard IRQ.
+pub fn take_poweroff_request() -> bool {
+    POWEROFF_WANTED.swap(false, Ordering::AcqRel)
+}
 
 pub fn scancodes_received() -> u64 {
     SCANCODES.load(Ordering::Relaxed)
@@ -162,6 +179,27 @@ pub fn handle() {
     unsafe {
         if read_status() & STATUS_OBF != 0 {
             let scancode = read_data();
+            if EXT_NEXT.swap(false, Ordering::AcqRel) {
+                // Extended key: Delete is 0x53. Only Ctrl+Alt+Del asks for a
+                // reboot; the release code (0xD3) does not.
+                if scancode == 0x53 && CTRL_DOWN.load(Ordering::Acquire) && ALT_DOWN.load(Ordering::Acquire) {
+                    REBOOT_WANTED.store(true, Ordering::Release);
+                }
+            } else if scancode == 0xe0 {
+                EXT_NEXT.store(true, Ordering::Release);
+            } else {
+                match scancode {
+                    0x1d => CTRL_DOWN.store(true, Ordering::Release),
+                    0x9d => CTRL_DOWN.store(false, Ordering::Release),
+                    0x38 => ALT_DOWN.store(true, Ordering::Release),
+                    0xb8 => ALT_DOWN.store(false, Ordering::Release),
+                    // P (0x19) with Ctrl+Alt asks for a clean power off.
+                    0x19 if CTRL_DOWN.load(Ordering::Acquire) && ALT_DOWN.load(Ordering::Acquire) => {
+                        POWEROFF_WANTED.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
+            }
             LAST_SCANCODE.store(scancode as u64, Ordering::Relaxed);
             crate::experimental::input::push_keyboard_byte(scancode);
         }
