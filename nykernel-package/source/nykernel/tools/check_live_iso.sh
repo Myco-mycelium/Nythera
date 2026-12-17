@@ -16,7 +16,9 @@
 #                 measured through the serial console with -display none.
 #                 It also boots the tablet entry with a USB mouse, moves the
 #                 pointer across clock repaints, and checks the final
-#                 screenshot has no leftover arrow pixels.
+#                 screenshot has no leftover arrow pixels. It sends
+#                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
+#                 requires each shell request line plus QEMU exit.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -919,10 +921,144 @@ fi
 
 # The pointer ghost-arrow check is part of the --boot gate: the tablet entry
 # with a USB mouse, moved across clock repaints, must leave no arrow pixels.
+# Boot the default disc entry, wait for the live shell, send one key
+# combination over the QEMU monitor, and require the shell's serial request
+# line and a QEMU exit. With -no-reboot a guest reset ends QEMU, and ACPI S5
+# also makes QEMU exit, so both are observed from outside the guest.
+# $1 is the check name, $2 the HMP sendkey argument, $3 the required serial
+# line, and $4 the log-file suffix.
+power_key_check() {
+    local name="$1" keys="$2" want="$3" tag="$4"
+    local log="target/live-iso-$tag.log"
+    local qlog="target/live-iso-$tag.qemu.log"
+    local port=$((6500 + RANDOM % 300))
+    local qpid="" drain="" mon_open=0
+
+    rm -f "$log" "$qlog"
+
+    cleanup_power_key() {
+        if [[ "$mon_open" -eq 1 ]]; then
+            printf 'quit\n' >&3 2>/dev/null || true
+        fi
+        if [[ -n "$drain" ]]; then
+            kill "$drain" 2>/dev/null || true
+        fi
+        if [[ "$mon_open" -eq 1 ]]; then
+            exec 3>&- 2>/dev/null || true
+        fi
+        if [[ -n "$qpid" ]]; then
+            local i=0
+            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if kill -0 "$qpid" 2>/dev/null; then
+                if [[ -r "/proc/$qpid/winpid" ]]; then
+                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
+                else
+                    kill "$qpid" 2>/dev/null || true
+                fi
+            fi
+            wait "$qpid" 2>/dev/null || true
+        fi
+    }
+
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -serial "file:$log" -display none \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
+        >"$qlog" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            mon_open=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$mon_open" -ne 1 ]]; then
+        cleanup_power_key
+        bad "the $name check could not open the QEMU monitor (see $qlog)"
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    drain=$!
+
+    local waited=0
+    while [[ $waited -lt 1200 ]]; do
+        grep -aq "shell: live session" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+        cleanup_power_key
+        bad "the $name check did not reach the live shell (see $log)"
+        return 1
+    fi
+    if ! kill -0 "$qpid" 2>/dev/null; then
+        cleanup_power_key
+        bad "the $name check: QEMU exited before the key was sent (see $qlog)"
+        return 1
+    fi
+    if [[ "$name" == "poweroff" ]] && ! grep -aq "ACPI poweroff available" "$log" 2>/dev/null; then
+        cleanup_power_key
+        bad "the poweroff check's hardware report does not say ACPI poweroff is available (see $log)"
+        return 1
+    fi
+
+    printf 'sendkey %s\n' "$keys" >&3
+
+    # Wait for the shell's serial line, or for QEMU to exit early, then wait
+    # for QEMU to leave. A serial file is flushed on exit, so the line can be
+    # read after the process is gone.
+    for _ in $(seq 1 160); do
+        grep -aq "$want" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    local exited=0
+    for _ in $(seq 1 80); do
+        if ! kill -0 "$qpid" 2>/dev/null; then
+            exited=1
+            break
+        fi
+        sleep 0.25
+    done
+    local failure=""
+    if ! grep -aq "$want" "$log" 2>/dev/null; then
+        failure="the shell wrote no '$want' line after sendkey $keys"
+    elif [[ "$exited" -ne 1 ]]; then
+        failure="the shell acknowledged sendkey $keys but QEMU did not exit"
+    fi
+    cleanup_power_key
+    if [[ -n "$failure" ]]; then
+        bad "the $name check failed: $failure (log $log, qemu log $qlog)"
+        return 1
+    fi
+    ok "the $name check: sendkey $keys reached the live shell, the shell named the request, and QEMU exited"
+}
+
 if [[ "$BOOT" == "1" ]]; then
     echo
     echo "==> pointer (tablet entry with a USB mouse, no ghost arrow after clock repaints)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 && pointer_ghost_check
+fi
+
+# The power keys are part of the --boot gate: Ctrl+Alt+Del must reset the VM
+# and Ctrl+Alt+P must enter ACPI S5; both must print the shell's request line
+# and make QEMU exit.
+if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> power keys (Ctrl+Alt+Del reboot, Ctrl+Alt+P ACPI poweroff)"
+    if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+        power_key_check reboot ctrl-alt-delete \
+            "shell: Ctrl+Alt+Del -- rebooting" live-power-reboot
+        power_key_check poweroff ctrl-alt-p \
+            "shell: Ctrl+Alt+P -- power off requested" live-power-off
+    fi
 fi
 
 # Boot the UEFI disc under OVMF at $1 MiB into $2 and require the stub+display

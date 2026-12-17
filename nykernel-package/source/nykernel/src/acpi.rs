@@ -173,14 +173,16 @@ fn s5_sleep_type(dsdt: u64) -> Option<u16> {
 /// Reads the PM1 control blocks and DSDT address from a validated FADT.
 fn read_fadt_power(fadt: u64, fadt_len: u32) {
     let base = fadt as *const u8;
-    if fadt_len < 76 {
+    if fadt_len < 72 {
         return;
     }
     let rd32 = |off: usize| -> u32 {
         unsafe { core::ptr::read_unaligned(base.add(off) as *const u32) }
     };
-    let pm1a = rd32(72);
-    let pm1b = rd32(76);
+    // FADT offsets 64 and 68 are PM1a_CNT_BLK and PM1b_CNT_BLK. Offsets 72
+    // and 76 are PM2_CNT_BLK and PM_TMR_BLK, not the sleep control ports.
+    let pm1a = rd32(64);
+    let pm1b = rd32(68);
     if pm1a == 0 {
         return;
     }

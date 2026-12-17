@@ -321,8 +321,9 @@ pub fn run() -> ! {
             crate::acpi::reboot();
         }
         if crate::keyboard::take_poweroff_request() {
-            if crate::acpi::poweroff() {
+            if crate::acpi::poweroff_available() {
                 crate::serial_println!("  shell: Ctrl+Alt+P -- power off requested");
+                crate::acpi::poweroff();
             } else {
                 crate::serial_println!("  shell: Ctrl+Alt+P -- no ACPI S5 path named, halting");
             }
