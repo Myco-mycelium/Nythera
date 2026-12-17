@@ -93,8 +93,10 @@ pub fn reboot() -> ! {
     crate::hlt_loop();
 }
 
-/// Reads a package element value at `pos`, advancing past it.
-unsafe fn aml_int(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+/// Reads a package element value at `pos`, advancing past it. Handles the
+/// AML integer encodings used for sleep type values: Zero/One/Ones, and the
+/// Byte, Word, DWord and QWord prefixes.
+unsafe fn aml_int(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let op = *bytes.get(*pos)?;
     *pos += 1;
     let value = match op {
@@ -102,13 +104,13 @@ unsafe fn aml_int(bytes: &[u8], pos: &mut usize) -> Option<u32> {
         0x01 => 1,
         0xff => 0xffff_ffff,
         0x0a => {
-            let v = *bytes.get(*pos)? as u32;
+            let v = *bytes.get(*pos)? as u64;
             *pos += 1;
             v
         }
         0x0b => {
-            let lo = *bytes.get(*pos)? as u32;
-            let hi = *bytes.get(*pos + 1)? as u32;
+            let lo = *bytes.get(*pos)? as u64;
+            let hi = *bytes.get(*pos + 1)? as u64;
             *pos += 2;
             lo | (hi << 8)
         }
@@ -118,9 +120,17 @@ unsafe fn aml_int(bytes: &[u8], pos: &mut usize) -> Option<u32> {
                 *bytes.get(*pos + 1)?,
                 *bytes.get(*pos + 2)?,
                 *bytes.get(*pos + 3)?,
-            ]);
+            ]) as u64;
             *pos += 4;
             v
+        }
+        0x0e => {
+            let mut raw = [0u8; 8];
+            for byte in &mut raw {
+                *byte = *bytes.get(*pos)?;
+                *pos += 1;
+            }
+            u64::from_le_bytes(raw)
         }
         _ => return None,
     };
@@ -128,25 +138,40 @@ unsafe fn aml_int(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 /// Finds `\_S5` in a DSDT and returns SLP_TYPa (the first package element).
-/// Minimal by design: only the `Name (_S5, Package (...) {...})` shape every
-/// ACPI firmware uses for soft off is decoded, with bounds checks on every
-/// read; anything else is `None`, never a guessed sleep type.
+/// Accepts an optional root or parent prefix on the name segment and the
+/// common AML integer forms, with bounds checks on every read; anything else
+/// is `None`, never a guessed sleep type.
 fn s5_sleep_type(dsdt: u64) -> Option<u16> {
     let len = read_table_length(dsdt)?;
     if !table_checksum_ok(dsdt) {
         return None;
     }
     let bytes = unsafe { core::slice::from_raw_parts(dsdt as *const u8, len as usize) };
-    let pat = [0x08u8, b'_', b'S', b'5', b'_'];
-    for start in 0..bytes.len().saturating_sub(pat.len()) {
-        if bytes[start..start + pat.len()] != pat {
+    let name = [b'_', b'S', b'5', b'_'];
+    for start in 0..bytes.len() {
+        if bytes[start] != 0x08 {
             continue;
         }
-        let mut pos = start + pat.len();
+        let mut pos = start + 1;
+        // NameString can carry a root prefix ('\\', 0x5c) or parent prefixes
+        // ('^', 0x5e) before the single NameSeg this parser accepts.
+        while let Some(byte) = bytes.get(pos) {
+            if *byte != 0x5c && *byte != 0x5e {
+                break;
+            }
+            pos += 1;
+        }
+        if bytes.get(pos..pos.saturating_add(4)) != Some(&name[..]) {
+            continue;
+        }
+        pos += 4;
         if *bytes.get(pos)? != 0x12 {
             continue;
         }
         pos += 1;
+        // PkgLength includes its own bytes, so the package ends at pkg_start
+        // plus the decoded length, not at the position after those bytes.
+        let pkg_start = pos;
         let lead = *bytes.get(pos)?;
         pos += 1;
         let extra = (lead >> 6) as usize;
@@ -155,7 +180,7 @@ fn s5_sleep_type(dsdt: u64) -> Option<u16> {
             pkg_len |= (*bytes.get(pos)? as usize) << (4 + 8 * i);
             pos += 1;
         }
-        let end = pos.saturating_add(pkg_len);
+        let end = pkg_start.saturating_add(pkg_len);
         if end > bytes.len() || pos >= end {
             continue;
         }
@@ -399,6 +424,10 @@ pub fn init(rsdp: Option<AcpiRsdp>) -> Option<AcpiInfo> {
                     "  acpi: FADT OEM ID \"{}\", OEM table ID \"{}\" (the firmware names its vendor)",
                     oem,
                     table
+                );
+                serial_println!(
+                    "  acpi: S5 poweroff {}",
+                    if poweroff_available() { "available" } else { "unavailable" }
                 );
             }
             Some(info)
