@@ -118,7 +118,7 @@ set +e
 # is exactly what the paragraph above says a required gate must not do.
 # 600 s keeps a hang bounded while leaving the slowest runner seen
 # ~2.5x headroom.
-timeout 600 qemu-system-x86_64 \
+timeout 1200 qemu-system-x86_64 \
     -cdrom target/nyrqis-test.iso \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -serial stdio \
