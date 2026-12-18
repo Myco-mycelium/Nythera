@@ -27,6 +27,12 @@
 #     class and therefore every surface hash drawn into that pane)
 #   - the win32 demo's GetTickCount readings (a real monotonic tick
 #     counter: the same code reads a different value in each run)
+#   - the timer self-test's interrupt count (a real hardware timer: the
+#     observed count moves with wall-clock timing)
+#   - the physical frame addresses printed by the tlb, isolated-task,
+#     teardown, ring3-scheduler teardown and isolation rows (which frames
+#     are free at boot depends on the firmware's memory map; the frame
+#     COUNTS and the self-test verdicts stay compared)
 #
 # A residual diff after allowlist removal is a FAIL with the residual
 # printed: the two boot paths ran different KERNEL behaviour, which the
@@ -110,6 +116,16 @@ normalize() {
         /^  devices: autoload/ s/in the registry, [0-9]+ bound, [0-9]+ unbound, [0-9]+ absent/in the registry, BOUND-UNBOUND-ABSENT/
         /^  devices:   ata-pio/ s/^  devices:   ata-pio .*/  devices:   ata-pio        storage  ATA-ROW/
         /^  cursor:/ s/\([0-9]+,[0-9]+\)/(XY)/g
+        # a real hardware timer: the observed count moves with wall-clock
+        # timing, like GetTickCount above.
+        /^  timer self-test:/ s/[0-9]+ real hardware timer interrupts/TIMER real hardware timer interrupts/
+        # free frames at boot depend on the firmware memory map; mask the
+        # frame numbers and keep the counts and the verdict text.
+        /^  memory tlb-demo:/ s/PhysAddr\(0x[0-9a-f]+\)/PhysAddr(HEX)/g
+        /^  experimental isolated-tasks:/ s/cr3 0x[0-9a-f]+/cr3 HEX/g
+        /^  experimental teardown-demo: space Y/ s/PML4 \(0x[0-9a-f]+\)/PML4 (HEX)/g
+        /^  experimental ring3-scheduler teardown:/ s/pml4 0x[0-9a-f]+/pml4 HEX/
+        /^  experimental isolation: address space/ s/pml4 0x[0-9a-f]+/pml4 HEX/
     ' \
     | grep -v \
         -e '^  multiboot: memory map parsed' \
