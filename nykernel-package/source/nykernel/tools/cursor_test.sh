@@ -33,7 +33,10 @@ ok()  { echo "  OK: $*"; }
 bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 
 command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "FAIL: qemu-system-x86_64 missing"; exit 1; }
-command -v grub-mkrescue >/dev/null 2>&1 || { echo "FAIL: grub-mkrescue missing"; exit 1; }
+if ! command -v grub-mkrescue >/dev/null 2>&1; then
+    command -v grub-mkimage >/dev/null 2>&1 || { echo "FAIL: neither grub-mkrescue nor grub-mkimage is on PATH"; exit 1; }
+    command -v xorriso >/dev/null 2>&1 || { echo "FAIL: grub-mkimage is on PATH but xorriso is not"; exit 1; }
+fi
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 missing"; exit 1; }
 
 echo "==> building the kernel (non-test profile: the boot session must stay up)"
@@ -52,25 +55,80 @@ menuentry "Nyrqis (cursor)" {
     boot
 }
 EOF
-grub-mkrescue -o "$WORK/cursor.iso" "$WORK" >/dev/null 2>&1 \
-    || { echo "FAIL: grub-mkrescue failed"; exit 1; }
+if command -v grub-mkrescue >/dev/null 2>&1; then
+    grub-mkrescue -o "$WORK/cursor.iso" "$WORK" >/dev/null 2>&1 \
+        || { echo "FAIL: grub-mkrescue failed"; exit 1; }
+else
+    GRUB_MODDIR="${NYKERNEL_GRUB_MODULES:-$(dirname "$(command -v grub-mkimage)")/i386-pc}"
+    [[ -d "$GRUB_MODDIR" ]] || { echo "FAIL: GRUB module directory $GRUB_MODDIR not found"; exit 1; }
+    grub-mkimage -O i386-pc-eltorito -d "$GRUB_MODDIR" -p '(cd)/boot/grub' \
+        -o "$WORK/boot/grub/eltorito.img" \
+        biosdisk iso9660 normal search search_fs_file search_label \
+        multiboot2 all_video font gfxterm gfxterm_background video video_fb png jpeg \
+        terminal relocator boot echo test configfile ls cat sleep serial minicmd halt reboot \
+        part_msdos part_gpt
+    [[ -s "$WORK/boot/grub/eltorito.img" ]] || { echo "FAIL: grub-mkimage produced no eltorito image"; exit 1; }
+    xorriso -as mkisofs -o "$WORK/cursor.iso" -V NYRQIS \
+        -b boot/grub/eltorito.img -no-emul-boot -boot-load-size 4 -boot-info-table \
+        "$WORK" >/dev/null 2>&1 \
+        || { echo "FAIL: xorriso failed"; exit 1; }
+fi
 
 SERIAL="$WORK/serial.log"
-MON="$WORK/monitor.sock"
 BEFORE="$WORK/before.ppm"
 AFTER="$WORK/after.ppm"
-rm -f "$SERIAL" "$MON" "$BEFORE" "$AFTER"
+rm -f "$SERIAL" "$BEFORE" "$AFTER"
+
+# Loopback TCP works on Windows Python builds that lack AF_UNIX sockets.
+read -r MON_PORT SER_PORT < <(python3 - <<'PY' | tr -d '\r'
+import socket
+out = []
+for _ in range(2):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    out.append(str(s.getsockname()[1]))
+    s.close()
+print(" ".join(out))
+PY
+)
+
+# Read the serial stream as it arrives (a file chardev buffers in 4 KiB
+# blocks on Windows, which hides the pointer line until after the listen
+# window closes).
+python3 - "$SER_PORT" "$SERIAL" <<'PY' &
+import socket, sys, time
+port, path = int(sys.argv[1]), sys.argv[2]
+for _ in range(200):
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=1)
+        break
+    except OSError:
+        time.sleep(0.1)
+else:
+    raise SystemExit("could not connect to the serial socket")
+s.settimeout(None)
+with open(path, "wb", buffering=0) as f:
+    while True:
+        try:
+            data = s.recv(4096)
+        except OSError:
+            break
+        if not data:
+            break
+        f.write(data)
+PY
+SER_READER=$!
 
 qemu-system-x86_64 \
     -cdrom "$WORK/cursor.iso" -m 512 \
-    -serial "file:$SERIAL" -display none -vga std \
-    -monitor "unix:$MON,server,nowait" -no-reboot \
+    -serial "tcp:127.0.0.1:$SER_PORT,server=on,wait=on" -display none -vga std \
+    -monitor "tcp:127.0.0.1:$MON_PORT,server=on,wait=off" -no-reboot \
     >"$WORK/qemu.log" 2>&1 &
 QPID=$!
 
 # Wait for the pointer to exist (the kernel prints its position).
 waited=0
-while [[ $waited -lt 120 ]]; do
+while [[ $waited -lt 360 ]]; do
     grep -q "cursor: pointer drawn" "$SERIAL" 2>/dev/null && break
     grep -q "KERNEL PANIC" "$SERIAL" 2>/dev/null && break
     sleep 0.5
@@ -79,24 +137,25 @@ done
 if ! grep -q "cursor: pointer drawn" "$SERIAL" 2>/dev/null; then
     bad "the kernel never drew a pointer"
     tail -8 "$SERIAL" 2>/dev/null | sed 's/^/        /'
-    kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null
+    kill "$QPID" 2>/dev/null; kill "$SER_READER" 2>/dev/null
+    wait "$QPID" 2>/dev/null; wait "$SER_READER" 2>/dev/null
     exit 1
 fi
 ok "the kernel drew a pointer"
 
 START_POS="$(grep -o "pointer drawn at ([0-9-]*,[0-9-]*)" "$SERIAL" | head -1)"
 
-python3 - "$MON" "$BEFORE" "$AFTER" <<'PY'
+python3 - "$MON_PORT" "$BEFORE" "$AFTER" <<'PY'
 import socket, sys, time
-mon, before, after = sys.argv[1:4]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+port, before, after = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+s = None
 for _ in range(40):
     try:
-        s.connect(mon)
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)
         break
     except OSError:
         time.sleep(0.25)
-else:
+if s is None:
     raise SystemExit("could not connect to the QEMU monitor")
 s.sendall(("screendump %s\n" % before).encode())
 time.sleep(0.5)
@@ -115,12 +174,13 @@ PY
 
 # Let the kernel's listen window finish and the line be written.
 waited=0
-while [[ $waited -lt 40 ]]; do
+while [[ $waited -lt 120 ]]; do
     grep -q "host-driven motion packet" "$SERIAL" 2>/dev/null && break
     sleep 0.5
     waited=$((waited + 1))
 done
 kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null
+wait "$SER_READER" 2>/dev/null
 
 MOVES_LINE="$(grep "host-driven motion packet" "$SERIAL" | tail -1)"
 if [[ -z "$MOVES_LINE" ]]; then

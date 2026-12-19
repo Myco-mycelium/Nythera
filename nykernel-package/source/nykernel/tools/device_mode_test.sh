@@ -65,7 +65,10 @@ bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 QUIET_TIMEOUT=180  # seconds to wait for the kernel's FINAL frame ("screen: settled")
 
 command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "FAIL: qemu-system-x86_64 missing"; exit 1; }
-command -v grub-mkrescue >/dev/null 2>&1 || { echo "FAIL: grub-mkrescue missing"; exit 1; }
+if ! command -v grub-mkrescue >/dev/null 2>&1; then
+    command -v grub-mkimage >/dev/null 2>&1 || { echo "FAIL: neither grub-mkrescue nor grub-mkimage is on PATH"; exit 1; }
+    command -v xorriso >/dev/null 2>&1 || { echo "FAIL: grub-mkimage is on PATH but xorriso is not"; exit 1; }
+fi
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 missing"; exit 1; }
 
 rm -rf "$WORK"
@@ -96,22 +99,36 @@ menuentry "Nyrqis (device-mode $label)" {
     boot
 }
 EOF
-    grub-mkrescue -o "$dir/nyrqis-$label.iso" "$dir" >/dev/null 2>&1 \
-        || { bad "$label: grub-mkrescue failed"; return 1; }
+    if command -v grub-mkrescue >/dev/null 2>&1; then
+        grub-mkrescue -o "$dir/nyrqis-$label.iso" "$dir" >/dev/null 2>&1 \
+            || { bad "$label: grub-mkrescue failed"; return 1; }
+    else
+        GRUB_MODDIR="${NYKERNEL_GRUB_MODULES:-$(dirname "$(command -v grub-mkimage)")/i386-pc}"
+        grub-mkimage -O i386-pc-eltorito -d "$GRUB_MODDIR" -p '(cd)/boot/grub' \
+            -o "$dir/boot/grub/eltorito.img" \
+            biosdisk iso9660 normal search search_fs_file search_label \
+            multiboot2 all_video font gfxterm gfxterm_background video video_fb png jpeg \
+            terminal relocator boot echo test configfile ls cat sleep serial minicmd halt reboot \
+            part_msdos part_gpt
+        if [[ ! -s "$dir/boot/grub/eltorito.img" ]] \
+            || ! xorriso -as mkisofs -o "$dir/nyrqis-$label.iso" -V NYRQIS \
+                -b boot/grub/eltorito.img -no-emul-boot -boot-load-size 4 -boot-info-table \
+                "$dir" >/dev/null 2>&1; then
+            bad "$label: grub-mkimage/xorriso failed"; return 1
+        fi
+    fi
 
-    # The monitor socket lives at a SHORT path on purpose: a unix socket's
-    # path is capped at 108 bytes (sun_path), and a run from a deep workspace
-    # directory would otherwise fail to CREATE it -- qemu is silent about it,
-    # and the failure surfaces later as the missing PPM below, which says
-    # nothing about the kernel under test. Ported: 2026-11-16, a
-    # /workspace/chats/<id>/... checkout is 120 bytes to target/.
+    # The monitor uses loopback TCP rather than a Unix socket: a unix
+    # socket path is capped at 108 bytes, and Windows Python builds lack
+    # AF_UNIX sockets entirely. A fresh port per boot avoids a stale bind.
     local serial="$dir/serial.log" ppm="$dir/screen.ppm"
-    local mon="/tmp/nyrqis-mon-$$-${label}.sock"
-    rm -f "$serial" "$mon" "$ppm"
+    local mon_port
+    mon_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()' | tr -d '\r\n')"
+    rm -f "$serial" "$ppm"
     qemu-system-x86_64 \
         -cdrom "$dir/nyrqis-$label.iso" \
         -m 512 -serial "file:$serial" -display none -vga std \
-        -monitor "unix:$mon,server,nowait" \
+        -monitor "tcp:127.0.0.1:$mon_port,server=on,wait=off" \
         -no-reboot >"$dir/qemu.log" 2>&1 &
     local qpid=$!
 
@@ -138,17 +155,17 @@ EOF
     fi
 
     # Independent screenshot through QEMU's monitor socket.
-    python3 - "$mon" "$ppm" <<'PY'
+    python3 - "$mon_port" "$ppm" <<'PY'
 import socket, sys, time
-sock_path, out = sys.argv[1], sys.argv[2]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+port, out = int(sys.argv[1]), sys.argv[2]
+s = None
 for _ in range(40):
     try:
-        s.connect(sock_path)
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)
         break
     except OSError:
         time.sleep(0.25)
-else:
+if s is None:
     raise SystemExit("could not connect to the QEMU monitor")
 s.sendall(("screendump %s\n" % out).encode())
 time.sleep(0.6)
