@@ -18,7 +18,10 @@
 #                 pointer across clock repaints, and checks the final
 #                 screenshot has no leftover arrow pixels. It sends
 #                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
-#                 requires each shell request line plus QEMU exit.
+#                 requires each shell request line plus QEMU exit. It also
+#                 opens the live shell's file console (F2) and types a
+#                 save/read/list/delete sequence into the in-memory
+#                 filesystem, requiring each memfs serial line.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -1047,6 +1050,144 @@ if [[ "$BOOT" == "1" ]]; then
     command -v qemu-system-x86_64 >/dev/null 2>&1 && pointer_ghost_check
 fi
 
+# The in-memory filesystem is part of the --boot gate: the live shell's file
+# console (F2) accepts typed commands, and a save/read/list/delete sequence
+# over the real disc must print the matching memfs serial lines. The files
+# live in RAM for the boot, so no host filesystem is involved.
+memfs_console_check() {
+    local log="target/live-iso-memfs.log"
+    local qlog="target/live-iso-memfs.qemu.log"
+    local port=$((6600 + RANDOM % 200))
+    local qpid="" drain="" mon_open=0
+
+    rm -f "$log" "$qlog"
+
+    cleanup_memfs() {
+        if [[ "$mon_open" -eq 1 ]]; then
+            printf 'quit\n' >&3 2>/dev/null || true
+        fi
+        if [[ -n "$drain" ]]; then
+            kill "$drain" 2>/dev/null || true
+        fi
+        if [[ "$mon_open" -eq 1 ]]; then
+            exec 3>&- 2>/dev/null || true
+        fi
+        if [[ -n "$qpid" ]]; then
+            local i=0
+            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if kill -0 "$qpid" 2>/dev/null; then
+                if [[ -r "/proc/$qpid/winpid" ]]; then
+                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
+                else
+                    kill "$qpid" 2>/dev/null || true
+                fi
+            fi
+            wait "$qpid" 2>/dev/null || true
+        fi
+    }
+
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -serial "file:$log" -display none \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
+        >"$qlog" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            mon_open=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$mon_open" -ne 1 ]]; then
+        cleanup_memfs
+        bad "the filesystem check could not open the QEMU monitor (see $qlog)"
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    drain=$!
+
+    local waited=0
+    while [[ $waited -lt 1200 ]]; do
+        grep -aq "shell: live session" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+        cleanup_memfs
+        bad "the filesystem check did not reach the live shell (see $log)"
+        return 1
+    fi
+    if ! kill -0 "$qpid" 2>/dev/null; then
+        cleanup_memfs
+        bad "the filesystem check: QEMU exited before F2 was sent (see $qlog)"
+        return 1
+    fi
+
+    # Send one console command: each character as a key, then Enter. A short
+    # pause between keys lets the IRQ deliver each make/break pair in order.
+    send_console_line() {
+        local text="$1" ch key pos
+        for ((pos = 0; pos < ${#text}; pos++)); do
+            ch="${text:pos:1}"
+            if [[ "$ch" == " " ]]; then key="spc"; else key="$ch"; fi
+            printf 'sendkey %s\n' "$key" >&3
+            sleep 0.08
+        done
+        printf 'sendkey ret\n' >&3
+    }
+
+    wait_serial() {
+        local want="$1" spins=0
+        while [[ $spins -lt 240 ]]; do
+            grep -aqF "$want" "$log" 2>/dev/null && return 0
+            kill -0 "$qpid" 2>/dev/null || return 1
+            sleep 0.25
+            spins=$((spins + 1))
+        done
+        return 1
+    }
+
+    local failure=""
+    printf 'sendkey f2\n' >&3
+    if ! wait_serial "shell: file console opened"; then
+        failure="sendkey f2 did not open the file console"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save notes hello world"
+        wait_serial "memfs: saved notes (11 bytes)" || failure="save did not store notes (11 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read notes"
+        wait_serial "memfs: read notes (11 bytes): hello world" || failure="read did not return the saved text"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 11 bytes, names: notes" || failure="list did not name notes with its size"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete notes"
+        wait_serial "memfs: deleted notes" || failure="delete did not remove notes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read notes"
+        wait_serial "memfs: read notes failed: not found" || failure="read after delete did not report not found"
+    fi
+
+    cleanup_memfs
+    if [[ -n "$failure" ]]; then
+        bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
+        return 1
+    fi
+    ok "the filesystem check: save, read, list and delete in the in-memory filesystem all reached the live shell"
+}
+
 # The power keys are part of the --boot gate: Ctrl+Alt+Del must reset the VM
 # and Ctrl+Alt+P must enter ACPI S5; both must print the shell's request line
 # and make QEMU exit.
@@ -1058,6 +1199,17 @@ if [[ "$BOOT" == "1" ]]; then
             "shell: Ctrl+Alt+Del -- rebooting" live-power-reboot
         power_key_check poweroff ctrl-alt-p \
             "shell: Ctrl+Alt+P -- power off requested" live-power-off
+    fi
+fi
+
+# The writable in-memory filesystem is part of the --boot gate: the live
+# shell's file console must save a typed file, read it back, list it, delete
+# it and report the missing file after the delete.
+if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> filesystem (writable in-memory filesystem in the live shell)"
+    if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+        memfs_console_check
     fi
 fi
 

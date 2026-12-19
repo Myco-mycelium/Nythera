@@ -76,6 +76,7 @@ pub mod gdt;
 pub mod idt;
 pub mod identity_window;
 pub mod keyboard;
+pub mod memfs;
 pub mod memory;
 pub mod multiboot;
 pub mod pic;

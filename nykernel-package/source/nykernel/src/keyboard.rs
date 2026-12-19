@@ -22,7 +22,7 @@
 //! installed. Per `pic.rs`'s rule, the handler is installed by
 //! `idt::init` *before* the line is ever unmasked.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use x86_64::instructions::port::Port;
 
 const PS2_DATA: u16 = 0x60; // read: output buffer; write: data to device
@@ -62,6 +62,40 @@ static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static EXT_NEXT: AtomicBool = AtomicBool::new(false);
 static REBOOT_WANTED: AtomicBool = AtomicBool::new(false);
 static POWEROFF_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Scancode ring for the live shell's key reader. The IRQ handler is the
+/// only producer and `pop_scancode` the only consumer, so one key of a fast
+/// make/break pair cannot overwrite the other before the loop runs. Bounded:
+/// a full ring drops the newest byte rather than corrupting the oldest.
+const KEY_RING_LEN: usize = 64;
+static mut KEY_RING: [u8; KEY_RING_LEN] = [0; KEY_RING_LEN];
+static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
+static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+fn push_key_ring(byte: u8) {
+    let head = KEY_HEAD.load(Ordering::Relaxed);
+    let next = (head + 1) % KEY_RING_LEN;
+    if next == KEY_TAIL.load(Ordering::Acquire) {
+        return;
+    }
+    let slot = core::ptr::addr_of_mut!(KEY_RING) as *mut u8;
+    unsafe {
+        slot.add(head).write(byte);
+    }
+    KEY_HEAD.store(next, Ordering::Release);
+}
+
+/// Pops the oldest raw scancode byte the IRQ queued, or `None` when empty.
+pub fn pop_scancode() -> Option<u8> {
+    let tail = KEY_TAIL.load(Ordering::Relaxed);
+    if tail == KEY_HEAD.load(Ordering::Acquire) {
+        return None;
+    }
+    let slot = core::ptr::addr_of!(KEY_RING) as *const u8;
+    let byte = unsafe { slot.add(tail).read() };
+    KEY_TAIL.store((tail + 1) % KEY_RING_LEN, Ordering::Release);
+    Some(byte)
+}
 
 /// Takes and clears a Ctrl+Alt+Del request seen by the keyboard IRQ.
 pub fn take_reboot_request() -> bool {
@@ -201,6 +235,7 @@ pub fn handle() {
                 }
             }
             LAST_SCANCODE.store(scancode as u64, Ordering::Relaxed);
+            push_key_ring(scancode);
             crate::experimental::input::push_keyboard_byte(scancode);
         }
     }

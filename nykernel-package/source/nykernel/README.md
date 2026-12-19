@@ -270,13 +270,16 @@ different category of progress than everything else in this table.
 
 ## Live session: what it saves, and its keys
 
-The live session runs from a read-only disc and has no writable filesystem.
-Nothing you do in the session is saved. A plugged-in USB stick is not a save
-location. Each boot starts from the same clean state.
+The live session runs from a read-only disc. It has a writable in-memory
+filesystem, so files saved during a boot can be read back during that boot,
+but nothing is written to a disc or a USB stick and each boot starts empty.
 
 The shell reads these keys:
 
 * `1..5` switch the platform identity (see below) and repaint the chrome.
+* `F2` opens the file console. Its commands are `save NAME TEXT`,
+  `read NAME`, `list` and `delete NAME`; `Esc` closes the console and the
+  saved files stay in memory until power off.
 * `Ctrl+Alt+Del` reboots the machine through the PCI reset register, with the
   8042 keyboard-controller reset as a fallback.
 * `Ctrl+Alt+P` asks ACPI for soft off (S5). It halts with a serial message when
