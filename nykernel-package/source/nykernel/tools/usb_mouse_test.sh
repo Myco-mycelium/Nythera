@@ -159,25 +159,25 @@ if [[ -z "${SERVICE_TICKS:-}" || "${SERVICE_TICKS:-0}" -eq 0 ]]; then
     exit 1
 fi
 
-# The UHCI leg is the CONTROLLER check: on this host a qemu_test build
-# spends ~25 minutes in the platform cycle before the ring-3 chain even
-# starts, so its end-of-boot shell is asserted by the normal-build run
-# below instead. What this leg proves is that UHCI binds, that the timer
-# tick reaps its reports, and that motion reaches the pointer.
-if [[ "$MODE" == "--uhci" ]]; then
+# The qemu_test builds are the CONTROLLER checks: they exit through
+# isa-debug-exit once the guard proof finishes, so they never start the
+# live shell (the normal build does). What these legs prove is that the
+# controller binds, that the timer tick reaps its reports, and that
+# motion reaches the pointer.
+if [[ "$MODE" != "--normal" ]]; then
     for needle in "experimental scheduler: 7 tasks registered" "service-0x84 gate park self-test"; do
         if ! grep -aq "$needle" "$LOG"; then
             echo "FAIL ($LABEL): the pointer path skipped a proof: '$needle' is missing"
             exit 1
         fi
     done
-    UHCI_MOVES=$(sed -n 's/.*pointer: \([0-9][0-9]*\) motion packet(s) applied over.*//p' <<<"$LINE")
-    if [[ -z "${UHCI_MOVES:-}" || "${UHCI_MOVES:-0}" -eq 0 ]]; then
+    MOVES=$(sed -n 's/.*pointer: \([0-9][0-9]*\) motion packet(s) applied over.*/\1/p' <<<"$LINE")
+    if [[ -z "${MOVES:-}" || "${MOVES:-0}" -eq 0 ]]; then
         echo "FAIL ($LABEL): the mouse was configured but no motion reached the pointer"
         exit 1
     fi
-    echo "PASS ($LABEL): $UHCI_MOVES motion packet(s) reached the pointer; the pointer is served on the timer tick and the proofs still ran."
-    echo "The live shell's keys and clock are asserted by the normal-build run."
+    echo "PASS ($LABEL): $MOVES motion packet(s) reached the pointer; the pointer is served on the timer tick and the proofs still ran."
+    echo "The live shell's keys and clock are asserted by the --normal run."
     exit 0
 fi
 
