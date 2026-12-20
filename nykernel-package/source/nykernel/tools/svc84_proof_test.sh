@@ -77,8 +77,10 @@ elif [[ -n "${1:-}" ]]; then
 fi
 
 WORK=target/svc84-proof
-rm -rf "$WORK"
-mkdir -p "$WORK/boot/grub"
+if [[ -z "$REPLAY" ]]; then
+    rm -rf "$WORK"
+    mkdir -p "$WORK/boot/grub"
+fi
 
 FAILS=0
 ok()  { echo "  OK: $*"; }
