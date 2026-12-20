@@ -23,6 +23,7 @@
 //! PHASES.md).
 
 use alloc::vec::Vec;
+use crate::identity_window::IDENTITY_WINDOW_BYTES;
 use crate::multiboot::{MemoryRegionType, MultibootInfo};
 
 /// How many ACPI-reclaimable ranges we track. Fixed-size and
@@ -42,6 +43,16 @@ extern "C" {
 }
 
 const LOW_MEMORY_RESERVED: u64 = 0x100000; // below 1MiB: legacy BIOS area
+
+// The window's top is `crate::identity_window::IDENTITY_WINDOW_BYTES` --
+// one definition shared with boot.s, the UEFI stub and the framebuffer
+// driver. A frame at or above it is NOT addressable by the kernel, so
+// handing one out is a write to an unmapped page: exactly what happened
+// on any machine with more than 1GiB of RAM before the bound was
+// enforced, when the bump pointer walked past the then-1GiB mapping and
+// the kernel triple-faulted early in bring-up. Refusing is the honest
+// Phase-1 posture: the kernel uses the RAM it can address and leaves the
+// rest alone.
 
 pub struct BumpFrameAllocator {
     multiboot: MultibootInfo,
@@ -64,12 +75,18 @@ pub struct BumpFrameAllocator {
     /// reclaiming before the tables are read would be wrong.
     acpi_reclaimable: [(u64, u64); MAX_ACPI_RANGES],
     acpi_reclaimable_count: usize,
+    /// The loader's Multiboot2 info structure, as a physical range. It
+    /// is re-read on every `is_frame_usable` call (the memory map lives
+    /// inside it), so handing out a frame that overlaps it corrupts the
+    /// map and starves every allocation after that.
+    boot_info: (u64, u64),
 }
 
 impl BumpFrameAllocator {
     pub fn new(multiboot: MultibootInfo) -> Self {
         let kernel_start = unsafe { &_kernel_start as *const u8 as u64 };
         let kernel_end = unsafe { &_kernel_end as *const u8 as u64 };
+        let boot_info = multiboot.info_range();
         BumpFrameAllocator {
             multiboot,
             next_frame_number: LOW_MEMORY_RESERVED / 4096,
@@ -80,6 +97,7 @@ impl BumpFrameAllocator {
             free_list: Vec::new(),
             acpi_reclaimable: [(0, 0); MAX_ACPI_RANGES],
             acpi_reclaimable_count: 0,
+            boot_info,
         }
     }
 
@@ -104,13 +122,25 @@ impl BumpFrameAllocator {
         self.frames_allocated - self.frames_freed
     }
 
-    /// Total usable frames reported by the memory map (informational --
-    /// used only for the boot-diagnostics print, not allocation logic).
+    /// Total usable frames reported by the memory map AND addressable by
+    /// this kernel: informational, used only for the boot-diagnostics print,
+    /// not allocation logic. A region that crosses the identity window
+    /// contributes only its in-window part, so on a large-RAM machine the
+    /// line reports the RAM the kernel can actually use rather than all the
+    /// `Available` RAM the firmware reported (the frame allocator refuses
+    /// frames at or above `IDENTITY_WINDOW_BYTES` anyway).
     pub fn total_usable_frames(&self) -> u64 {
         let mut total = 0u64;
         self.multiboot.for_each_memory_region(|region| {
             if region.region_type == MemoryRegionType::Available {
-                total += region.length / 4096;
+                let start = region.base_addr.min(IDENTITY_WINDOW_BYTES);
+                let end = region
+                    .base_addr
+                    .saturating_add(region.length)
+                    .min(IDENTITY_WINDOW_BYTES);
+                if end > start {
+                    total += (end - start) / 4096;
+                }
             }
         });
         total
@@ -180,6 +210,14 @@ impl BumpFrameAllocator {
             return false; // overlaps the running kernel image
         }
         let frame_addr = frame_number * 4096;
+        if frame_addr >= IDENTITY_WINDOW_BYTES {
+            return false; // above the identity map: not addressable at all
+        }
+        // The loader's tags: the memory map this very function walks is
+        // inside them. One frame is enough to destroy it.
+        if frame_addr < self.boot_info.1 && frame_addr + 4096 > self.boot_info.0 {
+            return false;
+        }
         if self.acpi_reclaimable[..self.acpi_reclaimable_count]
             .iter()
             .any(|&(base, len)| frame_addr >= base && frame_addr < base + len)

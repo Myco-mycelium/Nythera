@@ -657,6 +657,13 @@ extern "C" fn ring3_b() -> ! {
 
 const TOKEN: &[u8] = b"nyrqis.proof=svc84";
 
+/// Usable kernel-stack pages per proof task. `service84::dispatch` has an
+/// ~8 KiB stack frame in this debug build, and its handlers nest below it,
+/// so the scheduler's default 4-page (16 KiB) task stack overflows into
+/// the guard page on the first ring-3 service call. 16 pages gives the
+/// dispatch-and-handler chain room without changing other tasks' budgets.
+const PROOF_TASK_STACK_PAGES: u64 = 16;
+
 /// The two scancode bytes the proof drives through the REAL hardware
 /// path before entering ring 3 (the INPUT_POLL row's byte source): the
 /// controller is told to place each byte in its own output buffer
@@ -999,17 +1006,19 @@ pub unsafe fn run(frame_allocator: &mut BumpFrameAllocator) -> ! {
     // Each task names its OWN PML4, so the scheduler's `switch_to` loads the
     // right CR3 on every switch -- the two processes do not share tables
     // and cannot see each other's pages.
-    let task_a = crate::experimental::scheduler::spawn_with_cr3(
+    let task_a = crate::experimental::scheduler::spawn_with_cr3_and_stack_pages(
         ring3_a,
         PROOF_PML4.load(Ordering::SeqCst),
         &mut mapper,
         frame_allocator,
+        PROOF_TASK_STACK_PAGES,
     );
-    let task_b = crate::experimental::scheduler::spawn_with_cr3(
+    let task_b = crate::experimental::scheduler::spawn_with_cr3_and_stack_pages(
         ring3_b,
         PEER_PML4.load(Ordering::SeqCst),
         &mut mapper,
         frame_allocator,
+        PROOF_TASK_STACK_PAGES,
     );
 
     // The kernel half of the region REQUEST (`CAP_SHM_MAP`, 0x4f): a

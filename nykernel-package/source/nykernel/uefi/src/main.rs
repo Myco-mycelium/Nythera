@@ -39,10 +39,19 @@ use core::panic::PanicInfo;
 
 use efi::*;
 
-/// 1 GiB: the kernel's Phase-1 identity window. Everything the stub
-/// allocates and everything it hands to the kernel must live inside
-/// it, since the synthesized mapping covers exactly that range.
-pub const IDENTITY_LIMIT: u64 = 0x4000_0000;
+/// The boot identity window and the table sizes derived from it: ONE
+/// definition for both boot paths, compiled here by path from the kernel's
+/// `src/identity_window.rs`. The stub builds the same tables boot.s does
+/// and refuses anything the kernel could not address, so it must read that
+/// value instead of keeping a second copy that can drift. Everything the
+/// stub allocates and hands to the kernel -- page tables, the handoff
+/// page, the memory-map buffer -- must live inside it: firmware hands out
+/// pages from wherever its free pool starts, which on a large-RAM machine
+/// can be above the window.
+#[path = "../../src/identity_window.rs"]
+mod identity_window;
+
+use crate::identity_window::{IDENTITY_TABLE_PAGES, IDENTITY_WINDOW_BYTES};
 
 /// The kernel image, embedded at build time.
 /// The kernel image's expected SHA-256, recorded by build.sh at link
@@ -260,6 +269,12 @@ static MOK_CARRIER: &[u8] = include_bytes!("mok-carrier.der");
 /// must cover MOK-anchored chains too, not only the built-in one.
 static DBX_NEG_MOK_HASH: &[u8] = include_bytes!("dbx-neg-mok-hash.der");
 
+/// The post-switch line, written by the hand-rolled loop in the final asm
+/// block: a call is not usable there, because the firmware stack need not
+/// be inside the identity window the new tables cover.
+const CR3_LINE_LEN: usize = b"[s] cr3 switched; jumping uefi_entry\r\n".len();
+static CR3_LINE: [u8; CR3_LINE_LEN] = *b"[s] cr3 switched; jumping uefi_entry\r\n";
+
 static mut SYSTEM_TABLE: *const SystemTable = core::ptr::null();
 static mut IMAGE_HANDLE: Handle = core::ptr::null_mut();
 
@@ -329,9 +344,21 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *const Syste
 
     // ---- 2. watchdog off, allocations ----
     boot::disarm_watchdog();
-    let pg_phys = boot::alloc_identity_pages(3, "page tables");
+    // Where firmware put THIS stub: its last instructions run from the
+    // image after the CR3 switch, so the identity tables must cover it
+    // even when firmware uses its 5GiB preferred ImageBase.
+    let (stub_base, stub_size) = boot::stub_image_range();
+    boot::conout("nyrqis ubld: stub image base=");
+    boot::conout_hex(stub_base);
+    boot::conout(" size=");
+    boot::conout_hex(stub_size);
+    boot::conout(" window=");
+    boot::conout_hex(IDENTITY_WINDOW_BYTES);
+    boot::conout("\r\n");
+    let table_pages = IDENTITY_TABLE_PAGES + boot::STUB_IMAGE_PD_PAGES;
+    let pg_phys = boot::alloc_identity_pages(table_pages, "page tables");
     let hp_phys = boot::alloc_identity_pages(1, "handoff page");
-    boot::zero_range(pg_phys, 3 * 4096);
+    boot::zero_range(pg_phys, table_pages * 4096);
     boot::zero_range(hp_phys, 4096);
 
     // ---- 3. kernel image ----
@@ -388,7 +415,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *const Syste
     // synthesis -- the delta is machine-checkable from the MBI itself.
     {
         let mut reserved: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
-        reserved.push((pg_phys, pg_phys + 3 * 4096)); // identity PML4/PDP/PD
+        reserved.push((pg_phys, pg_phys + table_pages as u64 * 4096)); // identity PML4/PDPT/PDs (incl. spare)
         reserved.push((hp_phys, hp_phys + 4096)); // handoff page (the MBI)
         reserved.push((map.buf_base, map.buf_base + map.buf_capacity as u64));
         boot::carve_stub_ranges(&mut map, &reserved);
@@ -448,23 +475,35 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *const Syste
     }
 
     // ---- 5. identity tables, exit boot services, switch, jump ----
-    boot::build_identity_tables(pg_phys);
+    boot::build_identity_tables(pg_phys, stub_base, stub_size);
     boot::exit_boot_services(&mut map);
-    unsafe {
-        asm!("mov {p}, %cr3", p = in(reg) pg_phys, options(att_syntax, preserves_flags));
-    }
-    boot::raw_uart_write("[s] cr3 switched; jumping uefi_entry\r\n");
-    // No firmware calls from here: the console is gone by design; the
-    // kernel's own serial driver takes over diagnostics.
+    // One asm block for the last three facts: switch CR3, say so on COM1,
+    // and jump. It writes the line from the stub's own .rdata with a
+    // register loop and touches no stack (options(nostack)): after the
+    // switch only the identity window and the stub image are mapped,
+    // and the firmware stack or heap need not be inside either.
     unsafe {
         asm!(
-            "mov {m}, %rdi",
-            "mov {b}, %rsi",
-            "jmp *{e}",
-            m = in(reg) elf::MB2_BOOTLOADER_MAGIC,
-            b = in(reg) hp_phys,
-            e = in(reg) entry,
-            options(att_syntax, noreturn)
+            "mov %r8, %cr3",
+            "lea {msg}(%rip), %rsi",
+            "mov ${len}, %ecx",
+            "2:",
+            "movzbl (%rsi), %eax",
+            "mov $0x3f8, %edx",
+            "out %al, %dx",
+            "inc %rsi",
+            "dec %ecx",
+            "jnz 2b",
+            "mov ${magic}, %rdi",
+            "mov %r9, %rsi",
+            "jmp *%r10",
+            in("r8") pg_phys,
+            in("r9") hp_phys,
+            in("r10") entry,
+            msg = sym CR3_LINE,
+            len = const CR3_LINE_LEN,
+            magic = const elf::MB2_BOOTLOADER_MAGIC,
+            options(att_syntax, noreturn, nostack)
         );
     }
 }

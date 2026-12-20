@@ -16,9 +16,12 @@
 # What it does, in order:
 #
 #   1. requires a PASS receipt that actually covers the discs and the kernel
-#      build on disk. That receipt is the thing the mutation must NOT inherit;
-#      without one the run would prove nothing, so it refuses and names the
-#      command that earns one.
+#      build on disk AT BOTH RAM SIZES -- all four legs. The gate skips a big
+#      leg when the host cannot give QEMU that much RAM, and a two-leg PASS is
+#      not evidence about four, so a receipt that is missing a leg makes this
+#      tool refuse instead of passing. That receipt is the thing the mutation
+#      must NOT inherit; without one the run would prove nothing, so it refuses
+#      and names the command that earns one.
 #   2. backs up both discs, both recorded digests and the receipt, and restores
 #      them from an EXIT trap as well as on the normal path, so an interrupt
 #      cannot leave a mutant disc or a FAIL receipt in the tree.
@@ -36,18 +39,36 @@
 #      its own integrity line, and a receipt on disk reading verdict FAIL with
 #      the UEFI leg FAIL, NO booted kernel and the mutant's digest -- i.e. a
 #      refusal, not the previous PASS wearing a new timestamp.
-#   5. restores the discs byte-for-byte (cmp, then sha256sum -c), re-runs the
-#      gate, and requires a PASS receipt naming both legs and this kernel.
-#   6. leaves the tree as it found it: a re-earned receipt that is the same
-#      claim as the recorded one (only "generated" differs) is replaced by the
-#      recorded bytes, because a timestamp is not evidence and a dirty tree is
-#      the worse artifact. If the claim genuinely CHANGED, the new receipt is
-#      kept and this check FAILS, saying it has to be committed: the one
-#      outcome it must never produce is "PASS" over a modified dist/.
+#   5. restores the discs byte-for-byte (cmp, then sha256sum -c) and proves the
+#      restore against the recorded digests. The big legs are checked when the
+#      host could run them.
+#   6. then mutates the KERNEL instead of the disc: it rebuilds this tree with
+#      the `mutant_ram_above_window` feature, which arms a fault that fires
+#      only when the guest's memory map names RAM at or above the 4GiB identity
+#      window -- reachable at the big-leg size, unreachable at -m 2048 -- packages BOTH
+#      discs from that kernel, and requires the gate to go RED on the two big
+#      legs while the SAME discs stay green at 2GiB, with a FAIL receipt whose
+#      big legs name no booted kernel and no usable count. Mutation 1 reddens
+#      both UEFI legs at once and so cannot show that a big leg fails for a
+#      reason of its own; this one is the only evidence that the big-guest legs
+#      measure something the small ones do not.
+#   7. re-runs the gate over the restored discs, requires a PASS receipt naming
+#      every leg it ran and this kernel, and leaves the tree as it found it: a
+#      re-earned receipt that is the same claim as the recorded one (only
+#      "generated" differs) is replaced by the recorded bytes, because a
+#      timestamp is not evidence and a dirty tree is the worse artifact. If the
+#      claim genuinely CHANGED, the new receipt is kept and this check FAILS,
+#      saying it has to be committed: the one outcome it must never produce is
+#      "PASS" over a modified dist/.
 #
-# Cost: two real boot runs, so roughly a quarter of an hour (the BIOS leg is
-# bounded at 120 s and the UEFI leg at 300 s, and the mutant rides that
-# timeout). That is the price of not editing a transcript.
+# Cost: three real gate runs of four legs each (BIOS and UEFI at 2GiB and
+# the big-leg size), plus one full kernel build for the size-gated mutant. The BIOS legs
+# answer in under a minute; the mutant UEFI leg in run 1 is the expensive part,
+# because the firmware sits in its shell and the runner waits out the
+# transcript bound (1200 s) before calling it failed -- the price of not
+# editing a transcript. The size-gated mutant dies by triple fault, which QEMU
+# (-no-reboot) turns into an immediate exit, so its legs fail in seconds instead
+# of sitting in a handler's hlt loop.
 #
 # Requires the toolchain the gate itself needs -- qemu-system-x86_64, xorriso,
 # mformat/mcopy/mmd and the OVMF blobs -- on PATH; ./tools/install_boot_tools.sh
@@ -62,14 +83,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-# See tools/win_toolchain.sh: on Windows this supplies QEMU, xorriso, mtools
-# and the ELF/PE binutils dispatchers the gate runs with; on Linux it is not
-# reached. Sourcing it here rather than asking the caller keeps this tool
-# runnable from a plain Windows shell, the same way the gate it drives is.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    # shellcheck disable=SC1091
-    source tools/win_toolchain.sh || exit 1
-fi
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 
 BIOS=dist/nyrqis-live.iso
 BIOS_SHA="$BIOS.sha256"
@@ -80,7 +96,38 @@ RECEIPT=dist/nyrqis-live.boot-receipt.json
 GATE=./tools/check_live_iso.sh
 WORK=target/live-selfcheck
 
+# The big-leg guest size, in MiB: the same one knob the gate reads, so this
+# checker and the gate cannot disagree about what "big" means. The gate runs
+# as a child of this script, so an override here reaches it too. 6144 is the
+# default because the legs only have to cross the kernel's 4GiB identity
+# window (see tools/check_live_iso.sh); the leg names carry the size that ran.
+BIG_RAM_MIB="${NYKERNEL_LIVE_ISO_BIG_RAM_MIB:-6144}"
+[[ "$BIG_RAM_MIB" =~ ^[0-9]+$ ]] || {
+    echo "NYKERNEL_LIVE_ISO_BIG_RAM_MIB must be guest MiB as an integer, got '$BIG_RAM_MIB'" >&2
+    exit 2
+}
+BIG_LEG_BIOS="bios-$BIG_RAM_MIB"
+BIG_LEG_UEFI="uefi-$BIG_RAM_MIB"
+
 FAILS=0
+# Not every big leg this host is asked for can exist: a big guest runs on
+# overcommit and QEMU may refuse
+# to back one at any moment. The gate then records that leg under "skipped"
+# with QEMU's own stderr. An absent leg WITH that record is unknown for lack of
+# RAM; an absent leg WITHOUT it is a gate that dropped evidence. The helpers
+# below keep those apart, and a run that met the first kind says so at the end.
+CAPACITY_SKIPPED=0
+capacity_skip_big() {
+    local receipt_file="$1" leg reason
+    for leg in "$BIG_LEG_UEFI" "$BIG_LEG_BIOS"; do
+        reason="$(receipt skipped "$receipt_file" "$leg" || true)"
+        if [[ -n "$reason" ]]; then
+            printf '%s' "$reason"
+            return 0
+        fi
+    done
+    return 1
+}
 ok()  { echo "  OK: $*"; }
 bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 # A precondition that did not hold is not a check that failed: it means this
@@ -97,6 +144,8 @@ disc_sha() { sha256sum "$1" | cut -d' ' -f1; }
 #   receipt same  <file> <file>          the same CLAIM, i.e. equal without
 #                                        "generated" -- when the sentence was
 #                                        written is not evidence
+#   receipt skipped <file> <leg>         why the gate did not measure that leg
+#                                        (exit 1 when the receipt says nothing)
 receipt() {
     python3 - "$@" <<'PY'
 import json, sys
@@ -105,6 +154,15 @@ def load(path):
     return json.load(open(path, encoding="utf-8"))
 
 try:
+    if sys.argv[1] == "skipped":
+        doc = load(sys.argv[2])
+        for entry in doc.get("skipped") or []:
+            if entry.get("leg") == sys.argv[3]:
+                if not entry.get("reason"):
+                    sys.exit(1)
+                print(entry["reason"])
+                sys.exit(0)
+        sys.exit(1)
     if sys.argv[1] == "same":
         a, b = load(sys.argv[2]), load(sys.argv[3])
         a.pop("generated", None)
@@ -129,21 +187,72 @@ TMP="$(mktemp -d)"
 MUTATED=0
 KEEP_RECEIPT=0
 
-# Put the real disc and its digest back. Called on the normal path and from the
-# trap below: a self-check that can leave a sabotaged disc in dist/ is worse
-# than no self-check.
+# ---- the build outputs a mutant kernel rewrites ---------------------------
+# build.sh writes these on every run: the kernel image, the stub's pinned
+# digest of it, the carrier signed over it and the dbx payloads. They are
+# gitignored build state rather than artifacts, but a mutant copy left behind is
+# a kernel nobody asked for the next time `make_live_iso.sh --no-build` packages
+# one -- so they are backed up before the mutant build and put back afterwards,
+# exactly like the discs. Two of them are TRACKED (the negative carrier and the
+# kernel record it was signed over): leaving those rewritten would dirty the
+# tree this tool promises to leave as it found it.
+GEN_FILES="target/kernel.elf
+uefi/src/kernel.sha256
+uefi/src/carrier.der
+uefi/src/trusted-root.der
+uefi/src/dbx-update-payload.der
+uefi/src/dbx-update-kek.der
+uefi/src/dbx-update-stranger.der
+uefi/src/carrier-neg-attrs.der
+uefi/tools/trust/carrier-neg-attrs.kernel"
+BACKED_GEN=0
+
+backup_generated() {
+    local f
+    mkdir -p "$TMP/gen" || return 1
+    while IFS= read -r f; do
+        [[ -e "$f" ]] || continue
+        mkdir -p "$TMP/gen/$(dirname "$f")" && cp "$f" "$TMP/gen/$f" || return 1
+    done <<< "$GEN_FILES"
+    BACKED_GEN=1
+}
+
+# Put each file back as it was; one that did not exist before the mutant build is
+# removed rather than left as a mutant. Idempotent, so the EXIT trap can run it
+# after the normal path already has.
+restore_generated() {
+    [[ "$BACKED_GEN" -eq 1 ]] || return 0
+    local f
+    while IFS= read -r f; do
+        if [[ -e "$TMP/gen/$f" ]]; then
+            mkdir -p "$(dirname "$f")" && cp "$TMP/gen/$f" "$f" \
+                || { bad "could not restore $f"; return 1; }
+        else
+            rm -f "$f" || { bad "could not remove the mutant $f"; return 1; }
+        fi
+    done <<< "$GEN_FILES"
+    BACKED_GEN=0
+}
+
+# Put the real discs and every digest back. Called on the normal path and from
+# the trap below: a self-check that can leave a sabotaged disc in dist/ is worse
+# than no self-check. Both mutations go through it, which is why it covers both
+# discs and the kernel digest rather than just the UEFI pair.
 restore_discs() {
     [[ "$MUTATED" -eq 1 ]] || return 0
-    if cp "$TMP/uefi.iso" "$UEFI" && cp "$TMP/uefi.iso.sha256" "$UEFI_SHA"; then
+    if cp "$TMP/uefi.iso" "$UEFI" && cp "$TMP/uefi.iso.sha256" "$UEFI_SHA" \
+            && cp "$TMP/bios.iso" "$BIOS" && cp "$TMP/bios.iso.sha256" "$BIOS_SHA" \
+            && cp "$TMP/kernel.sha256" "$KERNEL_SHA_FILE"; then
         MUTATED=0
         return 0
     fi
-    bad "could not put $UEFI and its digest back from $TMP"
+    bad "could not put the discs, their digests or the kernel digest back from $TMP"
     return 1
 }
 
 restore_tree() {
     restore_discs >/dev/null 2>&1 || true
+    restore_generated >/dev/null 2>&1 || true
     [[ "$KEEP_RECEIPT" -eq 1 ]] || cp "$TMP/receipt.json" "$RECEIPT" 2>/dev/null
     rm -rf "$TMP"
 }
@@ -181,20 +290,93 @@ echo "==> the receipt this mutation must not inherit"
 BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 REAL_BIOS_SHA="$(disc_sha "$BIOS")"
 REAL_UEFI_SHA="$(disc_sha "$UEFI")"
+# What target/kernel.elf held when this run started. The mutant kernel must not
+# survive the restore, and the reference is THIS, not the committed digest: the
+# gate tolerates a build that is newer than the packaging, so a tree that is
+# legitimately out of step with dist/ must not fail the restore check.
+PRE_KERNEL_SHA=""
+[[ -s target/kernel.elf ]] && PRE_KERNEL_SHA="$(disc_sha target/kernel.elf)"
+# The identity window's size, read from its one definition (the gate reads the
+# same file, so neither tool carries a second copy of the number).
+identity_window_mib() {
+    local expr
+    expr="$(sed -n 's/.*pub const IDENTITY_WINDOW_BYTES: *u64 *= *\([^;]*\);.*/\1/p' src/identity_window.rs | head -1)"
+    [[ -n "$expr" ]] || return 1
+    python3 -c "print(int($expr) // (1024 * 1024))" 2>/dev/null
+}
+
+# A receipt records only the legs the gate actually ran, and the gate skips an
+# big leg -- printing SKIP -- when this host cannot give QEMU big of guest
+# RAM. This check exists to exercise both discs at both RAM sizes, so a receipt
+# without those legs is a reason to stop, not something to mutate: running on
+# would PASS a check that never saw the case the big legs were added for.
+MISSING_LEGS=""
+for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+    [[ -n "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" ]] || MISSING_LEGS="$MISSING_LEGS $leg"
+done
+if [[ -n "$MISSING_LEGS" ]]; then
+    # WHICH reason matters: a leg the host could not run is a machine limit the
+    # receipt now records under "skipped", while a leg missing with no such
+    # record means the receipt predates the big legs entirely -- telling the
+    # reader to find a bigger machine would be wrong for that one. Quote what
+    # the receipt itself says instead of guessing here.
+    SKIPPED_NOTES=""
+    for leg in $MISSING_LEGS; do
+        REASON="$(receipt skipped "$RECEIPT" "$leg" || true)"
+        if [[ -n "$REASON" ]]; then
+            SKIPPED_NOTES="$SKIPPED_NOTES
+        $leg was SKIPPED when the receipt was minted: $REASON"
+        else
+            SKIPPED_NOTES="$SKIPPED_NOTES
+        $leg is absent and the receipt records no skip: it predates the ${BIG_RAM_MIB}MiB legs, or was minted by another gate"
+        fi
+    done
+    refuse "$RECEIPT does not record$MISSING_LEGS, so it cannot back a four-leg claim:$SKIPPED_NOTES
+        This check must exercise both discs at both RAM sizes, so it cannot report PASS without them.
+        On a machine with ${BIG_RAM_MIB}MiB, earn a four-leg PASS: $GATE --boot --uefi-boot"
+fi
 claim=1
 [[ "$(receipt field "$RECEIPT" verdict || true)" == "PASS" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.bios.iso_sha256 || true)" == "$REAL_BIOS_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.uefi.iso_sha256 || true)" == "$REAL_UEFI_SHA" ]] || claim=0
 [[ "$(receipt field "$RECEIPT" legs.uefi.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
-[[ "$claim" -eq 1 ]] || refuse "$RECEIPT is not a PASS covering the discs and kernel on disk -- there is no verdict for a failed boot to inherit, so this run would prove nothing.
+[[ "$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.iso_sha256 || true)" == "$REAL_BIOS_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.iso_sha256 || true)" == "$REAL_UEFI_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
+[[ "$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.booted_kernel_sha256 || true)" == "$BUILD_SHA" ]] || claim=0
+# And the memory each leg's kernel counted, because a leg that booted without
+# saying what it saw is not evidence about the frame count: every leg needs a
+# usable figure inside the identity window, and the big BIOS leg must record
+# more usable RAM than the 2GiB one -- otherwise the bigger guest bought the
+# kernel nothing and the extra leg is decoration.
+WINDOW_MIB="$(identity_window_mib || true)"
+for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+    LEG_USABLE="$(receipt field "$RECEIPT" "legs.$leg.usable_mib" || true)"
+    if [[ -z "$LEG_USABLE" ]]; then
+        claim=0
+    elif [[ -n "$WINDOW_MIB" && "$LEG_USABLE" -gt "$WINDOW_MIB" ]]; then
+        claim=0
+    fi
+done
+CLAIM_BIOS_USE="$(receipt field "$RECEIPT" legs.bios.usable_mib || true)"
+CLAIM_BIOS8_USE="$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.usable_mib || true)"
+[[ -n "$CLAIM_BIOS_USE" && -n "$CLAIM_BIOS8_USE" && "$CLAIM_BIOS8_USE" -gt "$CLAIM_BIOS_USE" ]] || claim=0
+[[ "$claim" -eq 1 ]] || refuse "$RECEIPT is not a PASS covering the discs, the kernel and the memory each leg counted on disk -- there is no verdict for a failed boot to inherit, so this run would prove nothing.
         earn one first: $GATE --boot --uefi-boot"
-ok "a PASS receipt covers these discs and kernel $BUILD_SHA -- that is the claim a failed boot must replace, not reuse"
+ok "a PASS receipt covers both discs at 2GiB and ${BIG_RAM_MIB}MiB, kernel $BUILD_SHA, and the usable memory each leg counted ($CLAIM_BIOS_USE MiB at 2GiB, $CLAIM_BIOS8_USE MiB at ${BIG_RAM_MIB}MiB) -- that is the claim a failed boot must replace, not reuse"
 
 # ---- backup, then mutate ONE leg -----------------------------------------
-cp "$BIOS" "$TMP/bios.iso" && cp "$UEFI" "$TMP/uefi.iso" \
-    && cp "$UEFI_SHA" "$TMP/uefi.iso.sha256" && cp "$RECEIPT" "$TMP/receipt.json" \
-    || refuse "could not back up the discs, the digest and the receipt into $TMP"
+# Both discs, all three digests (each ISO's, and the kernel's) and the receipt,
+# because the second mutation repacks BOTH discs and re-records the kernel
+# digest: a backup that covered only the UEFI pair would leave a mutant BIOS
+# disc in dist/.
+cp "$BIOS" "$TMP/bios.iso" && cp "$BIOS_SHA" "$TMP/bios.iso.sha256" \
+    && cp "$UEFI" "$TMP/uefi.iso" && cp "$UEFI_SHA" "$TMP/uefi.iso.sha256" \
+    && cp "$KERNEL_SHA_FILE" "$TMP/kernel.sha256" && cp "$RECEIPT" "$TMP/receipt.json" \
+    || refuse "could not back up the discs, their digests, the kernel digest and the receipt into $TMP"
+backup_generated \
+    || refuse "could not back up the build outputs the mutant kernel rewrites into $TMP/gen"
 
 # The El Torito layout this mutation must reproduce: same EFI image path, same
 # platform, bootable, non-emulated. Size and LBA are expected to differ (the
@@ -224,7 +406,9 @@ mkdir -p "${ESP%/*}" || refuse "could not create ${ESP%/*}"
 # 4 MiB of FAT -- the floor make_live_iso.sh uses -- holds one file, and the
 # stub is 1 MiB of random bytes rather than a real PE, so the firmware finds an
 # image it refuses to execute and falls through to its shell.
-mformat -i "$ESP" -C -T 8192 >/dev/null 2>&1 || refuse "mformat could not create $ESP"
+# -T 6144 is the ESP's size in MiB, not the guest's RAM: unrelated to
+# BIG_RAM_MIB above and deliberately left as a literal.
+mformat -i "$ESP" -C -T 6144 >/dev/null 2>&1 || refuse "mformat could not create $ESP"
 mmd -i "$ESP" ::EFI ::EFI/BOOT >/dev/null 2>&1 || refuse "mmd could not create ::EFI/BOOT"
 head -c 1M /dev/urandom > "$WORK/BOOTX64.EFI" || refuse "could not write a random stub"
 mcopy -i "$ESP" "$WORK/BOOTX64.EFI" ::EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1 \
@@ -296,7 +480,7 @@ else
     bad "the gate failed without naming the UEFI boot verdict"
     grep -E "^  FAIL" "$LOG1" | head -4 | sed 's/^/        /'
 fi
-if grep -qF "the stub's transcript names no kernel digest" "$LOG1"; then
+if grep -qE "the stub's transcript at -m (2048|$BIG_RAM_MIB) names no kernel digest" "$LOG1"; then
     ok "and said the boot cannot be tied to a kernel -- no booted digest to record"
 else
     bad "the gate did not say the failed boot names no kernel digest"
@@ -351,6 +535,31 @@ else
     else
         bad "the BIOS leg is recorded '${NEW_BIOS_VERDICT:-absent}' although it booted"
     fi
+    # The gate now also boots at big; those legs are part of the same claim, so
+    # the FAIL receipt has to describe them too. On a host that cannot give QEMU
+    # big the gate skips them and says so, and this run cannot check them here.
+    if receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.verdict >/dev/null 2>&1; then
+        if [[ "$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.verdict)" == "FAIL" ]]; then
+            ok "the ${BIG_RAM_MIB}MiB UEFI leg is recorded FAIL as well"
+        else
+            bad "the ${BIG_RAM_MIB}MiB UEFI leg is recorded '$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.verdict)' after it failed to boot"
+        fi
+        if [[ -z "$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.booted_kernel_sha256 || true)" ]]; then
+            ok "and it names no booted kernel either"
+        else
+            bad "the ${BIG_RAM_MIB}MiB UEFI FAIL leg still names a booted kernel"
+        fi
+    elif CAPACITY_REASON="$(capacity_skip_big "$RECEIPT")"; then
+        CAPACITY_SKIPPED=1
+        ok "the gate skipped a ${BIG_RAM_MIB}MiB leg here and recorded QEMU's reason -- unknown for lack of RAM, not passed: $CAPACITY_REASON"
+    else
+        bad "the FAIL receipt has no ${BIG_RAM_MIB}MiB UEFI leg and records no skip reason: the leg vanished without a word"
+    fi
+    if [[ "$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.verdict || true)" == "PASS" ]]; then
+        ok "and the ${BIG_RAM_MIB}MiB BIOS leg is PASS -- the ${BIG_RAM_MIB}MiB failure is confined to the UEFI disc"
+    elif receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.verdict >/dev/null 2>&1; then
+        bad "the ${BIG_RAM_MIB}MiB BIOS leg is recorded '$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.verdict)' although it booted"
+    fi
 fi
 
 # ---- restore, and PROVE the restore --------------------------------------
@@ -369,9 +578,180 @@ else
     bad "a restored disc does not match its recorded digest"
 fi
 
+# ---- mutation 2: a kernel that fails only the BIG guest -------------------
+echo
+echo "==> mutation 2: a kernel that fails a guest whose map has RAM above the window"
+# Mutation 1 can only fail an instance of a disc, so it reddens both UEFI legs
+# at once. What it cannot show is that a big leg can fail for a reason of its
+# own -- the case those legs were added for, RAM the boot page tables never map.
+# This mutation is gated on the GUEST'S SIZE instead: the tree is rebuilt with
+# one feature that arms a fault when the memory map names RAM at or above the
+# 4GiB identity window, so the same disc boots at -m 2048 and dies at the big-leg size.
+MUTANT_BUILD_LOG="$WORK/build-mutant.log"
+MUTANT_BUILD_OK=0
+if NYKERNEL_STRIP_DEBUG=1 NYKERNEL_EXTRA_FEATURES=mutant_ram_above_window \
+        ./build.sh > "$MUTANT_BUILD_LOG" 2>&1; then
+    MUTANT_BUILD_OK=1
+    ok "rebuilt this tree with mutant_ram_above_window armed (real sources, one feature)"
+else
+    bad "the mutant kernel build failed -- see $MUTANT_BUILD_LOG"
+    tail -12 "$MUTANT_BUILD_LOG" | sed 's/^/        /'
+fi
+MUTANT_KERNEL_SHA=""
+[[ -s target/kernel.elf ]] && MUTANT_KERNEL_SHA="$(disc_sha target/kernel.elf)"
+MUTANT_ARMED=0
+if [[ "$MUTANT_BUILD_OK" -eq 1 && -n "$MUTANT_KERNEL_SHA" && "$MUTANT_KERNEL_SHA" != "$BUILD_SHA" ]]; then
+    ok "the mutant kernel is a different build from the recorded one ($MUTANT_KERNEL_SHA)"
+    MUTANT_ARMED=1
+elif [[ "$MUTANT_BUILD_OK" -eq 1 ]]; then
+    bad "the mutant kernel is byte-identical to the recorded build -- the feature changed nothing, so this mutation would prove nothing"
+fi
+if [[ "$MUTANT_ARMED" -eq 1 ]]; then
+    # make_live_iso.sh rewrites both discs, their digests and the kernel digest,
+    # so the restore is armed BEFORE it runs: a failure halfway through the
+    # repack must not leave a mutant BIOS disc beside a real UEFI one.
+    MUTATED=1
+    # make_live_iso.sh refuses a mutant kernel outright, because a disc packaged
+    # from one kills a real big machine. This tool is the one caller allowed to
+    # package it: MUTATED (set just above) arms the restore of both discs, their
+    # recorded digests and the kernel digest from the EXIT trap, so the mutant
+    # disc exists only inside this run and dist/ comes back byte-identical.
+    if NYKERNEL_PACK_MUTANT=1 ./tools/make_live_iso.sh --no-build > "$WORK/make-mutant.log" 2>&1; then
+        ok "packaged both discs from the mutant kernel"
+    else
+        bad "make_live_iso.sh --no-build failed on the mutant kernel -- see $WORK/make-mutant.log"
+        tail -12 "$WORK/make-mutant.log" | sed 's/^/        /'
+        MUTANT_ARMED=0
+    fi
+fi
+if [[ "$MUTANT_ARMED" -eq 1 ]]; then
+    if [[ "$(tr -d '\n\r' < "$KERNEL_SHA_FILE")" == "$MUTANT_KERNEL_SHA" ]]; then
+        ok "and recorded it as the build both discs come from, so the discs and the claim agree"
+    else
+        bad "$KERNEL_SHA_FILE does not name the mutant kernel: the run below would fail as a stale claim, not as a size-gated one"
+        MUTANT_ARMED=0
+    fi
+fi
+
+if [[ "$MUTANT_ARMED" -eq 1 ]]; then
+    echo "==> run 2: the discs must boot at 2GiB and go RED at ${BIG_RAM_MIB}MiB"
+    LOG3="$WORK/check-live-mutant-ram.log"
+    "$GATE" --boot --uefi-boot > "$LOG3" 2>&1
+    S3=$?
+    if [[ "$S3" -eq 0 ]]; then
+        bad "the gate PASSED a kernel that dies in every ${BIG_RAM_MIB}MiB guest -- its ${BIG_RAM_MIB}MiB legs do not depend on the boot verdict"
+        tail -12 "$LOG3" | sed 's/^/        /'
+    else
+        ok "the gate exited $S3 on a kernel that dies in a ${BIG_RAM_MIB}MiB guest"
+    fi
+    # The failure has to be SIZED. The same discs and the same kernel boot at
+    # 2GiB, so a red big leg is evidence about the guest and not about the disc
+    # -- which is exactly what mutation 1 cannot show.
+    if grep -qF "binds framebuffer + ps2-aux and verifies the display (-m 2048)" "$LOG3"; then
+        ok "the 2GiB BIOS leg is green on the mutant disc"
+    else
+        bad "the mutant kernel did not boot the BIOS disc at 2GiB either, so nothing here is about the big guest"
+    fi
+    if grep -qF "shell rendered and verified (-m 2048)" "$LOG3"; then
+        ok "and the 2GiB UEFI leg is green on it too"
+    else
+        bad "the mutant kernel did not boot the UEFI disc at 2GiB either"
+    fi
+    if grep -qF "did not reach the kernel's device-mode/autoload verdict at -m $BIG_RAM_MIB" "$LOG3"; then
+        ok "the ${BIG_RAM_MIB}MiB BIOS leg went RED"
+    else
+        bad "the ${BIG_RAM_MIB}MiB BIOS leg did not go red on a kernel that cannot survive that guest"
+    fi
+    if grep -qF "the UEFI disc did not reach the stub+display verdict at -m $BIG_RAM_MIB" "$LOG3"; then
+        ok "and the ${BIG_RAM_MIB}MiB UEFI leg went RED"
+    else
+        bad "the ${BIG_RAM_MIB}MiB UEFI leg did not go red"
+    fi
+    # Name WHY they went red. A leg that failed for a toolchain reason would also
+    # exit non-zero and would say nothing about the size gate.
+    for leg_log in "target/live-iso-check-$BIG_RAM_MIB.log" "target/live-uefi-check-$BIG_RAM_MIB.log"; do
+        if grep -qF "MUTANT: memory map names RAM at or above the identity window" "$leg_log"; then
+            ok "$(basename "$leg_log") carries the kernel's own mutant line -- that fault is why the leg died"
+        else
+            bad "$leg_log does not carry the armed fault's line, so the ${BIG_RAM_MIB}MiB leg failed for some other reason"
+        fi
+    done
+    if grep -qF "MUTANT:" target/live-iso-check-2048.log target/live-uefi-check-2048.log; then
+        bad "a 2GiB transcript carries the mutant line, so the fault is not gated on the guest's size"
+    else
+        ok "and no 2GiB transcript carries it: the fault fires only when the map has RAM above the window"
+    fi
+
+    echo "==> the receipt minted by the size-gated failure"
+    if [[ "$(receipt field "$RECEIPT" verdict || true)" == "FAIL" ]]; then
+        ok "the receipt reads verdict FAIL"
+    else
+        bad "the receipt reads verdict '$(receipt field "$RECEIPT" verdict || true)' after the ${BIG_RAM_MIB}MiB legs failed"
+    fi
+    for leg in bios uefi; do
+        if [[ "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" == "PASS" ]]; then
+            ok "leg $leg is PASS -- a red ${BIG_RAM_MIB}MiB leg did not take the 2GiB verdict with it"
+        else
+            bad "leg $leg is recorded '$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)' although it booted"
+        fi
+    done
+    for leg in "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+        if [[ "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" == "FAIL" ]]; then
+            ok "leg $leg is recorded FAIL"
+        else
+            bad "leg $leg is recorded '$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)' after failing"
+        fi
+        if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.booted_kernel_sha256" || true)" ]]; then
+            ok "and it names no booted kernel"
+        else
+            bad "the FAIL leg $leg still names a booted kernel -- the receipt credits a boot that never reached a verdict"
+        fi
+        if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.usable_mib" || true)" ]]; then
+            ok "and no usable-memory figure either"
+        else
+            bad "the FAIL leg $leg records a usable-memory figure"
+        fi
+        # The map fact is the same rule: the mutant prints its line before it
+        # dies, so a figure here would credit a guest the leg never measured.
+        if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.ram_above_window_mib" || true)" ]]; then
+            ok "and no RAM-above-the-window figure either -- the leg never measured that guest"
+        else
+            bad "the FAIL leg $leg records a RAM-above-the-window figure"
+        fi
+    done
+    cp "$RECEIPT" "$WORK/receipt-mutant-ram.json"
+
+    echo "==> restore the real discs and the build the tree started with"
+    restore_discs || bad "the restore reported a failure above"
+    restore_generated || bad "the build outputs could not be put back"
+    if cmp -s "$TMP/bios.iso" "$BIOS" && cmp -s "$TMP/uefi.iso" "$UEFI"; then
+        ok "both discs are byte-for-byte what they were before the mutant kernel"
+    else
+        bad "a disc does not match its backup after the restore"
+    fi
+    if ( cd dist && sha256sum -c nyrqis-live.iso.sha256 >/dev/null 2>&1 \
+            && sha256sum -c nyrqis-live-uefi.iso.sha256 >/dev/null 2>&1 ); then
+        ok "and both match their recorded digests again"
+    else
+        bad "a restored disc does not match its recorded digest"
+    fi
+    if [[ "$(tr -d '\n\r' < "$KERNEL_SHA_FILE")" == "$BUILD_SHA" ]]; then
+        ok "the recorded kernel digest is the build it was ($BUILD_SHA)"
+    else
+        bad "$KERNEL_SHA_FILE does not name $BUILD_SHA after the restore"
+    fi
+    if [[ -e "$TMP/gen/target/kernel.elf" ]]; then
+        if [[ "$(disc_sha target/kernel.elf)" == "$PRE_KERNEL_SHA" ]]; then
+            ok "and target/kernel.elf is the build this run started with ($PRE_KERNEL_SHA) -- not the mutant a later --no-build packaging would ship"
+        else
+            bad "target/kernel.elf is not the build this run started with after the restore"
+        fi
+    fi
+fi
+
 # ---- re-earn the PASS ----------------------------------------------------
 echo
-echo "==> run 2: the restored discs must earn a fresh PASS"
+echo "==> run 3: the restored discs must earn a fresh PASS"
 LOG2="$WORK/check-live-reearned.log"
 "$GATE" --boot --uefi-boot > "$LOG2" 2>&1
 S2=$?
@@ -384,10 +764,58 @@ fi
 RE_VERDICT="$(receipt field "$RECEIPT" verdict || true)"
 RE_BIOS="$(receipt field "$RECEIPT" legs.bios.booted_kernel_sha256 || true)"
 RE_UEFI="$(receipt field "$RECEIPT" legs.uefi.booted_kernel_sha256 || true)"
+RE_BIOS8="$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.booted_kernel_sha256 || true)"
+RE_UEFI8="$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.booted_kernel_sha256 || true)"
 if [[ "$RE_VERDICT" == "PASS" && "$RE_BIOS" == "$BUILD_SHA" && "$RE_UEFI" == "$BUILD_SHA" ]]; then
     ok "the minted receipt is a PASS and both legs name kernel $BUILD_SHA"
 else
     bad "the re-earned receipt is not a PASS over this kernel (verdict ${RE_VERDICT:-unreadable}, bios ${RE_BIOS:-none}, uefi ${RE_UEFI:-none})"
+fi
+# Absent big legs mean the host skipped them (the gate says SKIP and leaves the
+# claim at 2GiB); present ones have to name the same kernel as the rest.
+if [[ -n "$RE_BIOS8$RE_UEFI8" ]]; then
+    if [[ "$RE_BIOS8" == "$BUILD_SHA" || -z "$RE_BIOS8" ]] && [[ "$RE_UEFI8" == "$BUILD_SHA" || -z "$RE_UEFI8" ]]; then
+        ok "and every ${BIG_RAM_MIB}MiB leg it ran names the same kernel ($BUILD_SHA)"
+    else
+        bad "a ${BIG_RAM_MIB}MiB leg names a different kernel ($BIG_LEG_BIOS ${RE_BIOS8:-none}, $BIG_LEG_UEFI ${RE_UEFI8:-none})"
+    fi
+elif CAPACITY_REASON="$(capacity_skip_big "$RECEIPT")"; then
+    CAPACITY_SKIPPED=1
+    ok "the gate measured no ${BIG_RAM_MIB}MiB leg on this host and recorded QEMU's reason -- unknown for lack of RAM, not passed: $CAPACITY_REASON"
+else
+    bad "the re-earned receipt has no ${BIG_RAM_MIB}MiB leg and records no skip reason: the leg vanished without a word"
+fi
+RE_BIOS_USE="$(receipt field "$RECEIPT" legs.bios.usable_mib || true)"
+RE_BIOS8_USE="$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.usable_mib || true)"
+if [[ -n "$RE_BIOS_USE" && -n "$RE_BIOS8_USE" && -n "$WINDOW_MIB" \
+      && "$RE_BIOS8_USE" -gt "$RE_BIOS_USE" && "$RE_BIOS8_USE" -le "$WINDOW_MIB" ]]; then
+    ok "and the ${BIG_RAM_MIB}MiB BIOS leg counted $RE_BIOS8_USE MiB usable against $RE_BIOS_USE MiB at 2GiB, inside the ${WINDOW_MIB} MiB identity window"
+elif CAPACITY_REASON="$(capacity_skip_big "$RECEIPT")"; then
+    CAPACITY_SKIPPED=1
+    ok "the ${BIG_RAM_MIB}MiB usable comparison is unknown here for lack of RAM, not passed: $CAPACITY_REASON"
+else
+    bad "the re-earned receipt's usable figures are missing or out of order (2GiB ${RE_BIOS_USE:-none}, ${BIG_RAM_MIB}MiB ${RE_BIOS8_USE:-none}, window ${WINDOW_MIB:-unknown})"
+fi
+# The usable count alone cannot show a big guest: the UEFI big leg counts 2033
+# MiB against 2025 at 2GiB. The map fact is what proves the extra RAM reached the
+# kernel, so a PASS receipt has to carry it -- a region on both big legs, and a
+# measured "none" (0) on both 2GiB legs.
+RE_BIOS_ABOVE="$(receipt field "$RECEIPT" legs.bios.ram_above_window_mib || true)"
+RE_BIOS8_ABOVE="$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.ram_above_window_mib || true)"
+RE_UEFI_ABOVE="$(receipt field "$RECEIPT" legs.uefi.ram_above_window_mib || true)"
+RE_UEFI8_ABOVE="$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.ram_above_window_mib || true)"
+if [[ -n "$RE_BIOS8_ABOVE" && -n "$RE_UEFI8_ABOVE" && "$RE_BIOS8_ABOVE" -gt 0 && "$RE_UEFI8_ABOVE" -gt 0 ]]; then
+    ok "and both ${BIG_RAM_MIB}MiB legs record RAM above the identity window ($RE_BIOS8_ABOVE MiB BIOS, $RE_UEFI8_ABOVE MiB UEFI) -- the big guests really were big"
+elif CAPACITY_REASON="$(capacity_skip_big "$RECEIPT")"; then
+    CAPACITY_SKIPPED=1
+    ok "the above-the-window map fact is unknown here for lack of RAM, not passed: $CAPACITY_REASON"
+else
+    bad "a ${BIG_RAM_MIB}MiB leg records no RAM above the identity window ($BIG_LEG_BIOS ${RE_BIOS8_ABOVE:-none}, $BIG_LEG_UEFI ${RE_UEFI8_ABOVE:-none}): its PASS is not evidence about a bigger guest"
+fi
+if [[ "$RE_BIOS_ABOVE" == "0" && "$RE_UEFI_ABOVE" == "0" ]]; then
+    ok "and both 2GiB legs record a measured none (0 MiB), so the pair brackets the window"
+else
+    bad "a 2GiB leg does not record a measured absence above the window (bios ${RE_BIOS_ABOVE:-none}, uefi ${RE_UEFI_ABOVE:-none})"
 fi
 if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"
@@ -417,5 +845,9 @@ echo
 if [[ "$FAILS" -ne 0 ]]; then
     echo "FAIL: $FAILS live-ISO self-check(s) did not hold -- the gate can pass an unbootable disc or inherit a stale claim"
     exit 1
+fi
+if [[ "$CAPACITY_SKIPPED" -eq 1 ]]; then
+    echo "PASS (capacity-limited): a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs re-earned PASS and dist/ is clean. At least one ${BIG_RAM_MIB}MiB leg was SKIPPED because this host could not back the guest (QEMU's own words are quoted above), so this run does NOT claim four legs."
+    exit 0
 fi
 echo "PASS: a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs re-earned PASS and dist/ is clean"

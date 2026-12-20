@@ -82,6 +82,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
+
 # OVMF_CODE_OVERRIDE runs the SAME assertions against a different
 # firmware build -- the cross-build measurement ADR-0029's Implementation
 # Note asks for. The image's sha256 goes into the transcript, so a verdict

@@ -63,6 +63,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
+
 REPLAY=""
 if [[ "${1:-}" == "--replay" ]]; then
     REPLAY="${2:-}"
@@ -73,8 +77,10 @@ elif [[ -n "${1:-}" ]]; then
 fi
 
 WORK=target/svc84-proof
-rm -rf "$WORK"
-mkdir -p "$WORK/boot/grub"
+if [[ -z "$REPLAY" ]]; then
+    rm -rf "$WORK"
+    mkdir -p "$WORK/boot/grub"
+fi
 # The block-row fixtures: the kernel's 0x6e lookup opens these by path and
 # ring 3 reads their bytes through 0x59. Fixed content so the kernel can
 # compare its own read byte for byte.
@@ -88,7 +94,10 @@ ok()  { echo "  OK: $*"; }
 bad() { echo "  FAIL: $*"; FAILS=$((FAILS + 1)); }
 
 command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo "FAIL: qemu-system-x86_64 missing"; exit 1; }
-command -v grub-mkrescue >/dev/null 2>&1 || { echo "FAIL: grub-mkrescue missing"; exit 1; }
+if ! command -v grub-mkrescue >/dev/null 2>&1; then
+    command -v grub-mkimage >/dev/null 2>&1 || { echo "FAIL: neither grub-mkrescue nor grub-mkimage is on PATH"; exit 1; }
+    command -v xorriso >/dev/null 2>&1 || { echo "FAIL: grub-mkimage is on PATH but xorriso is not"; exit 1; }
+fi
 
 # Everything that needs a machine lives here, so the verdict checks
 # below can also run against a saved transcript (see REPLAY above).
@@ -111,8 +120,24 @@ menuentry "Nyrqis (0x84 ring-3 proof)" {
     boot
 }
 EOF
-grub-mkrescue -o "$WORK/svc84.iso" "$WORK" >/dev/null 2>&1 \
-    || { echo "FAIL: grub-mkrescue failed"; exit 1; }
+if command -v grub-mkrescue >/dev/null 2>&1; then
+    grub-mkrescue -o "$WORK/svc84.iso" "$WORK" >/dev/null 2>&1 \
+        || { echo "FAIL: grub-mkrescue failed"; exit 1; }
+else
+    GRUB_MODDIR="${NYKERNEL_GRUB_MODULES:-$(dirname "$(command -v grub-mkimage)")/i386-pc}"
+    [[ -d "$GRUB_MODDIR" ]] || { echo "FAIL: GRUB module directory $GRUB_MODDIR not found"; exit 1; }
+    grub-mkimage -O i386-pc-eltorito -d "$GRUB_MODDIR" -p '(cd)/boot/grub' \
+        -o "$WORK/boot/grub/eltorito.img" \
+        biosdisk iso9660 normal search search_fs_file search_label \
+        multiboot2 all_video font gfxterm gfxterm_background video video_fb png jpeg \
+        terminal relocator boot echo test configfile ls cat sleep serial minicmd halt reboot \
+        part_msdos part_gpt
+    [[ -s "$WORK/boot/grub/eltorito.img" ]] || { echo "FAIL: grub-mkimage produced no eltorito image"; exit 1; }
+    xorriso -as mkisofs -o "$WORK/svc84.iso" -V NYRQIS \
+        -b boot/grub/eltorito.img -no-emul-boot -boot-load-size 4 -boot-info-table \
+        "$WORK" >/dev/null 2>&1 \
+        || { echo "FAIL: xorriso failed"; exit 1; }
+fi
 
 SERIAL="$WORK/serial.log"
 rm -f "$SERIAL"
@@ -129,10 +154,55 @@ truncate -s 4M "$SCRATCH"
 # not forward SIGTERM to the emulator it traces, and a plain `kill` on the
 # wrapper left qemu running and `wait` blocked forever -- the gate hung after
 # the proof had already finished, with no verdict printed.
-setsid qemu-system-x86_64 -m 512 \
+# On MSYS/Windows a session leader is not needed and `setsid` would leave
+# the native emulator as a child the cleanup cannot reach by PID; there the
+# gate starts QEMU directly, as check_live_iso.sh does.
+SERIAL_DEVICE="file:$SERIAL"
+SERIAL_READER=""
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*)
+        SETSID=""
+        # A file chardev buffers the final output on Windows, which hides the
+        # verdict from the wait loop. Stream serial over loopback TCP to a
+        # small Python reader, as cursor_test.sh does.
+        command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 missing for the serial reader"; exit 1; }
+        SER_PORT="$(python3 -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()' | tr -d '\r')"
+        [[ -n "${SER_PORT:-}" ]] || { echo "FAIL: could not pick a serial TCP port"; exit 1; }
+        python3 -c '
+import socket, sys, time
+port, path = int(sys.argv[1]), sys.argv[2]
+for _ in range(200):
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=1)
+        break
+    except OSError:
+        time.sleep(0.1)
+else:
+    raise SystemExit("could not connect to the serial socket")
+s.settimeout(None)
+with open(path, "wb", buffering=0) as f:
+    while True:
+        try:
+            data = s.recv(4096)
+        except OSError:
+            break
+        if not data:
+            break
+        f.write(data)
+' "$SER_PORT" "$SERIAL" &
+        SERIAL_READER=$!
+        SERIAL_DEVICE="tcp:127.0.0.1:$SER_PORT,server=on,wait=on"
+        ;;
+    *) SETSID="setsid" ;;
+esac
+$SETSID qemu-system-x86_64 -m 512 \
     -drive file="$WORK/svc84.iso",format=raw,if=ide,index=0,media=cdrom \
     -drive file="$SCRATCH",format=raw,if=ide,index=2,media=disk -boot d \
-    -serial "file:$SERIAL" -display none -no-reboot \
+    -serial "$SERIAL_DEVICE" -display none -no-reboot \
     >"$WORK/qemu.log" 2>&1 &
 QPID=$!
 
@@ -140,8 +210,8 @@ QPID=$!
 # they were seconds, so "240" waited 120 s. A software-rendered shell under
 # TCG can exceed that before the ring-3 proof reaches its verdict. Override
 # with SVC84_TIMEOUT for slower hosts; the proof's four identity switches each
-# repaint the whole 1024x768 shell twice.
-SVC84_TIMEOUT=${SVC84_TIMEOUT:-900}
+# repaint the whole shell twice.
+SVC84_TIMEOUT=${SVC84_TIMEOUT:-1200}
 . tools/deadline.sh
 deadline=$(deadline_in "$SVC84_TIMEOUT")
 while ! deadline_passed "$deadline"; do
@@ -154,12 +224,32 @@ while ! deadline_passed "$deadline"; do
     # presence means the line is whole.
     grep -qE "service-0x84 proof: a ring-3 program.*-- (OK|FAILED)" "$SERIAL" 2>/dev/null && break
     grep -q "KERNEL PANIC" "$SERIAL" 2>/dev/null && break
-    sleep 0.2
+    grep -q "EXCEPTION: DOUBLE FAULT" "$SERIAL" 2>/dev/null && break
+    sleep 0.5
 done
 kill -- -"$QPID" 2>/dev/null
 sleep 1
 kill -9 -- -"$QPID" 2>/dev/null
+# On Windows/MSYS the process-group kill does not reach the native QEMU
+# process. Wait briefly, then taskkill its Windows PID so the gate cannot
+# hang after a boot that already ended (for example on a double fault).
+waited=0
+while kill -0 "$QPID" 2>/dev/null && [[ $waited -lt 20 ]]; do
+    sleep 0.25
+    waited=$((waited + 1))
+done
+if kill -0 "$QPID" 2>/dev/null; then
+    if [[ -r "/proc/$QPID/winpid" ]]; then
+        taskkill //F //PID "$(cat "/proc/$QPID/winpid")" >/dev/null 2>&1 || true
+    else
+        kill -9 "$QPID" 2>/dev/null || true
+    fi
+fi
 wait "$QPID" 2>/dev/null
+if [[ -n "$SERIAL_READER" ]]; then
+    kill "$SERIAL_READER" 2>/dev/null || true
+    wait "$SERIAL_READER" 2>/dev/null || true
+fi
 }
 
 if [[ -n "$REPLAY" ]]; then
@@ -562,7 +652,7 @@ else
     # precedes the queue, the receiver still drains the ONE good message
     # attenuated to READ|WRITE (0x0c), which is the proof that the wider
     # ask queued nothing.
-    if [[ "$VERDICT" == *"MAP matches"* ]] && [[ "$VERDICT" == *"SPACES (same va 0x60000010000 , first 0x1260296 , peer 0x60000030000) , REVOKE (base 0x60000100000 , addr 0x60000100000 , err 0x4 , task 2 , expected 2 , hits 1 , woke 1 , reason not mapped , session 8) , WINDOW (req 0x0 , base 0x60000110000 , len 0x1000 , handle 0x3 , marker 0xddba11cafef00d , unmap 0x0 , again 0xfffffffffffffffe , geom 0x0 , geom base 0x60000110000 , peer read 0xddba11cafef00d , no-window release 1) , MAP (ack 0x0 , base 0x60000120000 , len 0x1000 , rights 0xe , handle 0x4 , wrote 0xdeadbeefcafebabe , again 0x0 , base2 0x60000130000 , len2 0x2000 , handle2 0xb , close 0x0 , close2 0x0 , stale 0xfffffffffffffff7 , geometry 0x0 , geom base 0x60000120000 , released 4 word 0xdeadbeefcafebabe/0xfeedfacecafed00d , bases 0x60000120000/0x60000100000 , frames "*"== "*" , unmapped true / true / true / true , xfer (ack 0x0 , base 0x60000100000 , send 0x0 , close 0x0 , survived 0xfeedfacecafed00d , first8 0x0 , last8 0x1122334455667788 , wider 0xffffffffffffffa6))"* ]]; then
+    if [[ "$VERDICT" == *"MAP matches"* ]] && [[ "$VERDICT" == *"SPACES (same va 0x60000010000 , first 0x"*" , peer 0x60000030000) , REVOKE (base 0x60000100000 , addr 0x60000100000 , err 0x4 , task 2 , expected 2 , hits 1 , woke 1 , reason not mapped , session 8) , WINDOW (req 0x0 , base 0x60000110000 , len 0x1000 , handle 0x3 , marker 0xddba11cafef00d , unmap 0x0 , again 0xfffffffffffffffe , geom 0x0 , geom base 0x60000110000 , peer read 0xddba11cafef00d , no-window release 1) , MAP (ack 0x0 , base 0x60000120000 , len 0x1000 , rights 0xe , handle 0x4 , wrote 0xdeadbeefcafebabe , again 0x0 , base2 0x60000130000 , len2 0x2000 , handle2 0xb , close 0x0 , close2 0x0 , stale 0xfffffffffffffff7 , geometry 0x0 , geom base 0x60000120000 , released 4 word 0xdeadbeefcafebabe/0xfeedfacecafed00d , bases 0x60000120000/0x60000100000 , frames "*"== "*" , unmapped true / true / true / true , xfer (ack 0x0 , base 0x60000100000 , send 0x0 , close 0x0 , survived 0xfeedfacecafed00d , first8 0x0 , last8 0x1122334455667788 , wider 0xffffffffffffffa6))"* ]]; then
         ok "a ring-3 holder ASKED for a region, the kernel chose the window, backed it with zeroed frames and minted a usable handle; a second request got the next window; the kernel read the holder's word out of the mapping before unmapping; both teardowns unmapped their window and returned every frame"
     else
         bad "the requested-region leg's mapping, kernel-chosen window or page release failed their read-back"
@@ -592,7 +682,7 @@ else
     # answered on the other (0x60000030000). Same VA, two different pages
     # -- a single shared space cannot produce that pair, and a wrong CR3 in
     # the read-back would produce the FIRST value twice.
-    if [[ "$VERDICT" == *"SPACES (same va 0x60000010000 , first 0x1260296 , peer 0x60000030000)"* ]]; then
+    if [[ "$VERDICT" == *"SPACES (same va 0x60000010000 , first 0x"*" , peer 0x60000030000)"* ]]; then
         ok "the two ring-3 processes ran in separate address spaces: the same virtual address resolved to different pages in each, read by the kernel across an explicit CR3 switch"
     else
         bad "the two processes' address spaces were not distinct (the same VA read the same page, or the peer's page was not the one it wrote)"

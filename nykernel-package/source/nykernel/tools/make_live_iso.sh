@@ -28,6 +28,16 @@
 # held to the one property this script's own build guarantees: a kernel that
 # still carries `.debug_*` sections is REFUSED (see the check below), because a
 # disc this script produced never ships one.
+#
+# A kernel built with the `mutant_ram_above_window` feature is REFUSED as well
+# (see the check below): that feature arms a fault that kills any guest whose
+# memory map names RAM at or above the identity window -- every 8GiB machine,
+# while a 2GiB boot is untouched -- and it exists only so
+# tools/live_iso_selfcheck.sh can redden the gate's 8GiB legs. A disc packaged
+# from it is a disc that boots everywhere the cheap legs look and dies on a real
+# machine. tools/live_iso_selfcheck.sh sets NYKERNEL_PACK_MUTANT=1 around its
+# own packaging of such a kernel, under the backup that restores dist/ from its
+# EXIT trap; nothing outside that tool should ever need the escape hatch.
 #   ./tools/make_live_iso.sh --bios-only | --uefi-only
 #   ./tools/make_live_iso.sh --out /path/to/name.iso   (renames the BIOS one)
 #
@@ -42,13 +52,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Windows hosts carry no distro GRUB/xorriso/mtools/QEMU and no GCC binutils;
-# tools/win_toolchain.sh puts them (and the ELF/PE binutils dispatchers) on
-# PATH. On Linux this branch is not taken.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    # shellcheck disable=SC1091
-    source tools/win_toolchain.sh || exit 1
-fi
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 
 BUILD=1
 BIOS=1
@@ -145,6 +151,40 @@ else
     exit 1
 fi
 
+# ---- refuse the size-gated mutant -------------------------------------------
+# The feature in src/lib.rs arms a fault when the guest's memory map names RAM
+# at or above the identity window: it fires at -m 8192 and cannot fire at
+# -m 2048, which is what makes it useful to the selfcheck and useless -- worse,
+# dangerous -- as an artifact. On a host that cannot run the 8GiB legs the gate
+# would mint a PASS receipt for a disc that kills a real machine, so the refusal
+# belongs here, at packaging, not only in the gate.
+#
+# The marker is read out of the BINARY rather than from a build stamp on
+# purpose: --no-build packages whatever target/kernel.elf holds, and a stamp can
+# be stale, absent, or left by a different build, while this string is in
+# .rodata of exactly the builds that carry the fault.
+MUTANT_MARKER="MUTANT: memory map names RAM at or above the identity window"
+if grep -aq "$MUTANT_MARKER" target/kernel.elf; then
+    if [[ "${NYKERNEL_PACK_MUTANT:-}" == "1" ]]; then
+        echo "WARNING: target/kernel.elf carries mutant_ram_above_window; packaging it because" >&2
+        echo "         NYKERNEL_PACK_MUTANT=1 is set. These discs are test fixtures that kill an" >&2
+        echo "         8GiB guest on purpose -- restore dist/ before treating them as artifacts." >&2
+    else
+        cat >&2 <<'EOF'
+FAIL: target/kernel.elf was built with the `mutant_ram_above_window` feature, so
+this disc would carry a fault that kills any guest whose memory map names RAM at
+or above the identity window -- every 8GiB machine, while the 2GiB legs would
+still pass. That feature exists only so tools/live_iso_selfcheck.sh can redden
+the gate's 8GiB legs; it must never be packaged into dist/. Rebuild without it,
+then package that kernel:
+    NYKERNEL_STRIP_DEBUG=1 ./build.sh && ./tools/make_live_iso.sh --no-build
+(If you are the selfcheck itself: it packages the mutant under
+NYKERNEL_PACK_MUTANT=1 and restores dist/ from its EXIT trap afterwards.)
+EOF
+        exit 1
+    fi
+fi
+
 KERNEL_SHA="$(sha256sum target/kernel.elf | cut -d' ' -f1)"
 printf '%s\n' "$KERNEL_SHA" > "dist/nyrqis-live.kernel.sha256" 2>/dev/null || {
     mkdir -p dist
@@ -180,6 +220,20 @@ printf 'Nyrqis resolved this nested ISO9660 path one component at a time.\n' > "
 cat > "$WORK/boot/grub/grub.cfg" <<'EOF'
 set timeout=10
 set default=0
+# Ask for the desktop geometry first, but never make it a requirement: some
+# firmware exposes only its native panel mode. The kernel's driver binds both
+# 32bpp and 24bpp, so an `auto` fallback still comes up; without `auto`,
+# GRUB's multiboot2 loader aborts with "no suitable video mode found" instead
+# of booting at the native mode. all_video must be loaded or GRUB has no mode
+# at all.
+insmod all_video
+# The kernel's Multiboot2 header prefers 1280x800 -- the same panel the UEFI
+# leg boots -- so both discs show the boot screen and the shell at one scale.
+# GRUB takes a named mode as an all-or-nothing request: on a machine whose
+# firmware cannot grant it, the entry is refused outright and the screen is
+# black before the kernel has run at all. Name the fallbacks here, in the
+# order the kernel's renderer can use them.
+set gfxpayload=1280x800x32;1024x768x32;800x600x32;640x480x32;auto
 
 # Resolve the disc's own root instead of trusting $root. A loader that reads
 # this grub.cfg from somewhere other than the disc -- chainloading it, mapping

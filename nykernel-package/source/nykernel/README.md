@@ -93,9 +93,12 @@ Without root, `./tools/install_boot_tools.sh` installs QEMU, GRUB, xorriso
 and mtools into a user-space root (proot + an Ubuntu base rootfs) and puts
 shims on `PATH`, so the boot gates run unchanged.
 
-From Windows (Git Bash or MSYS2), `build.sh`, `tools/make_live_iso.sh` and
-`tools/check_live_iso.sh` source `tools/win_toolchain.sh`, which exposes a
-private userspace toolchain under `~/.cache/nyrqis-win-tools` (no admin
+From Windows (Git Bash or MSYS2), every entry point that builds or boots
+sources `tools/boot_env.sh`: a three-line file whose Windows branch sources
+`tools/win_toolchain.sh` and whose Linux path does nothing.
+`tools/check_toolchain_sourcing.sh` fails any script that boots QEMU without
+that line. `tools/win_toolchain.sh` exposes a private userspace toolchain
+under `~/.cache/nyrqis-win-tools` (no admin
 rights): MSYS2 with `mingw-w64-ucrt-x86_64-{binutils,gcc,qemu,mtools}` plus
 `xorriso`, the ELF cross binutils, GRUB's Windows build, and the OVMF blobs
 copied to `uefi/tools/OVMF_{CODE,VARS}_4M.fd`. That script's header lists the
@@ -128,9 +131,9 @@ it does not) -- and names the broken assumption instead of leaving a 127 or a
 hang. All three boot gates run it first (`--quiet`), so a missing requirement
 fails at the top with a sentence rather than in the middle with a 127. A
 missing `grub-mkrescue` is the one case it reports instead of failing: the
-disc gates fall back to `grub-mkimage`, so the environment stays READY and a
-`blocked gates` line names the four gates that build their own test ISO and
-cannot run on that host.
+disc and test-image gates fall back to `grub-mkimage` + `xorriso`, so the
+environment stays READY; only when `xorriso` is also missing does a
+`blocked gates` line name the gates that cannot build their own test ISO.
 
 `build.sh` runs two style gates on every build, so all four boot gates inherit
 them. Both skip cleanly when clippy is absent (install it with `rustup
@@ -264,6 +267,29 @@ an actual first piece of Phase 5 itself (loading Windows' own
 executable format). It's still not Windows *application* compatibility
 (see "What's honestly still missing" below), but it's a genuinely
 different category of progress than everything else in this table.
+
+## Live session: what it saves, and its keys
+
+The live session runs from a read-only disc. It has a writable in-memory
+filesystem, so files saved during a boot can be read back during that boot,
+but nothing is written to a disc or a USB stick and each boot starts empty.
+
+The shell reads these keys:
+
+* `1..5` switch the platform identity (see below) and repaint the chrome.
+* `F2` opens the file console. Its commands are `save NAME TEXT`,
+  `read NAME`, `list` and `delete NAME`; hold `Shift` for capital letters.
+  `Esc` closes the console and the saved files stay in memory until power
+  off.
+* `Ctrl+Alt+Del` reboots the machine through the PCI reset register, with the
+  8042 keyboard-controller reset as a fallback.
+* `Ctrl+Alt+P` asks ACPI for soft off (S5). It halts with a serial message when
+  the firmware names no usable PM1 control block and `\_S5` package.
+
+At shell start it prints one `shell: hardware report` line to the serial port:
+panel size, posture, identity, pointer kind (USB or PS/2), firmware OEM id and
+table id, and whether ACPI poweroff is available. A real-hardware test can
+capture that line from the host serial port; the guest cannot write it to disk.
 
 ## Platform identities
 

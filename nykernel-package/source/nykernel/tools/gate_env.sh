@@ -81,8 +81,12 @@ BLOCKED_GATES=""
 if command -v grub-mkrescue >/dev/null 2>&1; then
     ok "grub-mkrescue: $(grub-mkrescue --version 2>&1 | head -1)"
 elif command -v grub-mkimage >/dev/null 2>&1; then
-    BLOCKED_GATES="cursor_test.sh device_mode_test.sh svc84_proof_test.sh qemu_boot_test.sh"
-    warn "grub-mkrescue is not on PATH (grub-mkimage is: make_live_iso.sh still writes both discs); the gates that assemble their own test ISO are listed as blocked below"
+    if command -v xorriso >/dev/null 2>&1; then
+        ok "grub-mkimage + xorriso: $(grub-mkimage --version 2>&1 | head -1) (the disc and test-image gates fall back to this pair)"
+    else
+        BLOCKED_GATES="cursor_test.sh device_mode_test.sh svc84_proof_test.sh qemu_boot_test.sh qemu_uefi_boot_test.sh usb_mouse_test.sh"
+        warn "grub-mkimage is on PATH but xorriso is not: the gates that assemble their own test ISO are listed as blocked below"
+    fi
 else
     bad "neither grub-mkrescue nor grub-mkimage is on PATH: no ISO can be assembled here, neither the discs nor a test image"
 fi

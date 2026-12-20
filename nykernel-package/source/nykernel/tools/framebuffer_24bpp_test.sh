@@ -10,6 +10,9 @@
 # this gate loudly instead of silently testing 32bpp again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 . tools/deadline.sh
 
 WORK=target/fb24

@@ -23,13 +23,18 @@
 //!   gradient the difference is invisible -- recorded as a known limit.
 //! * The brand is Nyrqis. The mock's name appears nowhere on screen.
 //!
-//! Everything that is state in the mock (open windows, focus, toggles) is a
-//! constant here: the boot frame is the mock's own start state -- notes,
-//! terminal and monitor open on the desktop; the launcher open on tablet, phone
-//! and console. Nothing is faked that the mock draws.
+//! The live shell fills the app surfaces from kernel state (heap, files,
+//! tasks, clock and the notes file) where the kernel is present. The host
+//! renderer keeps the same layout with zeroed preview values.
 
 /// `#shell{--top:34px}` / `[data-mode=phone]{--top:30px}`.
 pub const TOP: i32 = 34;
+
+#[cfg(target_os = "none")]
+use alloc::format;
+#[cfg(target_os = "none")]
+use alloc::string::String;
+
 const TOP_PHONE: i32 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -795,11 +800,212 @@ fn mode_name(posture: Posture) -> &'static [u8] {
     }
 }
 
+/// The top bar's clock text, as the model's atomics: the mock hard-coded
+/// `12:30`, but a live session shows the machine's own time, and the
+/// status group must lay out AROUND it -- the battery moves left when
+/// the text is wider, instead of being painted over.
+static CLOCK_BITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Sets the bar's clock text (up to 8 ASCII bytes: `HH:MM` or
+/// `HH:MM:SS`). Shorter text is space-padded to 8; the status group
+/// trims trailing spaces before measuring.
+pub fn set_clock(text: &[u8]) {
+    let mut bytes = [b' '; 8];
+    for (slot, ch) in bytes.iter_mut().zip(text.iter().take(8)) {
+        *slot = *ch;
+    }
+    let mut bits = 0u64;
+    for (i, ch) in bytes.iter().enumerate() {
+        bits |= (*ch as u64) << (8 * i);
+    }
+    CLOCK_BITS.store(bits, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bar's clock text, trimmed of the padding `set_clock` adds.
+pub fn clock_text() -> alloc::vec::Vec<u8> {
+    let bits = CLOCK_BITS.load(core::sync::atomic::Ordering::Relaxed);
+    if bits == 0 {
+        return b"12:30".to_vec();
+    }
+    let mut out = alloc::vec::Vec::with_capacity(8);
+    for i in 0..8 {
+        let ch = (bits >> (8 * i)) as u8;
+        if ch != b' ' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// The home screen's `#hhead` date line, as three atomics (24 ASCII bytes).
+/// The mock hard-codes `Thursday 21 November`; a live session sets the
+/// machine's own date, and the renderer keeps the mock's text until it does.
+static HOME_DATE: [core::sync::atomic::AtomicU64; 3] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+/// Sets the home screen's date line (up to 24 ASCII bytes, e.g.
+/// `Thursday 21 November`). Shorter text is space-padded; the reader trims
+/// the padding.
+pub fn set_home_date(text: &[u8]) {
+    let mut bytes = [b' '; 24];
+    for (slot, ch) in bytes.iter_mut().zip(text.iter().take(24)) {
+        *slot = *ch;
+    }
+    for (w, word) in HOME_DATE.iter().enumerate() {
+        let mut bits = 0u64;
+        for i in 0..8 {
+            bits |= (bytes[w * 8 + i] as u64) << (8 * i);
+        }
+        word.store(bits, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The home screen's date line, trimmed of the padding `set_home_date` adds.
+/// Empty until a live session sets it.
+pub fn home_date_text() -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(24);
+    for word in HOME_DATE.iter() {
+        let bits = word.load(core::sync::atomic::Ordering::Relaxed);
+        for i in 0..8 {
+            out.push((bits >> (8 * i)) as u8);
+        }
+    }
+    while matches!(out.last(), Some(b' ')) {
+        out.pop();
+    }
+    out
+}
+
+/// The home clock's size in a posture.
+const fn home_clock_px(posture: Posture) -> i32 {
+    match posture {
+        Posture::Console => 64,
+        _ => 40,
+    }
+}
+
+/// Where `home` draws its clock: left edge, top edge and clock size. The live
+/// session saves the pixels under that corner and redraws the minute there,
+/// so a new minute does not need a whole-chrome render.
+pub fn home_clock_rect(posture: Posture, w: i32) -> (i32, i32, i32) {
+    let t = top_h(posture);
+    let console = posture == Posture::Console;
+    let full = console || posture == Posture::Phone;
+    let panel_w = if full { w } else { (w - 44).min(880) };
+    let px = if console { 0 } else { (w - panel_w) / 2 };
+    let gutter = if console { 44 } else { 22 };
+    let py = if console { t } else { t + 22 };
+    (px + gutter, py, home_clock_px(posture))
+}
+
+/// The corner the home clock occupies, as the live session must name it when
+/// it hands the repainted band to the display.
+pub const HOME_BAND_W: i32 = 460;
+
+/// The rows that corner needs: the clock, the date line under it, and a little
+/// clear space. It must stop before the search field, which the phone puts
+/// directly below the date (a taller band erased the field's top edge).
+pub const fn home_band_h(posture: Posture) -> i32 {
+    home_clock_px(posture) + 26
+}
+
+/// Repaints ONLY the home screen's clock and date. The colours are the dark
+/// theme's, which is what every live chrome renders with (an identity
+/// changes the accent, not the text colours).
+fn draw_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u8]) {
+    let k = *theme_colors(Theme::Dark);
+    let (x, y, clock_px) = home_clock_rect(posture, fb.w);
+    atype(fb, x, y, clock, Font::Display700, clock_px, k.fg);
+    atype(fb, x, y + clock_px + 6, date, Font::Body500, 13, k.fg2);
+}
+
+/// The pixels under the home clock, saved just before the clock is drawn. The
+/// array is the tallest band any posture needs (the console's 64px clock).
+static mut HOME_BAND: [u32; (HOME_BAND_W as usize) * (home_band_h(Posture::Console) as usize)] =
+    [0; (HOME_BAND_W as usize) * (home_band_h(Posture::Console) as usize)];
+
+fn home_band() -> *mut u32 {
+    core::ptr::addr_of_mut!(HOME_BAND) as *mut u32
+}
+
+/// Saves the corner the clock is about to be drawn into. `home` calls this
+/// before the clock's own pixels exist, so the copy is pure background.
+fn save_home_band(fb: &Fb, posture: Posture, x: i32, y: i32) {
+    let mut out = home_band();
+    for row in 0..home_band_h(posture) {
+        for col in 0..HOME_BAND_W {
+            let px = fb.peek(x + col, y + row);
+            unsafe {
+                core::ptr::write(out, px);
+                out = out.add(1);
+            }
+        }
+    }
+}
+
+/// Redraws the home screen's clock and date over that saved corner, so the
+/// minute ticks without a whole-chrome render -- that render takes most of a
+/// minute on a slow host and left the clock a minute behind.
+pub fn repaint_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u8]) {
+    let (x, y, _) = home_clock_rect(posture, fb.w);
+    let mut saved = home_band();
+    for row in 0..home_band_h(posture) {
+        for col in 0..HOME_BAND_W {
+            let px = unsafe { core::ptr::read(saved) };
+            fb.poke(x + col, y + row, px);
+            unsafe { saved = saved.add(1) }
+        }
+    }
+    draw_home_clock(fb, posture, clock, date);
+}
+
+/// Height of the top bar for a posture -- the strip a live session must
+/// repaint when only the clock changed.
+pub fn top_bar_height(posture: Posture) -> i32 {
+    top_h(posture)
+}
+
+/// Repaints ONLY the top bar with the current clock text. The bar is a
+/// glass blend over the wallpaper, so the caller MUST restore the pixels
+/// beneath the bar first (two blends would darken it more every
+/// second); `crate::shell_live` saves exactly that band at session start.
+pub fn repaint_top_bar(
+    fb: &mut Fb,
+    theme: Theme,
+    posture: Posture,
+    accent: Option<u32>,
+) {
+    let mut k = *theme_colors(theme);
+    if let Some(a) = accent {
+        k.accent = a;
+        k.primary = a;
+    }
+    let (w, h) = (fb.w, top_h(posture));
+    // OPAQUE, not another glass blend: the strip is a blend over a
+    // wallpaper whose top row IS `DARK.w0`, so this is the bar's own
+    // colour. Filling it lets a one-per-second clock repaint run
+    // without darkening the bar each time.
+    fb.rect(0, 0, w, h, overlay(DARK.w0, DARK.glass, GLASS_A));
+    fb.rect_a(0, h - 1, w, 1, k.line, LINE_A);
+    top_bar_body(fb, &k, posture, Some(b"Monitor"));
+}
+
 /// `#top` -- glass bar, brand, app name, menus, load wave, chip, battery, clock.
 fn top_bar(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
     let (w, h) = (fb.w, top_h(posture));
     fb.rect_a(0, 0, w, h, k.glass, GLASS_A);
     fb.rect_a(0, h - 1, w, 1, k.line, LINE_A);
+    top_bar_body(fb, k, posture, app);
+}
+
+/// The bar's contents, over a strip that is already painted. Split out
+/// so a live session can repaint the clock without re-blending the glass
+/// underneath it.
+fn top_bar_body(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
+    let (w, h) = (fb.w, top_h(posture));
     let pad = if posture == Posture::Phone { 14 } else { 8 };
     let mut x = pad;
     if posture == Posture::Phone {
@@ -810,9 +1016,10 @@ fn top_bar(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
         let chip_w = atype_w(chip, Font::Mono500, 11) + 12;
         fb.round_a(pad, (h - 16) / 2, chip_w, 16, 5, k.accent, SOFT_A);
         atype(fb, pad + 6, (h - 16) / 2 + 2, chip, Font::Mono500, 11, k.accent);
-        let bat = b"86%";
+        let bat = b"N/A";
         atype(fb, pad + chip_w + 6, by + 5, bat, Font::Body500, 13, k.fg);
-        let clock = b"12:30";
+        let clock_live = clock_text();
+        let clock: &[u8] = &clock_live;
         atype(
             fb,
             pad + chip_w + 6 + atype_w(bat, Font::Body500, 13) + 6,
@@ -864,8 +1071,9 @@ fn top_bar(fb: &mut Fb, k: &Colors, posture: Posture, app: Option<&[u8]>) {
 /// The mock's `#statusBtn`: load wave, mode chip, battery, clock, right-aligned.
 fn status_group(fb: &mut Fb, k: &Colors, posture: Posture, _left: i32, right_edge: i32) {
     let h = top_h(posture);
-    let clock = b"12:30";
-    let bat = b"86%";
+    let clock_live = clock_text();
+    let clock: &[u8] = &clock_live;
+    let bat = b"N/A";
     let chip = mode_name(posture);
     let chip_w = atype_w(chip, Font::Mono500, 11) + 12;
     let clock_w = atype_w(clock, Font::Body500, 13);
@@ -874,23 +1082,8 @@ fn status_group(fb: &mut Fb, k: &Colors, posture: Posture, _left: i32, right_edg
     let clock_x = right - clock_w;
     let bat_x = clock_x - 6 - bat_w;
     let chip_x = bat_x - 6 - chip_w;
-    let wave_w = if posture == Posture::Phone { 0 } else { 56 };
-    let wave_x = chip_x - 6 - wave_w;
-
-    if wave_w > 0 {
-        // #loadwave: a 2.5px accent polyline of the scheduler's recent load
-        let pts = [18u32, 22, 20, 30, 26, 34, 24, 40, 30, 44, 28, 50, 34, 46];
-        let wy = (h - 18) / 2;
-        let mut prev: Option<(i32, i32)> = None;
-        for (i, v) in pts.iter().enumerate() {
-            let px = wave_x + i as i32 * wave_w / (pts.len() as i32 - 1);
-            let py = wy + 18 - 2 - (v * 14 / 60) as i32;
-            if let Some((ax, ay)) = prev {
-                fb.stroke_line(ax, ay, px, py, k.accent);
-            }
-            prev = Some((px, py));
-        }
-    }
+    // No load sampler exists yet, so the bar does not draw a fake load wave.
+    // The brand icon and the phone's wave icon still carry the accent.
 
     // .chip: 10.5/500 mono, uppercase, .06em tracking, accent-soft, radius 5
     let chip_h = 16;
@@ -1016,32 +1209,102 @@ fn win_frame(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32, app: usize
     y + 36
 }
 
+fn draw_wrapped_text(
+    fb: &mut Fb,
+    x: i32,
+    mut y: i32,
+    max_w: i32,
+    bottom: i32,
+    text: &[u8],
+    font: Font,
+    px: i32,
+    line_h: i32,
+    color: u32,
+) {
+    // Greedy byte wrapping measured with the same atlas advances the draw
+    // uses, so live file text stays inside the window instead of guessing a
+    // fixed character count for a proportional face.
+    for raw in text.split(|&b| b == b'\n') {
+        if raw.is_empty() {
+            y += line_h;
+            if y + px > bottom {
+                return;
+            }
+            continue;
+        }
+        let mut start = 0usize;
+        while start < raw.len() {
+            let mut end = start;
+            while end < raw.len()
+                && (end == start || atype_w(&raw[start..=end], font, px) <= max_w)
+            {
+                end += 1;
+            }
+            if end == start {
+                end = start + 1;
+            }
+            if y + px > bottom {
+                return;
+            }
+            atype(fb, x, y, &raw[start..end], font, px, color);
+            y += line_h;
+            start = end;
+        }
+    }
+}
+
 fn notes_body(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32) {
     fb.rect(x, y, w, h, k.win);
     let tx = x + 18;
-    let mut ty = y + 16;
-    // the mock's welcome.txt, wrapped to the window like its textarea does;
-    // line-height 1.6 at 15px is 24px per line.
-    let lines: [&[u8]; 12] = [
-        b"Welcome to Nyrqis.",
-        b"",
-        b"This surface runs on the Keel",
-        b"kernel. Resize the window, or press",
-        b"Alt+1 to Alt+4, and the same open",
-        b"apps re-flow into desktop, tablet,",
-        b"console and phone postures.",
-        b"",
-        b"Open Terminal and try: ps, free,",
-        b"mode phone",
-        b"",
-        b"# Ideas",
-    ];
-    for l in lines {
-        atype(fb, tx, ty, l, Font::Body400, 15, k.fg);
-        ty += 24;
-        if ty > y + h - 24 {
-            break;
+    let max_w = (w - 36).max(40);
+    let bottom = y + h - 12;
+    #[cfg(target_os = "none")]
+    {
+        match crate::memfs::read(b"notes.txt") {
+            Ok(data) => {
+                draw_wrapped_text(
+                    fb,
+                    tx,
+                    y + 16,
+                    max_w,
+                    bottom,
+                    &data,
+                    Font::Body400,
+                    15,
+                    24,
+                    k.fg,
+                );
+            }
+            Err(_) => {
+                draw_wrapped_text(
+                    fb,
+                    tx,
+                    y + 16,
+                    max_w,
+                    bottom,
+                    b"No notes in memory.\n\nPress F2 to open the file console.\nSave one with:\nsave notes.txt your text\nIt will show up in this window.",
+                    Font::Body400,
+                    15,
+                    24,
+                    k.fg,
+                );
+            }
         }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        draw_wrapped_text(
+            fb,
+            tx,
+            y + 16,
+            max_w,
+            bottom,
+            b"Host preview.\nThe kernel shows notes.txt from its in-memory filesystem here.",
+            Font::Body400,
+            15,
+            24,
+            k.fg,
+        );
     }
 }
 
@@ -1049,41 +1312,69 @@ fn terminal_body(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32) {
     fb.rect(x, y, w, h, k.term_bg);
     let tx = x + 12;
     let mut ty = y + 10;
-    let lines: [(&[u8], u32); 10] = [
-        (b"Keel 0.9.2  (tty0)", k.term_fg),
-        (b"6 system processes up", k.term_fg),
-        (b"", k.term_fg),
-        (b"Welcome to Nyrqis.", k.term_fg),
-        (b"Type 'help' for the command list.", k.term_fg),
-        (b"", k.term_fg),
-        (b"keel ~ $ ps", k.term_fg),
-        (b"  PID  NAME        STATE     CPU", k.term_fg),
-        (b"    1  init        running   0.3%", k.term_fg),
-        (b"    2  compositor  running   2.5%", k.term_fg),
-    ];
-    for (l, c) in lines {
-        atype(fb, tx, ty, l, Font::Mono400, 13, c);
-        ty += 19;
-        if ty > y + h - 24 {
-            break;
+    #[cfg(target_os = "none")]
+    {
+        let used_kb = crate::memory::heap::used_bytes() / 1024;
+        let total_kb = crate::memory::heap::HEAP_SIZE_BYTES / 1024;
+        let platform = crate::platform_mode::current().as_str();
+        let mode = crate::device_mode::current().as_str();
+        let ticks = crate::idt::timer_ticks();
+        let files = crate::memfs::list().len();
+        let bytes = crate::memfs::total_bytes();
+        let lines = [
+            String::from("Nyrqis live shell (tty0)"),
+            format!("identity {} -- mode {}", platform, mode),
+            format!("heap {} / {} KB used", used_kb, total_kb),
+            format!("memory files {} -- {} byte(s)", files, bytes),
+            format!("timer {} tick(s) since boot", ticks),
+            String::new(),
+            String::from("F2 opens the file console;"),
+            String::from("type help there for commands."),
+            String::from("Keys 1..5 switch identity."),
+            String::from("Ctrl+Alt+Del reboot  Ctrl+Alt+P off."),
+        ];
+        for line in lines.iter() {
+            atype(fb, tx, ty, line.as_bytes(), Font::Mono400, 13, k.term_fg);
+            ty += 19;
+            if ty > y + h - 24 {
+                break;
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let lines: [&[u8]; 6] = [
+            b"Nyrqis shell (host preview)",
+            b"The kernel shows live heap, file and timer values here.",
+            b"",
+            b"Press F2 for the file console in the live session.",
+            b"Type help there for commands.",
+            b"Keys 1..5 switch identity.",
+        ];
+        for line in lines {
+            atype(fb, tx, ty, line, Font::Mono400, 13, k.term_fg);
+            ty += 19;
+            if ty > y + h - 24 {
+                break;
+            }
         }
     }
     // the prompt row: warm "$" then input with its caret
     let py = ty + 2;
-    atype(fb, tx, py, b"keel ~", Font::Mono400, 13, k.warm);
-    let px = tx + atype_w(b"keel ~", Font::Mono400, 13) + 6;
+    atype(fb, tx, py, b"nyrqis ~", Font::Mono400, 13, k.warm);
+    let px = tx + atype_w(b"nyrqis ~", Font::Mono400, 13) + 6;
     atype(fb, px, py, b"$", Font::Mono400, 13, k.warm);
     fb.rect(px + 12, py + 2, 8, 15, k.term_fg);
 }
 
-fn monitor_body(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32) {
-    fb.rect(x, y, w, h, k.win);
-    let cards: [(&[u8], &[u8], u32); 3] = [
-        (b"CPU", b"31%", 31),
-        (b"MEMORY", b"118 MB", 42),
-        (b"PROCESSES", b"9", 60),
-    ];
-    let cw = (w - 28 - 14) / 2;
+fn draw_monitor_cards(
+    fb: &mut Fb,
+    k: &Colors,
+    x: i32,
+    y: i32,
+    cw: i32,
+    cards: &[(&[u8], &[u8], u32)],
+) {
     for (i, (title, value, fill)) in cards.iter().enumerate() {
         let cx = x + 14 + (i as i32 % 2) * (cw + 14);
         let cy = y + 14 + (i as i32 / 2) * 96;
@@ -1094,29 +1385,105 @@ fn monitor_body(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32) {
         fb.round(cx + 12, cy + 66, cw - 24, 8, 4, k.win_bar);
         fb.round(cx + 12, cy + 66, (cw - 24) * *fill as i32 / 100, 8, 4, k.accent);
     }
-    // .pt: the process table the mock's monitor draws under the cards
+}
+
+fn draw_monitor_table(
+    fb: &mut Fb,
+    k: &Colors,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rows: &[(&[u8], &[u8], &[u8], &[u8], u32)],
+) {
     let mut ty = y + 14 + 96 * 2 + 6;
     let cols = [x + 14, x + 74, x + 150, x + w - 90];
-    for (i, h) in [&b"PID"[..], b"NAME", b"STATE", b"CPU"].iter().enumerate() {
-        atype(fb, cols[i], ty, h, Font::Mono500, 11, k.fg2);
+    for (i, header) in [&b"METRIC"[..], b"DETAIL", b"STATE", b"VALUE"].iter().enumerate() {
+        atype(fb, cols[i], ty, header, Font::Mono500, 11, k.fg2);
     }
     ty += 20;
-    let rows: [(&[u8], &[u8], &[u8], u32); 4] = [
-        (b"1", b"init", b"running", k.ok),
-        (b"2", b"compositor", b"running", k.ok),
-        (b"3", b"inputd", b"ready", k.warm),
-        (b"4", b"netd", b"sleeping", k.fg2),
-    ];
-    for (pid, name, state, c) in rows {
-        atype(fb, cols[0], ty, pid, Font::Body400, 14, k.fg);
-        atype(fb, cols[1], ty, name, Font::Body400, 14, k.fg);
-        atype(fb, cols[2], ty, state, Font::Body600, 13, c);
-        atype(fb, cols[3], ty, b"1.2%", Font::Body400, 14, k.fg);
+    for (metric, detail, state, value, color) in rows {
+        atype(fb, cols[0], ty, metric, Font::Body400, 14, k.fg);
+        atype(fb, cols[1], ty, detail, Font::Body400, 14, k.fg);
+        atype(fb, cols[2], ty, state, Font::Body600, 13, *color);
+        atype(fb, cols[3], ty, value, Font::Body400, 14, k.fg);
         fb.rect_a(x + 14, ty + 20, w - 28, 1, k.line, LINE_A);
         ty += 24;
         if ty > y + h - 20 {
             break;
         }
+    }
+}
+
+fn monitor_body(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32) {
+    fb.rect(x, y, w, h, k.win);
+    let cw = (w - 28 - 14) / 2;
+    #[cfg(target_os = "none")]
+    {
+        let heap_used = crate::memory::heap::used_bytes();
+        let heap_total = crate::memory::heap::HEAP_SIZE_BYTES.max(1);
+        let entries = crate::memfs::list();
+        let file_bytes = crate::memfs::total_bytes();
+        let (tasks, live, blocked, _done) =
+            crate::experimental::scheduler::lifecycle_summary();
+        let heap_pct = (heap_used.saturating_mul(100) / heap_total).min(100) as u32;
+        let files_pct = (entries
+            .len()
+            .saturating_mul(100)
+            / crate::memfs::MAX_FILES.max(1))
+        .min(100) as u32;
+        let task_pct = if tasks > 0 {
+            (live.saturating_mul(100) / tasks).min(100) as u32
+        } else {
+            0
+        };
+        let heap_value = format!("{} KB", heap_used / 1024);
+        let heap_free = format!("{} KB", heap_total.saturating_sub(heap_used) / 1024);
+        let files_value = format!("{}", entries.len());
+        let file_bytes_value = format!("{} B", file_bytes);
+        let tasks_value = format!("{}", tasks);
+        let blocked_value = format!("{}", blocked);
+        let cards: [(&[u8], &[u8], u32); 3] = [
+            (b"HEAP", heap_value.as_bytes(), heap_pct),
+            (b"FILES", files_value.as_bytes(), files_pct),
+            (b"TASKS", tasks_value.as_bytes(), task_pct),
+        ];
+        draw_monitor_cards(fb, k, x, y, cw, &cards);
+        let rows: [(&[u8], &[u8], &[u8], &[u8], u32); 4] = [
+            (b"heap", b"used", b"live", heap_value.as_bytes(), k.ok),
+            (b"heap", b"free", b"ready", heap_free.as_bytes(), k.fg2),
+            (
+                b"files",
+                b"bytes",
+                if entries.is_empty() { b"empty" } else { b"stored" },
+                file_bytes_value.as_bytes(),
+                if entries.is_empty() { k.fg2 } else { k.ok },
+            ),
+            (
+                b"tasks",
+                b"blocked",
+                b"live",
+                blocked_value.as_bytes(),
+                if blocked > 0 { k.warm } else { k.fg2 },
+            ),
+        ];
+        draw_monitor_table(fb, k, x, y, w, h, &rows);
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let cards: [(&[u8], &[u8], u32); 3] = [
+            (b"HEAP", b"0 KB", 0),
+            (b"FILES", b"0", 0),
+            (b"TASKS", b"0", 0),
+        ];
+        draw_monitor_cards(fb, k, x, y, cw, &cards);
+        let rows: [(&[u8], &[u8], &[u8], &[u8], u32); 4] = [
+            (b"heap", b"used", b"preview", b"0 KB", k.fg2),
+            (b"heap", b"free", b"preview", b"0 KB", k.fg2),
+            (b"files", b"bytes", b"preview", b"0 B", k.fg2),
+            (b"tasks", b"blocked", b"preview", b"0", k.fg2),
+        ];
+        draw_monitor_table(fb, k, x, y, w, h, &rows);
     }
 }
 
@@ -1158,19 +1525,26 @@ fn home(fb: &mut Fb, k: &Colors, posture: Posture, t: i32) -> (i32, i32, i32) {
     }
     let inner = if phone { w - 28 } else { panel_w - 44 };
 
-    // .hhead: 40px display clock, date under it, search field to the right
-    let clock_px = if posture == Posture::Console { 64 } else { 40 };
-    atype(fb, px + gutter, py, b"12:30", Font::Display700, clock_px, k.fg);
-    let cw = atype_w(b"12:30", Font::Display700, clock_px);
-    atype(
-        fb,
-        px + gutter,
-        py + clock_px + 6,
-        b"Thursday 21 November",
-        Font::Body500,
-        13,
-        k.fg2,
-    );
+    // .hhead: 40px display clock, date under it, search field to the right.
+    // The bar's clock is the same reading: `HH:MM`, without the seconds the
+    // bar keeps, and the date line follows it once a session has set one.
+    let (clock_px, clock_x, clock_y) = {
+        let (x, y, px_size) = home_clock_rect(posture, w);
+        (px_size, x, y)
+    };
+    let clock_home: alloc::vec::Vec<u8> = clock_text().into_iter().take(5).collect();
+    // Before the clock's glyphs land: keep the corner a live session draws back
+    // over when only the minute changed.
+    save_home_band(fb, posture, clock_x, clock_y);
+    atype(fb, clock_x, clock_y, &clock_home, Font::Display700, clock_px, k.fg);
+    let cw = atype_w(&clock_home, Font::Display700, clock_px);
+    let date_home = home_date_text();
+    let date: &[u8] = if date_home.is_empty() {
+        b"Thursday 21 November"
+    } else {
+        &date_home
+    };
+    atype(fb, clock_x, clock_y + clock_px + 6, date, Font::Body500, 13, k.fg2);
     if posture != Posture::Console {
         let (qw, qx, qy) = if posture == Posture::Phone {
             (inner, px + 14, py + clock_px + 44)
@@ -1180,7 +1554,7 @@ fn home(fb: &mut Fb, k: &Colors, posture: Posture, t: i32) -> (i32, i32, i32) {
         };
         fb.round(qx, qy, qw, 38, 19, k.field);
         fb.frame(qx, qy, qw, 38, 19, k.line, LINE_A, k.field);
-        atype(fb, qx + 14, qy + 8, b"Search apps and files", Font::Body400, 14, k.fg2);
+        atype(fb, qx + 14, qy + 8, b"F2 console", Font::Body400, 14, k.fg2);
     }
 
     // .grid: 6 app tiles. desktop 88px min columns, tablet 104, phone 4 columns,
@@ -1250,15 +1624,47 @@ fn home(fb: &mut Fb, k: &Colors, posture: Posture, t: i32) -> (i32, i32, i32) {
     // phantom row (151px) below the labels.
     let rec_y = gy + rows * (tile + 46) + 10;
     atype(fb, gx, rec_y, b"RECENT FILES", Font::Mono500, 11, k.fg2);
-    let files: [(&[u8], &[u8]); 3] = [
-        (b"welcome.txt", b"/home/nyrqis"),
-        (b"ideas.md", b"/home/nyrqis"),
-        (b"plan.txt", b"/home/nyrqis/Documents"),
-    ];
-    for (i, (name, dir)) in files.iter().enumerate() {
-        let ry = rec_y + 24 + i as i32 * 34;
-        atype(fb, gx + 10, ry + 7, name, Font::Body400, 14, k.fg);
-        atype_r(fb, gx + inner - 10, ry + 9, dir, Font::Mono400, 11, k.fg2);
+    #[cfg(target_os = "none")]
+    {
+        let entries = crate::memfs::list();
+        if entries.is_empty() {
+            atype(
+                fb,
+                gx + 10,
+                rec_y + 24 + 7,
+                b"no files in memory -- F2 opens the console",
+                Font::Body400,
+                14,
+                k.fg2,
+            );
+        } else {
+            for (i, entry) in entries.iter().rev().take(3).enumerate() {
+                let ry = rec_y + 24 + i as i32 * 34;
+                atype(fb, gx + 10, ry + 7, &entry.name, Font::Body400, 14, k.fg);
+                let size = format!("{} B", entry.len);
+                atype_r(
+                    fb,
+                    gx + inner - 10,
+                    ry + 9,
+                    size.as_bytes(),
+                    Font::Mono400,
+                    11,
+                    k.fg2,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        atype(
+            fb,
+            gx + 10,
+            rec_y + 24 + 7,
+            b"host preview -- no live files",
+            Font::Body400,
+            14,
+            k.fg2,
+        );
     }
     (cols, rows, APPS.len() as i32)
 }
@@ -1384,7 +1790,7 @@ pub fn render_named(
     let (w, h) = (fb.w, fb.h);
     let class = size_class(w);
     wallpaper(fb, &k);
-    top_bar(fb, &k, posture, Some(b"Monitor"));
+    top_bar(fb, &k, posture, Some(b"Session"));
     let t = top_h(posture);
 
     let (cols, rows, tiles) = match posture {

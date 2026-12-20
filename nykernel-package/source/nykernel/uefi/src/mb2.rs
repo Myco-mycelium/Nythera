@@ -21,7 +21,7 @@
 //!
 //! Written into a page the stub owns (allocated before Probe and
 //! marked in-use by the synthesized map itself), at a physical address
-//! inside the first 1 GiB, because the kernel's Phase-1 identity map
+//! inside the 4 GiB identity window, because the kernel's boot-time map
 //! covers exactly that window.
 
 use crate::efi::MemoryDescriptor;

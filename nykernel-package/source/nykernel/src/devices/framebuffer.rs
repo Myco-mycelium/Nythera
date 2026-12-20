@@ -19,12 +19,13 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use x86_64::structures::paging::mapper::MapToError;
+
 use x86_64::structures::paging::{
     Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use crate::identity_window::IDENTITY_WINDOW_BYTES;
 use crate::memory::frame_allocator::BumpFrameAllocator;
 use crate::multiboot::FramebufferInfo;
 
@@ -32,11 +33,10 @@ use crate::multiboot::FramebufferInfo;
 pub enum FbError {
     UnsupportedFormat,
     BadGeometry,
-    /// Inside the kernel's static identity map: mapping 4K pages there
-    /// would fight the huge-page entries boot.s installed.
-    AddressTooLow,
     MapFailed,
 }
+
+
 
 /// The bound display mode, published for the `0x84` gfx call: `(w << 32) |
 /// h` semantics without either field needing a lock. Zero means no
@@ -133,26 +133,51 @@ pub unsafe fn init(
     {
         return Err(FbError::BadGeometry);
     }
-    // boot.s identity-maps the first 1GiB with 2MiB pages; mapping 4K
-    // pages inside that range would conflict. Real framebuffers sit
-    // far above it (QEMU's std VGA BAR is at 0xfd000000).
-    if info.addr < 0x4000_0000 {
-        return Err(FbError::AddressTooLow);
+    // A second init over the surface THIS driver already published is the
+    // same display, not a second mapping. The boot screen maps it before
+    // `devices::autoload` does, and remapping would fail -- a 4K page over
+    // the identity window's 2MiB entry is PageAlreadyMapped, and outside the
+    // window the same error would refuse a display that is in fact working.
+    // One mapping, two handles, is the documented ownership model here.
+    if SURFACE_BASE.load(Ordering::Relaxed) == info.addr
+        && SURFACE_STRIDE.load(Ordering::Relaxed) == (info.pitch / bytes_pp) as u32
+        && SURFACE_BPP.load(Ordering::Relaxed) == info.bpp as u32
+        && bound_mode() == Some((info.width, info.height))
+    {
+        return Ok(Framebuffer {
+            base: info.addr as *mut u8,
+            width: info.width,
+            height: info.height,
+            stride_px: (info.pitch / bytes_pp) as usize,
+            bytes_pp: bytes_pp as u8,
+            rgb_first: info.rgb_first,
+        });
     }
     let bytes = info.pitch as u64 * info.height as u64;
-    let pages = (bytes + 4095) / 4096;
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::NO_EXECUTE
-        | PageTableFlags::NO_CACHE
-        | PageTableFlags::WRITE_THROUGH;
-    for i in 0..pages {
-        let phys = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(info.addr + i * 4096));
-        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(info.addr + i * 4096));
-        match mapper.map_to(page, phys, flags, fa) {
-            Ok(f) => f.flush(),
-            Err(MapToError::PageAlreadyMapped(_)) => return Err(FbError::MapFailed),
-            Err(_) => return Err(FbError::MapFailed),
+    // Inside the identity window the surface is already mapped (writable,
+    // 2MiB huge pages), and mapping 4K pages over a huge entry fails, so
+    // there is nothing to do but hand back a handle onto it. Outside the
+    // window -- e.g. a BAR above 4GiB -- the kernel maps it itself.
+    let inside_window = info
+        .addr
+        .checked_add(bytes)
+        .is_some_and(|end| end <= IDENTITY_WINDOW_BYTES);
+    if !inside_window {
+        let pages = (bytes + 4095) / 4096;
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::WRITE_THROUGH;
+        for i in 0..pages {
+            let phys =
+                PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(info.addr + i * 4096));
+            let page =
+                Page::<Size4KiB>::containing_address(VirtAddr::new(info.addr + i * 4096));
+            match mapper.map_to(page, phys, flags, fa) {
+                Ok(f) => f.flush(),
+                Err(_) => return Err(FbError::MapFailed),
+            }
         }
     }
     BOUND_W.store(info.width, Ordering::Relaxed);

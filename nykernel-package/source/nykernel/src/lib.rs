@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 pub mod acpi;
 pub mod ata;
 pub mod boot_phase;
+pub mod boot_splash;
 pub mod cursor;
 pub mod device_mode;
 pub mod display;
@@ -66,11 +67,16 @@ pub mod font_data;
 #[allow(clippy::approx_constant)]
 #[path = "../porting/release-1-71/shell/src/ui.rs"]
 pub mod shell;
+#[path = "shell_live.rs"]
+pub mod shell_live;
 pub mod devices;
 pub mod experimental;
+pub mod usb_hid;
 pub mod gdt;
 pub mod idt;
+pub mod identity_window;
 pub mod keyboard;
+pub mod memfs;
 pub mod memory;
 pub mod multiboot;
 pub mod pic;
@@ -119,6 +125,58 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         total_usable,
         total_usable * 4 / 1024
     );
+
+    // ---- RAM above the identity window: the big-guest evidence ------------
+    // A 2GiB guest cannot have any RAM at or above the 4GiB window, so the
+    // gate's 8GiB legs exist to see something a small guest cannot. The
+    // usable-frame count is a poor witness of that: the UEFI 8GiB leg counts
+    // 2033 MiB where the 2GiB leg counts 2025, so a guest that never received
+    // the extra RAM would still look like a pass. The map fact itself is
+    // reported here in EVERY build, from the same walk the mutant uses, so the
+    // boot receipt can record what the guest was actually given and a big leg
+    // whose map names no such region can fail instead of passing on a number
+    // that is nearly identical to the small leg's.
+    let window = identity_window::IDENTITY_WINDOW_BYTES;
+    let window_mib = window / (1024 * 1024);
+    let mut ram_above_window: Option<(u64, u64)> = None;
+    multiboot.for_each_memory_region(|region| {
+        if ram_above_window.is_none()
+            && region.region_type == multiboot::MemoryRegionType::Available
+            && region.base_addr >= window
+        {
+            ram_above_window = Some((region.base_addr, region.length));
+        }
+    });
+    match ram_above_window {
+        Some((base, length)) => serial_println!(
+            "  multiboot: memory map names RAM at or above the {} MiB identity window: {:#x} + {:#x}",
+            window_mib, base, length
+        ),
+        None => serial_println!(
+            "  multiboot: memory map names no RAM at or above the {} MiB identity window",
+            window_mib
+        ),
+    }
+
+    // ---- mutant: a size-gated fault, armed only by the selfcheck ----------
+    // `mutant_ram_above_window` is off in every shipped build. It exists so
+    // tools/live_iso_selfcheck.sh can prove the boot gate's 8GiB legs can
+    // actually go RED: the same disc that boots at -m 2048 fails at -m 8192,
+    // because only the big guest's map has RAM at or above the identity
+    // window. A leg that goes red is evidence; a leg that was never really
+    // run looks exactly like a green one from outside, and that is the shape
+    // of bug this fault is here to make visible.
+    #[cfg(feature = "mutant_ram_above_window")]
+    {
+        if let Some((base, length)) = ram_above_window {
+            serial_println!(
+                "  MUTANT: memory map names RAM at or above the identity window: {:#x} + {:#x}",
+                base,
+                length
+            );
+            mutant_fault();
+        }
+    }
 
     // ---- ACPI: validate the RSDP, then reclaim reclaimable memory ----
     // Firmware marks the pages holding ACPI tables as `AcpiReclaimable`:
@@ -222,6 +280,31 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     serial_println!("  paging: CR0.WP set by the kernel (supervisor writes honor PTE RO on both boot paths -- documented boot contract, not firmware state)");
     serial_println!("  paging: dynamic mapper live (CR3 read back, OffsetPageTable constructed), NX enabled (EFER.NXE)");
 
+    // ---- boot screen: the brand mark and a progress bar -----------------
+    // Painted here -- the first moment a framebuffer can be mapped, before
+    // the heap, the interrupt controller, the storage probe and the driver
+    // autoload -- because those are the steps where a machine that is not
+    // QEMU can stop. The shell's first frame only arrives after them, so an
+    // unexpected answer from any of them used to be a black screen that
+    // looked exactly like a dead kernel. The frame is the same on both boot
+    // paths and the line reports only that it was drawn; the geometry
+    // belongs to the autoload transcript, not here.
+    let boot_frame = match multiboot.framebuffer() {
+        Some(info) => match unsafe { devices::framebuffer::init(info, &mut mapper, &mut frame_allocator) } {
+            Ok(mut fb) => boot_splash::paint(&mut fb, 0),
+            Err(_) => false,
+        },
+        None => false,
+    };
+    serial_println!(
+        "  boot-screen: brand mark and progress bar painted, {}",
+        if boot_frame {
+            "the shell replaces them when the display is ready"
+        } else {
+            "no frame: the loader's framebuffer was not usable (the display driver repeats this as its own refusal)"
+        }
+    );
+
     unsafe { memory::heap::init(&mut mapper, &mut frame_allocator) }
         .unwrap_or_else(|e| panic!("heap init failed: {:?}", e));
     serial_println!(
@@ -247,6 +330,8 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     drop(v);
 
     serial_println!("  frames allocated so far: {}", frame_allocator.frames_allocated());
+    // boot screen checkpoint 1: the heap is live.
+    unsafe { boot_splash::step(200); }
 
     // TLB invalidation on unmap (IMPLEMENTATION_STATUS.md gap closure):
     // map -> unmap (`invlpg`) -> remap the same virtual address, and
@@ -284,6 +369,9 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
 
     x86_64::instructions::interrupts::enable(); // first `sti` anywhere in this kernel
     serial_println!("  interrupts: enabled (sti)");
+    // boot screen checkpoint 2: interrupts are live, so the bar's label has
+    // a clock to measure from.
+    unsafe { boot_splash::step(400); }
 
     // Real correctness proof, not just "the PIC calls didn't fault":
     // busy-wait until the timer handler has actually incremented the
@@ -293,13 +381,42 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // interrupts after the first), this either hangs here forever or
     // never gets past a tick count of 1 -- not a silent false pass.
     const TARGET_TICKS: u64 = 20;
-    while idt::timer_ticks() < TARGET_TICKS {
-        x86_64::instructions::hlt(); // sleep between ticks instead of busy-spinning
+    // The spin budget one hardware self-test may spend before it reports
+    // the proof as missing: >2 s on a real core (100M pause iterations
+    // measured at ~0.1 s), never reached by a machine whose line answers.
+    // A boot must never sit in a wait with only a bar on screen. Measured
+    // at ~0.1 s per 100M `pause` iterations on this tree's host, so 400M is
+    // a few seconds at worst; 2e9 held the bar at 40% for minutes on real
+    // cores, which read as a stopped boot.
+    const SELFTEST_SPINS: u32 = 400_000_000;
+    // Bounded, because this wait had no bound at all: a machine whose PIT
+    // never reaches the handler sat here forever with a bar on screen and
+    // nothing to say about it. A machine whose line answers leaves the loop
+    // on its first few ticks.
+    let mut timer_spins = 0u32;
+    let mut shown_ticks = 0u64;
+    while idt::timer_ticks() < TARGET_TICKS && timer_spins < SELFTEST_SPINS {
+        core::hint::spin_loop();
+        timer_spins += 1;
+        // Paint the sub-step as the ticks arrive, so the bar moves during the
+        // wait instead of holding 40% for the whole budget.
+        if timer_spins % 65_536 == 0 {
+            let ticks = idt::timer_ticks().min(TARGET_TICKS);
+            if ticks != shown_ticks {
+                shown_ticks = ticks;
+                unsafe { boot_splash::step(400 + (30 * ticks / TARGET_TICKS) as u32); }
+            }
+        }
     }
     serial_println!(
         "  timer self-test: {} real hardware timer interrupts observed and handled",
         idt::timer_ticks()
     );
+    if idt::timer_ticks() < TARGET_TICKS {
+        unsafe { boot_splash::note(boot_splash::Note::NoTimerIrq) };
+    }
+    // boot screen checkpoint 2.1: the timer line answered (or did not).
+    unsafe { boot_splash::step(430); }
 
     // Second real IRQ line: same evidence standard as the timer -- wait
     // until the RTC periodic handler has actually fired several times.
@@ -314,16 +431,48 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // N more after a snapshot does.
     let rtc_before = rtc::ticks();
     const TARGET_RTC_TICKS: u64 = 4;
-    while rtc::ticks() < rtc_before + TARGET_RTC_TICKS {
-        x86_64::instructions::hlt();
-    }    serial_println!("  rtc self-test: {} additional RTC periodic interrupts observed and handled after a snapshot ({} total; IRQ8, via the slave-PIC cascade)",
+    // Bounded for the same reason as the timer, and this is the wait the
+    // real machine is most likely to lose: firmware that owns the RTC can
+    // leave the periodic-interrupt enable with no line behind it.
+    let mut rtc_spins = 0u32;
+    let mut shown_rtc = 0u64;
+    // Bounded by the PIT, which just proved it ticks: a machine whose RTC line
+    // is dead leaves this wait after about two timer ticks (~110 ms) instead of
+    // spinning at 43% for a minute with nothing on screen to say why.
+    let pit_deadline = idt::timer_ticks() + 2;
+    while rtc::ticks() < rtc_before + TARGET_RTC_TICKS
+        && idt::timer_ticks() < pit_deadline
+        && rtc_spins < SELFTEST_SPINS
+    {
+        core::hint::spin_loop();
+        rtc_spins += 1;
+        let got = (rtc::ticks() - rtc_before).min(TARGET_RTC_TICKS);
+        if got != shown_rtc {
+            shown_rtc = got;
+            unsafe { boot_splash::step(430 + (30 * got / TARGET_RTC_TICKS) as u32); }
+        }
+    }
+    serial_println!("  rtc self-test: {} additional RTC periodic interrupts observed and handled after a snapshot ({} total; IRQ8, via the slave-PIC cascade)",
         rtc::ticks() - rtc_before,
         rtc::ticks()
     );
+    if rtc::ticks() < rtc_before + TARGET_RTC_TICKS {
+        unsafe { boot_splash::note(boot_splash::Note::NoRtcIrq) };
+    }
+    // boot screen checkpoint 2.2: the slave-PIC cascade answered (or did not).
+    unsafe { boot_splash::step(460); }
 
     // ---- RTC wall-clock time registers (the 2026-10-11 increment) ----
     let rtc_time_ok = rtc::self_test_time_registers();
-    assert!(rtc_time_ok, "RTC wall-clock self-test failed");
+    if !rtc_time_ok {
+        // A firmware that owns the CMOS can leave the wall clock unreadable.
+        // That is a fact about this machine, not a reason to stop a boot that
+        // is otherwise healthy, so it is reported on the screen and in the
+        // transcript and the bring-up continues.
+        unsafe { boot_splash::note(boot_splash::Note::RtcUnreadable) };
+    }
+    // boot screen checkpoint 2.3: the wall-clock registers were read (or not).
+    unsafe { boot_splash::step(520); }
 
     // Third real IRQ line, same evidence standard as the timer and RTC:
     // drive the 8042 to inject a known scancode into its own output
@@ -351,10 +500,15 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
         keyboard_last,
         if keyboard_ok { "OK" } else { "FAILED" }
     );
-    assert!(
-        keyboard_ok,
-        "keyboard IRQ1 self-test failed: injected scancode was not received by the handler"
-    );
+    if !keyboard_ok {
+        // The 0xD2 injection is a controller command many real machines do
+        // not answer (an EC owns the 8042 and swallows it). The line above
+        // says so; the boot continues, because a machine without this proof
+        // can still have a working keyboard.
+        unsafe { boot_splash::note(boot_splash::Note::NoKeyboardIrq) };
+    }
+    // boot screen checkpoint 2.4: the keyboard line was proved (or not).
+    unsafe { boot_splash::step(560); }
 
     // Fourth/fifth real IRQ lines: the IDE channels (IRQ14 primary,
     // IRQ15 secondary, both slave PIC -- the cascade line IRQ2 is
@@ -378,10 +532,11 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
                 ata::irq_for(channel),
                 if ata_ok { "OK, data-ready" } else { "FAILED (error or no data)" }
             );
-            assert!(
-                ata_ok && ata_interrupts >= 1,
-                "ATA IRQ self-test failed: IDENTIFY did not complete cleanly"
-            );
+            if !(ata_ok && ata_interrupts >= 1) {
+                // A device that answers the probe but not the IDENTIFY is a
+                // machine fact, reported on the screen rather than a panic.
+                unsafe { boot_splash::note(boot_splash::Note::AtaFailed) };
+            }
             // Name the BOOT device's media and whether the capability over
             // it is writable. The live disc boots from ATAPI (read-only);
             // a machine started from an ATA volume says so here, and the
@@ -403,6 +558,8 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             serial_println!("  ata: no IDE device on either channel -- IRQ14/IRQ15 handlers installed but left masked (nothing to prove)");
         }
     }
+    // boot screen checkpoint 3: the storage probe is behind us.
+    unsafe { boot_splash::step(600); }
 
     // ---- device modes + driver autoload ---------------------------------
     // The machine decides which drivers bind and which of the four form
@@ -414,6 +571,10 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     let cmdline = multiboot.cmdline();
     let hardware = devices::probe(&multiboot);
     let mut devices = devices::autoload(hardware, &mut mapper, &mut frame_allocator);
+    // boot screen checkpoint 4: every driver that this machine has is bound.
+    if let Some(fb) = devices.framebuffer.as_mut() {
+        boot_splash::paint(fb, 800);
+    }
     let (mode, mode_source, mode_problem) = device_mode::select(&devices.hardware, cmdline);
     if let Some(problem) = mode_problem {
         serial_println!(
@@ -430,6 +591,9 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             // and the gesture hint on it is the part still waiting on a session.
             let lock_screen = cmdline.windows(b"nyrqis.lock=1".len())
                 .any(|w| w == b"nyrqis.lock=1");
+            // Last checkpoint: the bar is full at the instant the shell
+            // takes the screen, so "done" is the shell's first frame.
+            boot_splash::paint(fb, boot_splash::FULL);
             let rendered = if lock_screen {
                 device_mode::render_locked(mode, fb)
             } else {
@@ -600,6 +764,17 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             pointer_ok,
             "cursor self-test failed: a known motion packet did not move the pointer to the expected pixels"
         );
+
+        // ---- the pointer: armed HERE, served by the timer tick -----------
+        // Not a loop, and deliberately not at the end of this function.
+        // A loop here would either hold the CPU (skipping every proof
+        // below) or start after them (leaving the shell deaf for minutes).
+        // `cursor::service` runs from IRQ0 instead, one report per tick, so
+        // the 0x84 gate, the scheduler proofs and the ring-3 chain all run
+        // normally while the pointer answers a hand.
+        if usb_hid::pointer_kind() != 0 {
+            cursor::arm();
+        }
     }
 
     // ---- ring-3 proof of the 0x84 gate (opt-in boot mode) ----------------
@@ -880,6 +1055,19 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // phase -> pie -> elf-dyn -> cross -> PE/isolation demos ->
     // guard_demo's exit) handles final reporting and halt/exit from
     // here.
+    // The pointer's own tally, printed after every proof above and before
+    // the ring-3 chain: motion counted here was applied WHILE those proofs
+    // ran, which is the fact a loop-for-the-pointer would have destroyed.
+    let (pointer_moves, pointer_at, pointer_drawn) = cursor::stats();
+    serial_println!(
+        "  pointer: {} motion packet(s) applied over {} timer tick(s) since the session was armed, pointer at ({},{}), arrow {}",
+        pointer_moves,
+        cursor::service_runs(),
+        pointer_at.0,
+        pointer_at.1,
+        if pointer_drawn { "drawn" } else { "hidden after a quiet second" }
+    );
+
     unsafe { experimental::ring3_scheduler::start(frame_allocator) }
     // unreachable: start() is `-> !`.
 }    static TASK_A_RUNS: AtomicU32 = AtomicU32::new(0);
@@ -1385,6 +1573,26 @@ fn experimental_gate_park_proof(
         if ok { "OK" } else { "FAILED" }
     );
     ok
+}
+
+/// The selfcheck's size-gated mutant (feature `mutant_ram_above_window`):
+/// end the guest here, and end it NOW. Loading an empty IDT makes the next
+/// fault undeliverable (#GP, then #DF, then a triple fault), and every QEMU
+/// invocation in tools/check_live_iso.sh passes -no-reboot -- so the guest
+/// exits instead of sitting in a handler's `hlt` loop, which a gate that
+/// polls the transcript would have to wait out. The MUTANT line above is
+/// written to the file-backed console before this runs.
+#[cfg(feature = "mutant_ram_above_window")]
+fn mutant_fault() -> ! {
+    let empty_idtr = [0u8; 10];
+    unsafe {
+        core::arch::asm!(
+            "lidt [{}]",
+            in(reg) empty_idtr.as_ptr(),
+            options(readonly, nostack, preserves_flags)
+        );
+        core::arch::asm!("ud2", options(noreturn));
+    }
 }
 
 pub fn hlt_loop() -> ! {

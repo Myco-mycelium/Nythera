@@ -626,10 +626,23 @@ pub fn spawn_with_cr3(
     mapper: &mut OffsetPageTable<'static>,
     frame_allocator: &mut BumpFrameAllocator,
 ) -> usize {
+    spawn_with_cr3_and_stack_pages(entry, cr3, mapper, frame_allocator, TASK_STACK_PAGES)
+}
+
+/// As [`spawn_with_cr3`], with an explicit usable kernel-stack page count.
+/// Proof tasks whose service calls need more than the default budget
+/// pass their own size instead of raising every task's stack.
+pub fn spawn_with_cr3_and_stack_pages(
+    entry: extern "C" fn() -> !,
+    cr3: u64,
+    mapper: &mut OffsetPageTable<'static>,
+    frame_allocator: &mut BumpFrameAllocator,
+    stack_pages: u64,
+) -> usize {
     // Allocate the task's guarded kernel stack from the shared region.
     // Any space's mapper works here -- the region lives under the shared
     // PML4 index, so the mapping is visible under every address space.
-    let stack = kernel_stack::allocate(mapper, frame_allocator, TASK_STACK_PAGES)
+    let stack = kernel_stack::allocate(mapper, frame_allocator, stack_pages)
         .expect("failed to allocate a guarded task stack for a scheduler task");
     // `stack.top` is already page-aligned; mask defensively for hygiene
     // (the frame layout below assumes a 16-byte-aligned rsp).
@@ -733,6 +746,27 @@ pub fn task_count() -> usize {
 /// self-test and by ipc/diagnostics).
 pub fn state_of(id: usize) -> Option<LifecycleState> {
     unsafe { (&*(&raw const TASKS)).get(id).map(|t| t.state) }
+}
+
+/// Live task counts for the shell's monitor: (total, live, blocked,
+/// terminated). Reads the scheduler's own table, so the displayed numbers
+/// are the machine's state rather than a fixed mock row.
+pub fn lifecycle_summary() -> (usize, usize, usize, usize) {
+    let tasks = unsafe { &*(&raw const TASKS) };
+    let mut live = 0usize;
+    let mut blocked = 0usize;
+    let mut terminated = 0usize;
+    for task in tasks.iter() {
+        match task.state {
+            Blocked => {
+                blocked += 1;
+                live += 1;
+            }
+            Terminated => terminated += 1,
+            _ => live += 1,
+        }
+    }
+    (tasks.len(), live, blocked, terminated)
 }
 
 /// NPS-002 §5.5/§5.6: the current task requests termination. Walks its

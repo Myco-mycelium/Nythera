@@ -57,12 +57,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-# Same toolchain contract as the other disc tools: on Windows this supplies
-# xorriso/mtools and the binutils dispatchers; on Linux it is not reached.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    # shellcheck disable=SC1091
-    source tools/win_toolchain.sh || exit 1
-fi
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 
 INJECT_DRIFT=0
 while [[ $# -gt 0 ]]; do

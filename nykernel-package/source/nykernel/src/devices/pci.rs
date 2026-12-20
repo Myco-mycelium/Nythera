@@ -21,6 +21,81 @@ fn cfg_read(bus: u32, dev: u32, func: u32, off: u32) -> u32 {
     }
 }
 
+fn cfg_write(bus: u32, dev: u32, func: u32, off: u32, value: u32) {
+    unsafe {
+        let mut a: Port<u32> = Port::new(0xCF8);
+        let mut d: Port<u32> = Port::new(0xCFC);
+        a.write(0x8000_0000 | (bus << 16) | (dev << 11) | (func << 8) | (off & 0xFC));
+        d.write(value);
+    }
+}
+
+/// The I/O port block of the first UHCI host controller, with its I/O and
+/// bus-master enables set. `None` when the machine has no UHCI function.
+/// This is the `find_uhci` the ported HID driver asks for.
+pub fn find_uhci() -> Option<u16> {
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            if cfg_read(bus, dev, 0, 0) & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let multi = (cfg_read(bus, dev, 0, 0x0C) >> 16) & 0x80 != 0;
+            for func in 0..if multi { 8 } else { 1 } {
+                let id = cfg_read(bus, dev, func, 0);
+                if id & 0xFFFF == 0xFFFF {
+                    continue;
+                }
+                let cls = cfg_read(bus, dev, func, 0x08);
+                if (cls >> 24) & 0xFF == 0x0C && ((cls >> 16) & 0xFF) == 0x03 && ((cls >> 8) & 0xFF) == 0x00 {
+                    let bar = cfg_read(bus, dev, func, 0x20) & 0xFFFF_FFE0;
+                    if bar == 0 {
+                        continue;
+                    }
+                    let cmd = cfg_read(bus, dev, func, 0x04);
+                    cfg_write(bus, dev, func, 0x04, cmd | 0x05); // I/O space + bus master
+                    return Some(bar as u16);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The MMIO base (BAR0) of the first xHCI host controller, with its memory
+/// and bus-master enables set. `None` when the machine has no xHCI function.
+pub fn find_xhci() -> Option<u64> {
+    for bus in 0..=255u32 {
+        for dev in 0..32u32 {
+            if cfg_read(bus, dev, 0, 0) & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let multi = (cfg_read(bus, dev, 0, 0x0C) >> 16) & 0x80 != 0;
+            for func in 0..if multi { 8 } else { 1 } {
+                let id = cfg_read(bus, dev, func, 0);
+                if id & 0xFFFF == 0xFFFF {
+                    continue;
+                }
+                let cls = cfg_read(bus, dev, func, 0x08);
+                if (cls >> 24) & 0xFF == 0x0C && ((cls >> 16) & 0xFF) == 0x03 && ((cls >> 8) & 0xFF) == 0x30 {
+                    let lo = cfg_read(bus, dev, func, 0x10);
+                    let mut bar = (lo & 0xFFFF_FFF0) as u64;
+                    if lo & 0x04 == 0 {
+                        // 64-bit BAR: the high dword lives in the next slot.
+                        bar |= (cfg_read(bus, dev, func, 0x14) as u64) << 32;
+                    }
+                    if bar == 0 {
+                        continue;
+                    }
+                    let cmd = cfg_read(bus, dev, func, 0x04);
+                    cfg_write(bus, dev, func, 0x04, cmd | 0x06); // memory space + bus master
+                    return Some(bar);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Inventory {
     /// Functions found (not buses/devices: a multi-function device counts

@@ -211,19 +211,26 @@ python3 tools/patch_carrier_negatives.py mutate-sid-serial "$CARRIER_OUT" uefi/s
 #
 # openssl writes signingTime from the CLOCK here and offers no way to pin it
 # (SOURCE_DATE_EPOCH is ignored -- measured: two signings a second apart gave
-# fe5798a7 and 6daad1b8). This fixture is part of the stub's include_bytes!,
-# so an unpinned signingTime would change the stub, and the UEFI disc, on
-# every build. It signs the kernel, so it is cached against the kernel digest
-# instead: one kernel, one fixture, and a kernel change is what re-issues it.
+# fe5798a7 and 6daad1b8). This fixture is part of the stub's include_bytes!, so
+# an unpinned signingTime changed the stub -- and the UEFI disc -- on every
+# build, and the disc only reproduced until the next kernel edit.
+#
+# It is PINNED now, not cached: openssl signs it, then
+# tools/pin_carrier_signing_time.py rewrites the one UTCTime to a fixed instant
+# and RE-SIGNS the patched attrs with the same leaf key. Every other byte was
+# already a function of the kernel and the key, so the fixture is too: no
+# cache, no stamp-keyed state, and a rebuild of the same tree gives the same
+# carrier and the same UEFI disc. The pinned carrier is a GENUINE signature
+# (the tool proves it with openssl cms -verify) that the stub must refuse for
+# having signedAttrs at all -- its own named refusal.
 NEG_ATTRS_STAMP=uefi/tools/trust/carrier-neg-attrs.kernel
 KERNEL_NOW_SHA="$(sha256sum "$KERNEL" | cut -d' ' -f1)"
-if [[ ! -s uefi/src/carrier-neg-attrs.der || "$(cat "$NEG_ATTRS_STAMP" 2>/dev/null)" != "$KERNEL_NOW_SHA" ]]; then
-    echo "==> signing the neg-attrs negative carrier (WITH signingTime attrs)"
-    openssl cms -sign -binary -md sha256 \
-        -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" \
-        -outform DER -out uefi/src/carrier-neg-attrs.der
-    printf '%s\n' "$KERNEL_NOW_SHA" > "$NEG_ATTRS_STAMP"
-fi
+echo "==> signing the neg-attrs negative carrier (WITH signingTime attrs, pinned)"
+openssl cms -sign -binary -md sha256 -in "$KERNEL" -signer "$LEAF_CRT" -inkey "$LEAF_KEY" -outform DER -out uefi/src/carrier-neg-attrs.der
+python3 tools/pin_carrier_signing_time.py uefi/src/carrier-neg-attrs.der "$LEAF_KEY" "$KERNEL" 260101000000Z
+# The stamp now records WHICH KERNEL the fixture was pinned over. It is a
+# receipt, not a cache key: the fixture is rewritten on every run.
+echo "$KERNEL_NOW_SHA" > "$NEG_ATTRS_STAMP"
 
 # neg-detached: attached carrier -- the payload rides INSIDE the
 # carrier's eContent, exactly the shape the stub refuses (the stub

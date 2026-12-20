@@ -10,9 +10,10 @@
 #   - the UEFI stub section (everything above the kernel's first banner
 #     line: OVMF boot choice, stub banner, memory map, RSDP, MBI
 #     synthesis, EBS, CR3 switch -- the 2026-10-22 increment's subject)
-#   - `multiboot: memory map parsed` (GRUB's map and the UEFI map
-#     differ in usable-frame counts; both are facts about the firmware,
-#     not about the kernel)
+#   - `multiboot: memory map parsed` and `multiboot: memory map names`
+#     (GRUB's map and the UEFI map differ in usable-frame counts and in
+#     where any RAM above the identity window sits; both are facts about
+#     the firmware, not about the kernel)
 #   - `acpi:` and `acpi reclaim:` (RSDP v0/RSDT vs v2/XSDT and the
 #     presence/absence of REAL AcpiReclaimable regions differ per
 #     firmware; the kernel reports honestly either way)
@@ -20,6 +21,18 @@
 #   - the RTC/timer count lines and the ring-3 preemption counters
 #     (nondeterminism by design: wall-clock seconds, tick counts,
 #     spin iterations)
+#   - `platform:` surface hashes and the `size class` word (both are
+#     derived from the loader's pane width: OVMF's GOP hands the kernel
+#     1280x800 where the BIOS path gets 1024x768, which moves the size
+#     class and therefore every surface hash drawn into that pane)
+#   - the win32 demo's GetTickCount readings (a real monotonic tick
+#     counter: the same code reads a different value in each run)
+#   - the timer self-test's interrupt count (a real hardware timer: the
+#     observed count moves with wall-clock timing)
+#   - the physical frame addresses printed by the tlb, isolated-task,
+#     teardown, ring3-scheduler teardown and isolation rows (which frames
+#     are free at boot depends on the firmware's memory map; the frame
+#     COUNTS and the self-test verdicts stay compared)
 #
 # A residual diff after allowlist removal is a FAIL with the residual
 # printed: the two boot paths ran different KERNEL behaviour, which the
@@ -35,6 +48,10 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
 
 echo "==> running the BIOS gate (qemu_boot_test.sh)"
 ./tools/qemu_boot_test.sh > target/parity-bios.txt 2>&1 || {
@@ -87,12 +104,32 @@ normalize() {
             s/content <= [0-9]+px/content <= CONTW/
         }
         /^  devices: display/ s/-- [0-9]+x[0-9]+ 32bpp/-- RES 32bpp/
+        # the size class is a consequence of the pane width, like RES above.
+        /^  device-mode:/ s/size class [A-Za-z]+/size class CLASS/
+        # a platform identity redraws the same surfaces at the same
+        # geometry; only the hash VALUES move with the loader pane.
+        /^  platform:/ s/surface hash 0x[0-9a-f]+/surface hash HASH/g
+        # GetTickCount is monotonic wall-clock ticks by design.
+        /^  experimental win32-demo self-test:/ s/reading [0-9]+ \(>= [0-9]+\)/reading TICK (>= TICK)/g
+        /^  experimental win32-demo self-test:/ s/CALLED through, reading [0-9]+/CALLED through, reading TICK/g
+        /^  experimental win32-demo self-test:/ s/GetTickCount read [0-9]+ then [0-9]+/GetTickCount read TICK then TICK/
         /^  devices: autoload/ s/in the registry, [0-9]+ bound, [0-9]+ unbound, [0-9]+ absent/in the registry, BOUND-UNBOUND-ABSENT/
         /^  devices:   ata-pio/ s/^  devices:   ata-pio .*/  devices:   ata-pio        storage  ATA-ROW/
         /^  cursor:/ s/\([0-9]+,[0-9]+\)/(XY)/g
+        # a real hardware timer: the observed count moves with wall-clock
+        # timing, like GetTickCount above.
+        /^  timer self-test:/ s/[0-9]+ real hardware timer interrupts/TIMER real hardware timer interrupts/
+        # free frames at boot depend on the firmware memory map; mask the
+        # frame numbers and keep the counts and the verdict text.
+        /^  memory tlb-demo:/ s/PhysAddr\(0x[0-9a-f]+\)/PhysAddr(HEX)/g
+        /^  experimental isolated-tasks:/ s/cr3 0x[0-9a-f]+/cr3 HEX/g
+        /^  experimental teardown-demo: space Y/ s/PML4 \(0x[0-9a-f]+\)/PML4 (HEX)/g
+        /^  experimental ring3-scheduler teardown:/ s/pml4 0x[0-9a-f]+/pml4 HEX/
+        /^  experimental isolation: address space/ s/pml4 0x[0-9a-f]+/pml4 HEX/
     ' \
     | grep -v \
         -e '^  multiboot: memory map parsed' \
+        -e '^  multiboot: memory map names' \
         -e '^  acpi: RSDP' \
         -e '^  acpi reclaim:' \
         -e '^  ata' \

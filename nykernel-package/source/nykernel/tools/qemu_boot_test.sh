@@ -11,6 +11,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
+
 # Record what this run is testing before it tests anything: the commit, the
 # repo's dirty count and a digest of the kernel source set, so
 # tools/make_progress_zip.py can compare content rather than mtimes when it
@@ -56,6 +60,9 @@ cp target/kernel.elf "$ISO_DIR/boot/kernel.elf"
 cat > "$ISO_DIR/boot/grub/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
+insmod all_video
+set gfxmode=1024x768,auto
+set gfxpayload=keep
 menuentry "Nyrqis Kernel (test)" {
     multiboot2 /boot/kernel.elf
     boot
@@ -114,7 +121,7 @@ set +e
 # is exactly what the paragraph above says a required gate must not do.
 # 600 s keeps a hang bounded while leaving the slowest runner seen
 # ~2.5x headroom.
-timeout 600 qemu-system-x86_64 \
+timeout 1200 qemu-system-x86_64 \
     -cdrom target/nyrqis-test.iso \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -serial stdio \

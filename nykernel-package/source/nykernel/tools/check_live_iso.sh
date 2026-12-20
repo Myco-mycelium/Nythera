@@ -14,6 +14,14 @@
 #   behaviour     (--boot) the disc actually boots and reaches the kernel's
 #                 device-mode verdict plus the driver autoload transcript,
 #                 measured through the serial console with -display none.
+#                 It also boots the tablet entry with a USB mouse, moves the
+#                 pointer across clock repaints, and checks the final
+#                 screenshot has no leftover arrow pixels. It sends
+#                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
+#                 requires each shell request line plus QEMU exit. It also
+#                 opens the live shell's file console (F2) and types a
+#                 save/read/list/delete sequence into the in-memory
+#                 filesystem, requiring each memfs serial line.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -32,13 +40,75 @@
 #               /boot/kernel.elf extracted from the disc (the file GRUB loads),
 #               and for the UEFI disc the stub's own "kernel image sha256
 #               computed" line, i.e. the digest it took over the bytes it
-#               loaded (it dies rather than load a kernel that disagrees with
-#               the build's recorded digest). Every run of this script then
+#               loaded (it dies rather than load a kernel that disagrees with it).
+#               Beside the digest, a leg records the usable memory its kernel
+#               counted (the "usable 4KiB frames" line): a count above the
+#               identity window is frames the boot page tables never mapped, so
+#               the gate bounds it rather than trusting the boot verdict alone.
+#
+#               That count cannot show that a BIG guest really was one: on this
+#               host the UEFI leg counts 2033 MiB at the big-leg size and 2025 at
+#               -m 2048,
+#               so a guest that never received the extra RAM would still pass on
+#               the number alone. Every build therefore prints the map fact
+#               itself -- "memory map names RAM at or above the <n> MiB identity
+#               window: <base> + <length>", or "names no RAM ..." -- and each
+#               leg records it as ram_above_window_mib (0 when the kernel named
+#               none) plus ram_above_window_base. A big leg whose kernel named
+#               no such region FAILS: the guest it measured was not bigger than
+#               the 2GiB one in the only way that matters. A 2GiB leg is expected
+#               to name none and records that it did, which is what makes the
+#               pair evidence instead of two similar counts.
+#               A leg that never reached its verdict records neither: no booted
+#               kernel and no usable count, because a digest or a frame count
+#               left behind by a boot that died is evidence the leg does not
+#               have. A red leg's transcript still holds both for the reader.
+#               Every run of this script then
 #               compares the receipt with the artefacts on disk, and a receipt
 #               that names a different kernel or a different ISO fails the
 #               check: no rebuild can silently inherit an old boot claim, it
 #               has to earn a new one by booting again. A receipt records the
 #               legs THAT run measured, so the full claim is the both-flag run.
+#
+#               A PASS is held to ALL FOUR legs, though: a receipt that reads
+#               PASS but covers only two (a --boot-only run, or a host that
+#               could not give QEMU the big-leg size) FAILS this check rather than
+#               reading
+#               as the boot claim for these discs. The big legs are the only
+#               ones that can see a kernel whose frame count or fault sits above
+#               the identity window, so a PASS that never ran them is evidence
+#               about a smaller machine, not about what is in dist/. The legs it
+#               did record are quoted and every missing one is accounted for, so
+#               the refusal says what to run and where: --boot --uefi-boot on a
+#               host with the big-leg size. A host without that RAM can still mint
+#               the
+#               two-leg receipt (it is not a kernel verdict), but it cannot mint
+#               a green gate.
+#
+# Both boot legs run at TWO RAM sizes: -m 2048 (the long-standing coverage)
+# and the big-leg size, BIG_RAM_MIB (6144 by default; override it with
+# NYKERNEL_LIVE_ISO_BIG_RAM_MIB). The big runs are not redundant: below 4GiB
+# firmware can only place memory inside the kernel's 4GiB identity window, so
+# a stub loaded at its 5GiB preferred ImageBase -- the bug that killed the
+# first 8GiB UEFI boot while every 2GiB boot passed -- is unreachable on the
+# smaller machine. The big legs need that much host RAM QEMU can actually
+# allocate. 6144 is chosen, not inherited: the legs only have to cross the
+# 4GiB identity window, and the big-leg size leaves 2GiB above it while still
+# fitting a
+# host with 8GiB of RAM. The earlier 8GiB guest did not fit such a machine --
+# QEMU refused it here ("cannot set up guest memory 'pc.ram'") -- which
+# quietly turned a portable check into a machine-specific one. The size is
+# one variable, so a bigger host can raise it without touching a leg.
+# When this
+# host cannot give QEMU that much, QEMU exits before the guest runs and says so
+# on stderr ("cannot set up guest memory"); that leg is reported as SKIP and
+# left out of the receipt, which records only the legs actually measured. A
+# machine limit must not read as a kernel that failed to boot. Such a leg is
+# still NAMED in the receipt, under "skipped", with QEMU's own stderr line: an
+# absent leg and a leg the machine could not run otherwise look identical in
+# "legs", and a two-leg receipt must not leave the reader guessing which one it
+# is holding. tools/live_iso_selfcheck.sh refuses to run against a receipt that
+# does not carry all four legs, and quotes this reason when there is one.
 #
 # The OTHER half of that contract -- that a disc which cannot boot drives this
 # gate red and mints FAIL instead of inheriting the PASS already on disk -- is
@@ -55,12 +125,26 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-# See tools/win_toolchain.sh: on Windows this supplies QEMU, xorriso and the
-# ELF/PE binutils dispatchers; on Linux it is not reached.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    # shellcheck disable=SC1091
-    source tools/win_toolchain.sh || exit 1
-fi
+# QEMU/GRUB/binutils on a Windows host come from the one shared file (a
+# no-op on Linux); tools/check_toolchain_sourcing.sh requires this line.
+source tools/boot_env.sh || exit 1
+
+# The big-leg guest size, in MiB -- the ONE place this number lives. Both
+# discs boot at -m $BIG_RAM_MIB as well as -m 2048, and each leg is named
+# after the size it actually ran (bios-<MiB> / uefi-<MiB>), so an override
+# cannot be mistaken for the default in a receipt. 6144 is the default
+# because the legs only have to cross the kernel's 4GiB identity window: it
+# leaves 2GiB above it and still fits a host with 8GiB of RAM, where an 8GiB
+# guest was refused outright ("cannot set up guest memory"). Raise it on a
+# bigger host with NYKERNEL_LIVE_ISO_BIG_RAM_MIB=8192; tools/live_iso_selfcheck.sh
+# reads the same variable and hands it to this gate.
+BIG_RAM_MIB="${NYKERNEL_LIVE_ISO_BIG_RAM_MIB:-6144}"
+[[ "$BIG_RAM_MIB" =~ ^[0-9]+$ ]] || {
+    echo "NYKERNEL_LIVE_ISO_BIG_RAM_MIB must be guest MiB as an integer, got '$BIG_RAM_MIB'" >&2
+    exit 2
+}
+BIG_LEG_BIOS="bios-$BIG_RAM_MIB"
+BIG_LEG_UEFI="uefi-$BIG_RAM_MIB"
 
 ISO="dist/nyrqis-live.iso"
 BOOT=0
@@ -89,6 +173,46 @@ KERNEL_BUILD_SHA=""
 [[ -s "$KERNEL_SHA_FILE" ]] && KERNEL_BUILD_SHA="$(tr -d '\n\r' < "$KERNEL_SHA_FILE")"
 LEG_BIOS=""
 LEG_UEFI=""
+LEG_BIOS_BIG=""
+LEG_UEFI_BIG=""
+HOST_SKIPS=0
+# Why a big leg was not measured, in QEMU's words -- minted into the receipt.
+SKIP_BIOS_BIG=""
+SKIP_UEFI_BIG=""
+# What each leg's kernel counted as usable, taken from its own transcript.
+REC_BIOS_USABLE_MIB=""
+REC_BIOS_BIG_USABLE_MIB=""
+REC_UEFI_USABLE_MIB=""
+REC_UEFI_BIG_USABLE_MIB=""
+# And the map fact the usable count cannot carry: the first Available region at
+# or above the identity window, from the kernel's own report. Base is empty when
+# the kernel named none; the MiB figure is 0 then (a measured absence) and empty
+# only when the leg produced no such line at all.
+REC_BIOS_ABOVE_BASE=""
+REC_BIOS_ABOVE_MIB=""
+REC_BIOS_BIG_ABOVE_BASE=""
+REC_BIOS_BIG_ABOVE_MIB=""
+REC_UEFI_ABOVE_BASE=""
+REC_UEFI_ABOVE_MIB=""
+REC_UEFI_BIG_ABOVE_BASE=""
+REC_UEFI_BIG_ABOVE_MIB=""
+
+# The reason the receipt records for a leg it did not measure. Exit 1 when
+# there is no such entry, which is how an older, two-leg receipt reads.
+receipt_skipped_reason() {
+    python3 - "$RECEIPT" "$1" <<'PY'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+for entry in doc.get("skipped") or []:
+    if entry.get("leg") == sys.argv[2] and entry.get("reason"):
+        print(entry["reason"])
+        sys.exit(0)
+sys.exit(1)
+PY
+}
 
 # One field out of the receipt, addressed as a dotted path. Exit 1 when the
 # receipt, the path or the value is absent -- callers treat that as "no claim".
@@ -117,10 +241,21 @@ PY
 mint_receipt() {
     RECEIPT_PATH="$RECEIPT" REC_VERDICT="$1" \
     REC_KERNEL="$KERNEL_BUILD_SHA" REC_BIOS="$LEG_BIOS" REC_UEFI="$LEG_UEFI" \
+    REC_BIOS_BIG="$LEG_BIOS_BIG" REC_UEFI_BIG="$LEG_UEFI_BIG" \
+    REC_BIOS_USABLE="$REC_BIOS_USABLE_MIB" REC_BIOS_BIG_USABLE="$REC_BIOS_BIG_USABLE_MIB" \
+    REC_UEFI_USABLE="$REC_UEFI_USABLE_MIB" REC_UEFI_BIG_USABLE="$REC_UEFI_BIG_USABLE_MIB" \
+    REC_BIOS_ABOVE_BASE="$REC_BIOS_ABOVE_BASE" REC_BIOS_ABOVE_MIB="$REC_BIOS_ABOVE_MIB" \
+    REC_BIOS_BIG_ABOVE_BASE="$REC_BIOS_BIG_ABOVE_BASE" REC_BIOS_BIG_ABOVE_MIB="$REC_BIOS_BIG_ABOVE_MIB" \
+    REC_UEFI_ABOVE_BASE="$REC_UEFI_ABOVE_BASE" REC_UEFI_ABOVE_MIB="$REC_UEFI_ABOVE_MIB" \
+    REC_UEFI_BIG_ABOVE_BASE="$REC_UEFI_BIG_ABOVE_BASE" REC_UEFI_BIG_ABOVE_MIB="$REC_UEFI_BIG_ABOVE_MIB" \
+    REC_SKIP_BIOS_BIG="$SKIP_BIOS_BIG" REC_SKIP_UEFI_BIG="$SKIP_UEFI_BIG" \
+    REC_BIG_RAM="$BIG_RAM_MIB" \
     python3 - <<'PY'
 import json, os, time
 
-def leg(spec, iso, source):
+big_ram = int(os.environ["REC_BIG_RAM"])
+
+def leg(spec, iso, source, ram, usable, above_base, above_mib):
     if not spec:
         return None
     verdict, iso_sha, booted_kernel = spec.split(":", 2)
@@ -128,10 +263,26 @@ def leg(spec, iso, source):
     return {
         "iso": iso,
         "iso_sha256": iso_sha or None,
+        "ram_mib": ram,
         "verdict": verdict,
         "booted_kernel_sha256": booted_kernel or None,
         "booted_kernel_source": source,
         "matches_build_digest": bool(booted_kernel and build and booted_kernel == build),
+        "usable_mib": int(usable) if usable else None,
+        "usable_mib_source": (
+            "the kernel's 'usable 4KiB frames' line in this leg's serial transcript"
+            if usable else None
+        ),
+        # The map fact the usable count cannot carry: 0 MiB means the kernel
+        # explicitly named no RAM at or above the identity window, None means
+        # the leg produced no such line (and therefore no evidence either way).
+        "ram_above_window_mib": int(above_mib) if above_mib != "" else None,
+        "ram_above_window_base": above_base or None,
+        "ram_above_window_source": (
+            "the kernel's 'memory map names RAM at or above the <n> MiB identity window' "
+            "line (or 'names no RAM ...') in this leg's serial transcript"
+            if above_mib != "" else None
+        ),
     }
 
 doc = {
@@ -143,23 +294,72 @@ doc = {
     "legs": {},
 }
 bios = leg(os.environ.get("REC_BIOS", ""), "dist/nyrqis-live.iso",
-           "/boot/kernel.elf inside the disc -- the file GRUB loaded")
+           "/boot/kernel.elf inside the disc -- the file GRUB loaded", 2048,
+           os.environ.get("REC_BIOS_USABLE", ""),
+           os.environ.get("REC_BIOS_ABOVE_BASE", ""), os.environ.get("REC_BIOS_ABOVE_MIB", ""))
 uefi = leg(os.environ.get("REC_UEFI", ""), "dist/nyrqis-live-uefi.iso",
-           "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)")
-if bios:
-    doc["legs"]["bios"] = bios
-if uefi:
-    doc["legs"]["uefi"] = uefi
+           "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", 2048,
+           os.environ.get("REC_UEFI_USABLE", ""),
+           os.environ.get("REC_UEFI_ABOVE_BASE", ""), os.environ.get("REC_UEFI_ABOVE_MIB", ""))
+bios8 = leg(os.environ.get("REC_BIOS_BIG", ""), "dist/nyrqis-live.iso",
+            "/boot/kernel.elf inside the disc -- the file GRUB loaded", big_ram,
+            os.environ.get("REC_BIOS_BIG_USABLE", ""),
+            os.environ.get("REC_BIOS_BIG_ABOVE_BASE", ""), os.environ.get("REC_BIOS_BIG_ABOVE_MIB", ""))
+uefi8 = leg(os.environ.get("REC_UEFI_BIG", ""), "dist/nyrqis-live-uefi.iso",
+            "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)", big_ram,
+            os.environ.get("REC_UEFI_BIG_USABLE", ""),
+            os.environ.get("REC_UEFI_BIG_ABOVE_BASE", ""), os.environ.get("REC_UEFI_BIG_ABOVE_MIB", ""))
+for name, entry in (("bios", bios), ("uefi", uefi), (f"bios-{big_ram}", bios8), (f"uefi-{big_ram}", uefi8)):
+    if entry:
+        doc["legs"][name] = entry
+
+# A leg the host could not run is evidence too: it says what this machine is
+# not, and without it a two-leg receipt cannot be told from an older gate's.
+skipped = []
+for name, reason in ((f"bios-{big_ram}", os.environ.get("REC_SKIP_BIOS_BIG", "")),
+                     (f"uefi-{big_ram}", os.environ.get("REC_SKIP_UEFI_BIG", ""))):
+    if reason:
+        skipped.append({
+            "leg": name,
+            "ram_mib": big_ram,
+            "reason": reason,
+            "reason_source": "qemu's stderr, from the start-up that refused the guest RAM",
+        })
+if skipped:
+    doc["skipped"] = skipped
 path = os.environ["RECEIPT_PATH"]
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as out:
-    json.dump(doc, out, indent=2, sort_keys=True)
-    out.write("\n")
-os.replace(tmp, path)
+# Same claim, same file: do not bump 'generated' or rewrite the receipt when
+# every measured field matches, so a passing run leaves the tree clean.
+old = None
+try:
+    with open(path, encoding="utf-8") as inp:
+        old = json.load(inp)
+except Exception:
+    old = None
+if isinstance(old, dict):
+    old_body = {k: v for k, v in old.items() if k != "generated"}
+    new_body = {k: v for k, v in doc.items() if k != "generated"}
+    if old_body == new_body and isinstance(old.get("generated"), str):
+        doc = old
+        write = False
+    else:
+        write = True
+else:
+    write = True
+if write:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as out:
+        json.dump(doc, out, indent=2, sort_keys=True)
+        out.write("\n")
+    os.replace(tmp, path)
 print(f"receipt: {path}")
 for name in sorted(doc["legs"]):
     entry = doc["legs"][name]
-    print(f"         {name}: {entry['verdict']}, booted kernel {entry['booted_kernel_sha256'] or 'unrecorded'}")
+    print(f"         {name}: {entry['verdict']}, booted kernel {entry['booted_kernel_sha256'] or 'unrecorded'}, "
+          f"usable {entry['usable_mib'] if entry['usable_mib'] is not None else 'unrecorded'} MiB, "
+          f"RAM above window {entry['ram_above_window_mib'] if entry['ram_above_window_mib'] is not None else 'unrecorded'} MiB")
+for entry in doc.get("skipped", []):
+    print(f"         skipped {entry['leg']}: {entry['reason']}")
 print(f"         kernel this claim covers: {doc['kernel_sha256'] or 'unrecorded'}")
 PY
 }
@@ -227,62 +427,873 @@ else
     echo "  note: xorriso absent -- attribution check skipped (install xorriso)"
 fi
 
+# Did this boot never happen because the HOST could not furnish the guest RAM?
+# $1 is the RAM the leg asked for, $2 that boot's QEMU stderr. QEMU refuses to
+# start in that case (it exits before the guest runs) and says so on stderr --
+# "cannot set up guest memory 'pc.ram'" on this Windows build, other wordings
+# elsewhere -- so this is evidence about the machine, not about the disc.
+# Only the big legs may be skipped this way: a 2GiB refusal means the gate's
+# own machine cannot run the long-standing leg, which is a harness fault and
+# must stay red rather than quietly shrinking the claim.
+host_ram_refusal() {
+    local ram="$1" err="$2"
+    [[ "$ram" == "$BIG_RAM_MIB" ]] || return 1
+    [[ -s "$err" ]] || return 1
+    grep -qiE "cannot set up guest memory|cannot allocate|failed to allocate|out of memory|not enough memory" "$err"
+}
+
+# Report a big leg the host could not run, in the gate's own output and in
+# words that cannot be mistaken for a kernel verdict. The leg's LEG_* variable
+# stays empty, so "legs" lists only what was measured -- but the leg is not
+# silently gone: its name and QEMU's own refusal go into "skipped", so whoever
+# reads the receipt can tell a machine limit from a gate that never had the leg.
+# $3 is the leg name (bios-<MiB> / uefi-<MiB>).
+skip_host_ram() {
+    local ram="$1" err="$2" leg="$3" reason
+    reason="$(sed -n '1p' "$err" | tr -d '\r')"
+    case "$leg" in
+        "$BIG_LEG_BIOS") SKIP_BIOS_BIG="$reason" ;;
+        "$BIG_LEG_UEFI") SKIP_UEFI_BIG="$reason" ;;
+    esac
+    HOST_SKIPS=$((HOST_SKIPS + 1))
+    echo "  SKIP: -m $ram needs ${BIG_RAM_MIB}MiB of guest RAM this host cannot give QEMU (it refused to start: $reason)"
+    echo "        that is a limit of the machine running the gate, NOT a verdict about this disc; the receipt records it under 'skipped'"
+}
+
+# The kernel prints the memory it counted once, before the verdict:
+#   multiboot: memory map parsed, 786303 usable 4KiB frames (3071 MiB)
+# That number is the evidence that a boot saw the RAM below the identity window
+# -- and nothing above it, which is what the big legs exist to expose.
+usable_mib_from() {
+    sed -n 's/.*usable 4KiB frames (\([0-9][0-9]*\) MiB).*/\1/p' "$1" | tail -1
+}
+
+# The window's size, read from its ONE definition rather than repeated here.
+identity_window_mib() {
+    local expr
+    expr="$(sed -n 's/.*pub const IDENTITY_WINDOW_BYTES: *u64 *= *\([^;]*\);.*/\1/p' src/identity_window.rs | head -1)"
+    [[ -n "$expr" ]] || return 1
+    python3 -c "print(int($expr) // (1024 * 1024))" 2>/dev/null
+}
+
+# A count above the window means the frame allocator counted memory the boot
+# page tables never mapped -- the first write there triple-faults. Below 4GiB
+# every frame is inside the window, so only a big guest can show this at all.
+check_identity_window() {
+    local usable="$1" ram="$2" log="$3" window
+    if [[ -z "$usable" ]]; then
+        bad "the -m $ram boot printed no usable-memory line -- the kernel's frame count cannot be checked (see $log)"
+        return
+    fi
+    window="$(identity_window_mib || true)"
+    if [[ -z "$window" ]]; then
+        echo "  note: could not read IDENTITY_WINDOW_BYTES from src/identity_window.rs -- $usable MiB usable left unbounded"
+        return
+    fi
+    if [[ "$usable" -gt "$window" ]]; then
+        bad "the kernel counted $usable MiB usable at -m $ram, above the ${window} MiB identity window -- it counted frames a 32-bit pointer cannot reach"
+    else
+        ok "and it counted $usable MiB usable, inside the ${window} MiB identity window (-m $ram)"
+    fi
+}
+
+# ---- RAM above the identity window: the big-guest evidence ---------------
+# A 2GiB guest cannot have any, so the big legs exist to see something the
+# small ones cannot. The usable count is a weak witness (2033 MiB against 2025
+# on this host), so each leg also records the map fact the kernel prints, and an
+# big leg that names none FAILS rather than passing on a number two digits
+# larger than the small leg's.
+#
+# Echoes "<base> <length>" when the map names a region at/above the window,
+# "none" when it explicitly names none, and NOTHING when the transcript has no
+# such line -- an older kernel is not evidence about this guest.
+ram_above_window_from() {
+    local log="$1"
+    if grep -q "memory map names RAM at or above the .*identity window:" "$log" 2>/dev/null; then
+        sed -n 's/.*identity window: \(0x[0-9a-f]*\) + \(0x[0-9a-f]*\).*/\1 \2/p' "$log" | tail -1
+    elif grep -q "memory map names no RAM at or above the .*identity window" "$log" 2>/dev/null; then
+        echo none
+    fi
+}
+
+# Judge that fact and record it. RAM_ABOVE_BASE / RAM_ABOVE_MIB are what the
+# receipt takes: 0 MiB means the kernel named none (a measured absence), empty
+# means the leg produced no evidence. Only the big legs require a region.
+RAM_ABOVE_BASE=""
+RAM_ABOVE_MIB=""
+check_ram_above_window() {
+    local ram="$1" seen="$2" log="$3" base length mib
+    RAM_ABOVE_BASE=""
+    RAM_ABOVE_MIB=""
+    if [[ -z "$seen" ]]; then
+        bad "the -m $ram boot printed no memory-map line about RAM at or above the identity window -- the kernel predates that report, so a big guest cannot be told from a small one (see $log)"
+        return
+    fi
+    if [[ "$seen" == "none" ]]; then
+        if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+            bad "the -m $ram boot's map named NO RAM at or above the identity window -- this guest never received the memory the ${BIG_RAM_MIB}MiB legs exist to test, so its PASS would be a claim about a 2GiB machine (see $log)"
+        else
+            RAM_ABOVE_MIB=0
+            ok "and its map named no RAM at or above the identity window (-m $ram), as a 2GiB guest should"
+        fi
+        return
+    fi
+    base="${seen%% *}"
+    length="${seen##* }"
+    mib=$(( length / 1048576 ))
+    if [[ "$mib" -le 0 ]]; then
+        bad "the -m $ram boot's map named RAM at or above the identity window with no usable length ($base + $length) -- that is not evidence of a bigger guest"
+        return
+    fi
+    RAM_ABOVE_BASE="$base"
+    RAM_ABOVE_MIB="$mib"
+    ok "and its map names RAM at or above the identity window at $base + $length ($mib MiB) (-m $ram)"
+}
+
+# Boot the BIOS disc at $1 MiB and require the transcript the verdict needs.
+# Wait for the TRANSCRIPT, not for a wall clock: a live disc stays up (there
+# is no exit of its own), but a fixed timeout is a claim about how fast the
+# chain prints, and the platform identity cycle redraws five full surfaces
+# before the device transcript -- a 120 s cut ended such a log mid-cycle on a
+# disc that was booting fine. The poll stops when the evidence is in and
+# still bounds a real hang.
+bios_boot_transcript() {
+    local ram="$1" log="$2"
+    rm -f "$log" "$log.qemu"
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m "$ram" -serial "file:$log" -display none -no-reboot \
+        >/dev/null 2>"$log.qemu" &
+    local pid=$!
+    for _ in $(seq 1 900); do
+        if grep -q "device-mode: desktop (source: kernel cmdline)" "$log" 2>/dev/null \
+           && grep -q "devices:   framebuffer    display  bound" "$log" 2>/dev/null \
+           && grep -q "devices:   ps2-aux        input    bound" "$log" 2>/dev/null; then
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    grep -q "device-mode: desktop (source: kernel cmdline)" "$log" \
+       && grep -q "devices:   framebuffer    display  bound" "$log" \
+       && grep -q "devices:   ps2-aux        input    bound" "$log" \
+       && grep -q "read-back verified" "$log"
+}
+
+# QEMU on Windows needs a native path for its screendump target; an MSYS
+# /c/... path is not one. On Unix hosts cygpath is absent and the path passes
+# through unchanged.
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+# Boots the disc's own tablet entry with a USB mouse, moves the pointer across
+# several clock repaints, and requires the final screenshot (after the arrow
+# hides) to have no leftover arrow pixels. The top bar clock and the home
+# clock band change by design, so the comparison ignores those two areas.
+pointer_ghost_check() {
+    local log="target/live-iso-pointer.log"
+    local qlog="target/live-iso-pointer.qemu.log"
+    local base="target/live-iso-pointer-baseline.ppm"
+    local mid="target/live-iso-pointer-mid.ppm"
+    local after="target/live-iso-pointer-after.ppm"
+    local port=$((6100 + RANDOM % 300))
+    local qpid="" drain="" mon_open=0
+
+    rm -f "$log" "$qlog" "$base" "$mid" "$after"
+
+    cleanup_pointer() {
+        if [[ "$mon_open" -eq 1 ]]; then
+            printf 'quit\n' >&3 2>/dev/null || true
+        fi
+        if [[ -n "$drain" ]]; then
+            kill "$drain" 2>/dev/null || true
+        fi
+        if [[ "$mon_open" -eq 1 ]]; then
+            exec 3>&- 2>/dev/null || true
+        fi
+        if [[ -n "$qpid" ]]; then
+            local i=0
+            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if kill -0 "$qpid" 2>/dev/null; then
+                if [[ -r "/proc/$qpid/winpid" ]]; then
+                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
+                else
+                    kill "$qpid" 2>/dev/null || true
+                fi
+            fi
+            wait "$qpid" 2>/dev/null || true
+        fi
+    }
+
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0 \
+        -serial "file:$log" -display none -vga std \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
+        >"$qlog" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            mon_open=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$mon_open" -ne 1 ]]; then
+        bad "the pointer check could not open the QEMU monitor (see $qlog)"
+        cleanup_pointer
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    drain=$!
+
+    # GRUB's menu is on the display: pick the second entry, "Nyrqis (tablet)".
+    sleep 2.5
+    printf 'sendkey down\n' >&3
+    sleep 0.4
+    printf 'sendkey ret\n' >&3
+
+    local waited=0
+    while [[ $waited -lt 300 ]]; do
+        grep -aq "device-mode: tablet (source: kernel cmdline)" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "device-mode: tablet (source: kernel cmdline)" "$log" 2>/dev/null; then
+        bad "the pointer check did not boot the tablet entry from $ISO (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+
+    waited=0
+    while [[ $waited -lt 1200 ]]; do
+        grep -aq "shell: live session" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+        bad "the pointer check did not reach the live shell (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+    if ! grep -aq "pointer: session armed -- USB" "$log" 2>/dev/null; then
+        bad "the pointer check reached the shell without a USB pointer armed (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+
+    # The kernel names the two areas its clock repaints by design, using the
+    # same layout functions that draw them. Read them from the boot log so
+    # the check follows the shell layout and the actual panel width.
+    local geom top cx cy cw ch
+    geom="$(tr -d '\r' < "$log" | sed -n 's/^  shell: ignore-areas top=\([0-9][0-9]*\) clock=\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\)$/\1 \2 \3 \4 \5/p' | tail -1)"
+    if [[ -z "$geom" ]]; then
+        bad "the pointer check found no ignore-areas line in the shell log (see $log)"
+        cleanup_pointer
+        return 1
+    fi
+    read -r top cx cy cw ch <<< "$geom"
+
+    sleep 3
+
+    shot_pointer() {
+        local rel="$1" nat size prev=0
+        nat="$(native_path "$rel")"
+        rm -f "$rel"
+        printf 'screendump %s\n' "$nat" >&3
+        local i=0
+        while [[ $i -lt 80 ]]; do
+            # A non-empty file may still be half written; wait until its size
+            # stays the same across one poll before Python reads it.
+            if [[ -s "$rel" ]]; then
+                size="$(wc -c < "$rel" 2>/dev/null | tr -d ' ')"
+                if [[ -n "$size" && "$size" == "$prev" ]]; then
+                    return 0
+                fi
+                prev="$size"
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+        return 1
+    }
+
+    pointer_python() {
+        python3 - "$@" <<'PY'
+import sys
+
+mode = sys.argv[1]
+if mode == "mid":
+    base_path, mid_path = sys.argv[2:4]
+    top, cx, cy, cw, ch = (int(v) for v in sys.argv[4:9])
+else:
+    base_path, mid_path, after_path = sys.argv[2:5]
+    top, cx, cy, cw, ch = (int(v) for v in sys.argv[5:10])
+
+
+def read_ppm(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    fields = []
+    i = 0
+    while len(fields) < 4:
+        while i < len(data) and data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b"#":
+            while i < len(data) and data[i] != 0x0A:
+                i += 1
+            continue
+        start = i
+        while i < len(data) and not data[i:i + 1].isspace():
+            i += 1
+        fields.append(data[start:i])
+    i += 1
+    if fields[0] != b"P6" or int(fields[3]) != 255:
+        raise SystemExit("%s is not an 8-bit P6 PPM" % path)
+    w, h = int(fields[1]), int(fields[2])
+    return w, h, data[i:]
+
+
+def diff(a, b, ignore):
+    w, h, pa = a
+    w2, h2, pb = b
+    if (w, h) != (w2, h2):
+        raise SystemExit("screenshot sizes differ: %dx%d vs %dx%d" % (w, h, w2, h2))
+    count = 0
+    for y in range(h):
+        row = y * w * 3
+        for x in range(w):
+            if any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in ignore):
+                continue
+            off = row + x * 3
+            if pa[off:off + 3] != pb[off:off + 3]:
+                count += 1
+    return count
+
+
+base = read_ppm(base_path)
+w, h, _ = base
+# The kernel's own ignore-areas line names the two areas the clock changes by
+# design: the top bar and the home clock band, in this boot's real geometry.
+ignore = ((0, 0, w, top), (cx, cy, cx + cw, cy + ch))
+mid_shot = read_ppm(mid_path)
+
+if mode == "mid":
+    sys.exit(0 if diff(base, mid_shot, ignore) > 0 else 1)
+
+errors = []
+if diff(base, mid_shot, ignore) == 0:
+    errors.append("mid shows no pointer arrow")
+count = diff(base, read_ppm(after_path), ignore)
+if count != 0:
+    errors.append("after shows %d leftover pixel(s)" % count)
+if errors:
+    print("; ".join(errors))
+    sys.exit(1)
+print("mid has the arrow; after: 0 leftover pixels")
+PY
+    }
+
+    pointer_mid_has_arrow() {
+        pointer_python mid "$base" "$mid" "$top" "$cx" "$cy" "$cw" "$ch"
+    }
+
+    local shots_ok=1
+    shot_pointer "$base" || shots_ok=0
+    # Sweep the pointer across several clock ticks, keeping the arrow drawn
+    # while the top bar repaints once per second.
+    for _ in $(seq 1 12); do
+        printf 'mouse_move -35 25\n' >&3
+        sleep 0.25
+    done
+    for _ in $(seq 1 12); do
+        printf 'mouse_move 45 -30\n' >&3
+        sleep 0.25
+    done
+    for _ in $(seq 1 20); do
+        printf 'mouse_move 25 15\n' >&3
+        sleep 0.3
+    done
+    # The arrow hides about a second after the last motion. Dump while a move
+    # is fresh, and if the dump still catches a hidden window on a slow host,
+    # wiggle again and retry before judging the screen.
+    for _ in $(seq 1 8); do
+        printf 'mouse_move 25 15\n' >&3
+        sleep 0.2
+        shot_pointer "$mid" || { shots_ok=0; break; }
+        pointer_mid_has_arrow && break
+        sleep 0.2
+    done
+    # Stop moving so the arrow hides (~1 s), then take the final screenshot.
+    sleep 3.5
+    shot_pointer "$after" || shots_ok=0
+
+    printf 'quit\n' >&3
+    sleep 1
+    cleanup_pointer
+
+    if [[ "$shots_ok" -ne 1 ]]; then
+        bad "the pointer check could not take a screenshot (see $qlog)"
+        return 1
+    fi
+
+    local verdict
+    if verdict="$(pointer_python verdict "$base" "$mid" "$after" "$top" "$cx" "$cy" "$cw" "$ch")"; then
+        ok "the tablet entry boots with a USB mouse, the pointer moves across clock repaints, and the screen has no leftover arrow pixels ($verdict)"
+    else
+        bad "the pointer ghost-arrow check failed: $verdict (screenshots in target/live-iso-pointer-*.ppm, log $log)"
+    fi
+}
+
 if [[ "$BOOT" == "1" ]]; then
-    echo "==> behaviour (headless boot of the disc)"
-    LEG_FAILS=$FAILS
+    echo "==> behaviour (headless boot of the disc, 2GiB and ${BIG_RAM_MIB}MiB)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 || { bad "qemu-system-x86_64 missing"; }
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then
-        LOG=target/live-iso-check.log
-        rm -f "$LOG"
-        # Wait for the TRANSCRIPT, not for a wall clock. A live disc stays up
-        # (there is no exit of its own), but a fixed timeout is a claim about
-        # how fast the chain prints, and the platform identity cycle redraws
-        # five full surfaces before the device transcript: a 120 s cut ended
-        # this log in the middle of that cycle on a disc that was booting fine.
-        # The poll waits for the very lines the verdict below asserts, so it
-        # stops when the evidence is in and still bounds a real hang.
-        qemu-system-x86_64 \
-            -cdrom "$ISO" -m 512 -serial "file:$LOG" -display none -no-reboot \
-            >/dev/null 2>&1 &
-        BIOS_PID=$!
-        for _ in $(seq 1 900); do
-            if grep -q "device-mode: desktop (source: kernel cmdline)" "$LOG" 2>/dev/null \
-               && grep -q "devices:   framebuffer    display  bound" "$LOG" 2>/dev/null \
-               && grep -q "devices:   ps2-aux        input    bound" "$LOG" 2>/dev/null; then
-                break
+        for ram in 2048 "$BIG_RAM_MIB"; do
+            LEG_FAILS=$FAILS
+            case "$ram" in
+                "$BIG_RAM_MIB") LEG_NAME="$BIG_LEG_BIOS" ;;
+                *)    LEG_NAME=bios ;;
+            esac
+            LOG="target/live-iso-check-$ram.log"
+            if bios_boot_transcript "$ram" "$LOG"; then
+                ok "the disc boots the default entry, selects desktop, binds framebuffer + ps2-aux and verifies the display (-m $ram)"
+            elif host_ram_refusal "$ram" "$LOG.qemu"; then
+                skip_host_ram "$ram" "$LOG.qemu" "$LEG_NAME"
+                continue
+            else
+                bad "the disc did not reach the kernel's device-mode/autoload verdict at -m $ram (see $LOG)"
+                grep -E "device-mode|devices:" "$LOG" | sed 's/^/        /' | head -8
+                [[ -s "$LOG.qemu" ]] && sed -n '1,2s/^/        qemu: /p' "$LOG.qemu"
             fi
-            kill -0 "$BIOS_PID" 2>/dev/null || break
-            sleep 1
+            # The boot verdict is evidence about a kernel, so name it: the
+            # digest of the /boot/kernel.elf taken out of the image that was
+            # just booted. Whatever the tree built elsewhere is irrelevant.
+            # A leg that never reached the verdict booted nothing, so it names
+            # no kernel either: ${EMBEDDED} would come from the disc rather than
+            # from a boot, and a booted_kernel_sha256 that a failed boot filled
+            # in reads as evidence it does not have.
+            BOOTED_KERNEL=""
+            USABLE_MIB=""
+            if [[ $FAILS -eq $LEG_FAILS ]]; then
+                BOOTED_KERNEL="${EMBEDDED:-}"
+                if [[ -z "$BOOTED_KERNEL" ]]; then
+                    bad "the BIOS boot at -m $ram cannot be tied to a kernel digest (no extracted /boot/kernel.elf -- is xorriso installed?)"
+                elif [[ -n "$KERNEL_BUILD_SHA" && "$EMBEDDED" != "$KERNEL_BUILD_SHA" ]]; then
+                    bad "the disc booted kernel $EMBEDDED at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the image is not this build"
+                else
+                    ok "and the kernel it booted is $EMBEDDED -- the build the tree records (-m $ram)"
+                fi
+                USABLE_MIB="$(usable_mib_from "$LOG")"
+                check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                check_ram_above_window "$ram" "$(ram_above_window_from "$LOG")" "$LOG"
+                if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                    REC_BIOS_BIG_USABLE_MIB="$USABLE_MIB"
+                    REC_BIOS_BIG_ABOVE_BASE="$RAM_ABOVE_BASE"
+                    REC_BIOS_BIG_ABOVE_MIB="$RAM_ABOVE_MIB"
+                else
+                    REC_BIOS_USABLE_MIB="$USABLE_MIB"
+                    REC_BIOS_ABOVE_BASE="$RAM_ABOVE_BASE"
+                    REC_BIOS_ABOVE_MIB="$RAM_ABOVE_MIB"
+                fi
+            else
+                echo "  note: -m $ram did not reach the verdict, so this leg names no booted kernel"
+            fi
+            LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):$BOOTED_KERNEL"
+            if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                LEG_BIOS_BIG="$LEG_SPEC"
+            else
+                LEG_BIOS="$LEG_SPEC"
+            fi
         done
-        kill "$BIOS_PID" 2>/dev/null
-        wait "$BIOS_PID" 2>/dev/null
-        if grep -q "device-mode: desktop (source: kernel cmdline)" "$LOG" \
-           && grep -q "devices:   framebuffer    display  bound" "$LOG" \
-           && grep -q "devices:   ps2-aux        input    bound" "$LOG" \
-           && grep -q "read-back verified" "$LOG"; then
-            ok "the disc boots the default entry, selects desktop, binds framebuffer + ps2-aux and verifies the display"
-        else
-            bad "the disc did not reach the kernel's device-mode/autoload verdict (see $LOG)"
-            grep -E "device-mode|devices:" "$LOG" | sed 's/^/        /' | head -8
-        fi
-        # The boot verdict is evidence about a kernel, so name it: the digest
-        # of the /boot/kernel.elf taken out of the image that was just booted.
-        # Whatever the tree built elsewhere is irrelevant here.
-        if [[ -z "${EMBEDDED:-}" ]]; then
-            bad "the BIOS boot cannot be tied to a kernel digest (no extracted /boot/kernel.elf -- is xorriso installed?)"
-        elif [[ -n "$KERNEL_BUILD_SHA" && "$EMBEDDED" != "$KERNEL_BUILD_SHA" ]]; then
-            bad "the disc booted kernel $EMBEDDED but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the image is not this build"
-        else
-            ok "and the kernel it booted is $EMBEDDED -- the build the tree records"
-        fi
-        LEG_BIOS="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$ISO" | cut -d' ' -f1):${EMBEDDED:-}"
     fi
 fi
 
+# The pointer ghost-arrow check is part of the --boot gate: the tablet entry
+# with a USB mouse, moved across clock repaints, must leave no arrow pixels.
+# Boot the default disc entry, wait for the live shell, send one key
+# combination over the QEMU monitor, and require the shell's serial request
+# line and a QEMU exit. With -no-reboot a guest reset ends QEMU, and ACPI S5
+# also makes QEMU exit, so both are observed from outside the guest.
+# $1 is the check name, $2 the HMP sendkey argument, $3 the required serial
+# line, and $4 the log-file suffix.
+power_key_check() {
+    local name="$1" keys="$2" want="$3" tag="$4"
+    local log="target/live-iso-$tag.log"
+    local qlog="target/live-iso-$tag.qemu.log"
+    local port=$((6500 + RANDOM % 300))
+    local qpid="" drain="" mon_open=0
+
+    rm -f "$log" "$qlog"
+
+    cleanup_power_key() {
+        if [[ "$mon_open" -eq 1 ]]; then
+            printf 'quit\n' >&3 2>/dev/null || true
+        fi
+        if [[ -n "$drain" ]]; then
+            kill "$drain" 2>/dev/null || true
+        fi
+        if [[ "$mon_open" -eq 1 ]]; then
+            exec 3>&- 2>/dev/null || true
+        fi
+        if [[ -n "$qpid" ]]; then
+            local i=0
+            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if kill -0 "$qpid" 2>/dev/null; then
+                if [[ -r "/proc/$qpid/winpid" ]]; then
+                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
+                else
+                    kill "$qpid" 2>/dev/null || true
+                fi
+            fi
+            wait "$qpid" 2>/dev/null || true
+        fi
+    }
+
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -serial "file:$log" -display none \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
+        >"$qlog" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            mon_open=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$mon_open" -ne 1 ]]; then
+        cleanup_power_key
+        bad "the $name check could not open the QEMU monitor (see $qlog)"
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    drain=$!
+
+    local waited=0
+    while [[ $waited -lt 1200 ]]; do
+        grep -aq "shell: live session" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+        cleanup_power_key
+        bad "the $name check did not reach the live shell (see $log)"
+        return 1
+    fi
+    if ! kill -0 "$qpid" 2>/dev/null; then
+        cleanup_power_key
+        bad "the $name check: QEMU exited before the key was sent (see $qlog)"
+        return 1
+    fi
+    if [[ "$name" == "poweroff" ]] && ! grep -aq "ACPI poweroff available" "$log" 2>/dev/null; then
+        cleanup_power_key
+        bad "the poweroff check's hardware report does not say ACPI poweroff is available (see $log)"
+        return 1
+    fi
+
+    printf 'sendkey %s\n' "$keys" >&3
+
+    # Wait for the shell's serial line, or for QEMU to exit early, then wait
+    # for QEMU to leave. A serial file is flushed on exit, so the line can be
+    # read after the process is gone.
+    for _ in $(seq 1 160); do
+        grep -aq "$want" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    local exited=0
+    for _ in $(seq 1 80); do
+        if ! kill -0 "$qpid" 2>/dev/null; then
+            exited=1
+            break
+        fi
+        sleep 0.25
+    done
+    local failure=""
+    if ! grep -aq "$want" "$log" 2>/dev/null; then
+        failure="the shell wrote no '$want' line after sendkey $keys"
+    elif [[ "$exited" -ne 1 ]]; then
+        failure="the shell acknowledged sendkey $keys but QEMU did not exit"
+    fi
+    cleanup_power_key
+    if [[ -n "$failure" ]]; then
+        bad "the $name check failed: $failure (log $log, qemu log $qlog)"
+        return 1
+    fi
+    ok "the $name check: sendkey $keys reached the live shell, the shell named the request, and QEMU exited"
+}
+
+if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> pointer (tablet entry with a USB mouse, no ghost arrow after clock repaints)"
+    command -v qemu-system-x86_64 >/dev/null 2>&1 && pointer_ghost_check
+fi
+
+# The in-memory filesystem is part of the --boot gate: the live shell's file
+# console (F2) accepts typed commands, and a save/read/list/delete sequence
+# over the real disc must print the matching memfs serial lines. The files
+# live in RAM for the boot, so no host filesystem is involved.
+memfs_console_check() {
+    local log="target/live-iso-memfs.log"
+    local qlog="target/live-iso-memfs.qemu.log"
+    local port=$((6600 + RANDOM % 200))
+    local qpid="" drain="" mon_open=0
+
+    rm -f "$log" "$qlog"
+
+    cleanup_memfs() {
+        if [[ "$mon_open" -eq 1 ]]; then
+            printf 'quit\n' >&3 2>/dev/null || true
+        fi
+        if [[ -n "$drain" ]]; then
+            kill "$drain" 2>/dev/null || true
+        fi
+        if [[ "$mon_open" -eq 1 ]]; then
+            exec 3>&- 2>/dev/null || true
+        fi
+        if [[ -n "$qpid" ]]; then
+            local i=0
+            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
+                sleep 0.25
+                i=$((i + 1))
+            done
+            if kill -0 "$qpid" 2>/dev/null; then
+                if [[ -r "/proc/$qpid/winpid" ]]; then
+                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
+                else
+                    kill "$qpid" 2>/dev/null || true
+                fi
+            fi
+            wait "$qpid" 2>/dev/null || true
+        fi
+    }
+
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -serial "file:$log" -display none \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
+        >"$qlog" 2>&1 &
+    qpid=$!
+
+    for _ in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            mon_open=1
+            break
+        fi
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$mon_open" -ne 1 ]]; then
+        cleanup_memfs
+        bad "the filesystem check could not open the QEMU monitor (see $qlog)"
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    drain=$!
+
+    local waited=0
+    while [[ $waited -lt 1200 ]]; do
+        grep -aq "shell: live session" "$log" 2>/dev/null && break
+        kill -0 "$qpid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+        cleanup_memfs
+        bad "the filesystem check did not reach the live shell (see $log)"
+        return 1
+    fi
+    if ! kill -0 "$qpid" 2>/dev/null; then
+        cleanup_memfs
+        bad "the filesystem check: QEMU exited before F2 was sent (see $qlog)"
+        return 1
+    fi
+
+    # Send one console command: each character as a key, then Enter. A short
+    # pause between keys lets the IRQ deliver each make/break pair in order.
+    # Capitals go through Shift so the console's own Shift handling is tested.
+    send_console_line() {
+        local text="$1" ch key pos
+        for ((pos = 0; pos < ${#text}; pos++)); do
+            ch="${text:pos:1}"
+            if [[ "$ch" == " " ]]; then
+                key="spc"
+            elif [[ "$ch" == [A-Z] ]]; then
+                key="shift-${ch,,}"
+            else
+                key="$ch"
+            fi
+            printf 'sendkey %s\n' "$key" >&3
+            sleep 0.08
+        done
+        printf 'sendkey ret\n' >&3
+    }
+
+    wait_serial() {
+        local want="$1" spins=0
+        while [[ $spins -lt 240 ]]; do
+            grep -aqF "$want" "$log" 2>/dev/null && return 0
+            kill -0 "$qpid" 2>/dev/null || return 1
+            sleep 0.25
+            spins=$((spins + 1))
+        done
+        return 1
+    }
+
+    local failure=""
+    printf 'sendkey f2\n' >&3
+    if ! wait_serial "shell: file console opened"; then
+        failure="sendkey f2 did not open the file console"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "help"
+        wait_serial "memfs: help -- listed commands" || failure="help did not list the console commands"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "time"
+        wait_serial "memfs: time -- " || failure="time did not report the live clock"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "date"
+        wait_serial "memfs: date -- " || failure="date did not report the live calendar date"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "uptime"
+        wait_serial "memfs: uptime -- " || failure="uptime did not report the timer"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "memfs: mem -- heap " || failure="mem did not report live system counters"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "identity"
+        wait_serial "memfs: identity -- " || failure="identity did not report the live session identity"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mode"
+        wait_serial "memfs: mode -- " || failure="mode did not report the live device mode"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "clear"
+        wait_serial "memfs: console output cleared" || failure="clear did not clear the console output"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save notes Hello world"
+        wait_serial "memfs: saved notes (11 bytes)" || failure="save did not store notes (11 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read notes"
+        wait_serial "memfs: read notes (11 bytes): Hello world" || failure="read did not return the saved text"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 11 bytes, names: notes" || failure="list did not name notes with its size"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete notes"
+        wait_serial "memfs: deleted notes" || failure="delete did not remove notes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read notes"
+        wait_serial "memfs: read notes failed: not found" || failure="read after delete did not report not found"
+    fi
+
+    cleanup_memfs
+    if [[ -n "$failure" ]]; then
+        bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
+        return 1
+    fi
+    ok "the filesystem check: live status commands (help, time, date, uptime, mem, identity, mode, clear) and save, read, list and delete reached the live shell"
+}
+
+# The power keys are part of the --boot gate: Ctrl+Alt+Del must reset the VM
+# and Ctrl+Alt+P must enter ACPI S5; both must print the shell's request line
+# and make QEMU exit.
+if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> power keys (Ctrl+Alt+Del reboot, Ctrl+Alt+P ACPI poweroff)"
+    if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+        power_key_check reboot ctrl-alt-delete \
+            "shell: Ctrl+Alt+Del -- rebooting" live-power-reboot
+        power_key_check poweroff ctrl-alt-p \
+            "shell: Ctrl+Alt+P -- power off requested" live-power-off
+    fi
+fi
+
+# The writable in-memory filesystem is part of the --boot gate: the live
+# shell's file console must save a typed file, read it back, list it, delete
+# it and report the missing file after the delete.
+if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> filesystem (writable in-memory filesystem in the live shell)"
+    if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+        memfs_console_check
+    fi
+fi
+
+# Boot the UEFI disc under OVMF at $1 MiB into $2 and require the stub+display
+# transcript; $3 is that boot's writable variable store.
+uefi_boot_transcript() {
+    local ram="$1" log="$2" vars="$3"
+    cp "$VARSTEMPLATE" "$vars"
+    rm -f "$log" "$log.qemu"
+    qemu-system-x86_64 \
+        -machine q35 -m "$ram" \
+        -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+        -drive if=pflash,format=raw,file="$vars" \
+        -cdrom "$UISO" -serial "file:$log" \
+        -display none -no-reboot >/dev/null 2>"$log.qemu" &
+    local pid=$!
+    for _ in $(seq 1 1200); do
+        if grep -q "nyrqis ubld: stub alive under UEFI" "$log" 2>/dev/null \
+           && grep -q "^nyrqis ubld: GOP " "$log" 2>/dev/null \
+           && grep -q "devices: display -- .* 32bpp .*read-back verified" "$log" 2>/dev/null \
+           && grep -q "device-mode: shell rendered" "$log" 2>/dev/null; then
+            break
+        fi
+        # And the failure has a transcript too: OVMF's BDS prints this only after
+        # it has exhausted every boot option and is waiting for a keypress the
+        # harness never sends, so no further line can arrive. Stopping here keeps
+        # the wait about the transcript rather than the clock -- the bound is 20
+        # minutes, and the gate now boots this leg twice per mutant run.
+        if grep -q "BdsDxe: No bootable option or device was found" "$log" 2>/dev/null; then
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    grep -q "nyrqis ubld: stub alive under UEFI" "$log" \
+       && grep -q "^nyrqis ubld: GOP " "$log" \
+       && grep -q "devices: display -- .* 32bpp .*read-back verified" "$log" \
+       && grep -q "device-mode: shell rendered" "$log"
+}
+
 if [[ "$UEFI_BOOT" == "1" ]]; then
     echo
-    echo "==> UEFI disc (the signed stub, not GRUB)"
-    LEG_FAILS=$FAILS
+    echo "==> UEFI disc (the signed stub, not GRUB; 2GiB and ${BIG_RAM_MIB}MiB)"
     UISO=dist/nyrqis-live-uefi.iso
     if [[ ! -s "$UISO" ]]; then
         bad "$UISO missing -- run ./tools/make_live_iso.sh"
@@ -303,57 +1314,71 @@ if [[ "$UEFI_BOOT" == "1" ]]; then
         if command -v qemu-system-x86_64 >/dev/null 2>&1; then
             VARSTEMPLATE=uefi/tools/OVMF_VARS_4M.fd
             CODE=uefi/tools/OVMF_CODE_4M.fd
-            VARS=target/live-uefi-vars.fd
-            LOG=target/live-uefi-check.log
             if [[ -s "$VARSTEMPLATE" && -s "$CODE" ]]; then
-                cp "$VARSTEMPLATE" "$VARS"
-                rm -f "$LOG"
-                # The disc stays UP (it is a live medium, not a test
-                # build), so only the transcript is under test -- and the poll
-                # below stops QEMU as soon as that transcript holds the lines
-                # the verdict asserts, rather than after a fixed number of
-                # seconds the growing demo chain can outrun.
-                qemu-system-x86_64 \
-                    -machine q35 -m 256 \
-                    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-                    -drive if=pflash,format=raw,file="$VARS" \
-                    -cdrom "$UISO" -serial "file:$LOG" \
-                    -display none -no-reboot >/dev/null 2>&1 &
-                UEFI_PID=$!
-                for _ in $(seq 1 1200); do
-                    if grep -q "nyrqis ubld: stub alive under UEFI" "$LOG" 2>/dev/null \
-                       && grep -q "^nyrqis ubld: GOP " "$LOG" 2>/dev/null \
-                       && grep -q "devices: display -- .* 32bpp .*read-back verified" "$LOG" 2>/dev/null \
-                       && grep -q "device-mode: shell rendered" "$LOG" 2>/dev/null; then
-                        break
+                for ram in 2048 "$BIG_RAM_MIB"; do
+                    LEG_FAILS=$FAILS
+                    case "$ram" in
+                        "$BIG_RAM_MIB") LEG_NAME="$BIG_LEG_UEFI" ;;
+                        *)    LEG_NAME=uefi ;;
+                    esac
+                    VARS="target/live-uefi-vars-$ram.fd"
+                    LOG="target/live-uefi-check-$ram.log"
+                    if uefi_boot_transcript "$ram" "$LOG" "$VARS"; then
+                        ok "OVMF boots the disc through OUR stub: carrier walked, GOP handed over, shell rendered and verified (-m $ram)"
+                    elif host_ram_refusal "$ram" "$LOG.qemu"; then
+                        skip_host_ram "$ram" "$LOG.qemu" "$LEG_NAME"
+                        continue
+                    else
+                        bad "the UEFI disc did not reach the stub+display verdict at -m $ram (see $LOG)"
+                        grep -E "nyrqis ubld|device-mode|devices: display" "$LOG" | sed 's/^/        /' | head -8
+                        [[ -s "$LOG.qemu" ]] && sed -n '1,2s/^/        qemu: /p' "$LOG.qemu"
                     fi
-                    kill -0 "$UEFI_PID" 2>/dev/null || break
-                    sleep 1
+                    # There is no kernel file to extract here, so the tie comes
+                    # from the stub itself: it hashes the kernel bytes it loads and
+                    # refuses to load them when they disagree with the build-time
+                    # digest, so its printed digest IS the kernel this boot ran.
+                    UBLD_KERNEL="$(tr -d '\r' < "$LOG" | sed -n 's/^nyrqis ubld: kernel image sha256 computed = \([0-9a-f]\{64\}\)$/\1/p' | tail -1)"
+                    if [[ -z "$UBLD_KERNEL" ]]; then
+                        bad "the stub's transcript at -m $ram names no kernel digest -- the UEFI boot cannot be tied to a build"
+                    elif [[ -n "$KERNEL_BUILD_SHA" && "$UBLD_KERNEL" != "$KERNEL_BUILD_SHA" ]]; then
+                        bad "the stub booted kernel $UBLD_KERNEL at -m $ram but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the disc is not this build"
+                    else
+                        ok "and the kernel it loaded is $UBLD_KERNEL -- the build the tree records (-m $ram)"
+                    fi
+                    USABLE_MIB="$(usable_mib_from "$LOG")"
+                    # A leg that never reached the verdict records no usable
+                    # count, the same rule the BIOS leg follows: the kernel may
+                    # have printed the line before it died, but the leg got no
+                    # verdict out of it, and a figure on a FAIL leg reads as
+                    # evidence about a boot that did not finish.
+                    if [[ $FAILS -eq $LEG_FAILS ]]; then
+                        check_identity_window "$USABLE_MIB" "$ram" "$LOG"
+                        check_ram_above_window "$ram" "$(ram_above_window_from "$LOG")" "$LOG"
+                        if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                            REC_UEFI_BIG_USABLE_MIB="$USABLE_MIB"
+                            REC_UEFI_BIG_ABOVE_BASE="$RAM_ABOVE_BASE"
+                            REC_UEFI_BIG_ABOVE_MIB="$RAM_ABOVE_MIB"
+                        else
+                            REC_UEFI_USABLE_MIB="$USABLE_MIB"
+                            REC_UEFI_ABOVE_BASE="$RAM_ABOVE_BASE"
+                            REC_UEFI_ABOVE_MIB="$RAM_ABOVE_MIB"
+                        fi
+                    fi
+                    # A leg that never reached the verdict names no booted
+                    # kernel, exactly as the BIOS leg does: the stub's digest
+                    # line says which bytes it LOADED, which is not the same
+                    # claim as having booted them. Recording it would let a
+                    # failed big leg read as evidence about a kernel it never
+                    # ran to a verdict.
+                    LEG_KERNEL=""
+                    [[ $FAILS -eq $LEG_FAILS ]] && LEG_KERNEL="$UBLD_KERNEL"
+                    LEG_SPEC="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$LEG_KERNEL"
+                    if [[ "$ram" == "$BIG_RAM_MIB" ]]; then
+                        LEG_UEFI_BIG="$LEG_SPEC"
+                    else
+                        LEG_UEFI="$LEG_SPEC"
+                    fi
                 done
-                kill "$UEFI_PID" 2>/dev/null
-                wait "$UEFI_PID" 2>/dev/null
-                if grep -q "nyrqis ubld: stub alive under UEFI" "$LOG" \
-                   && grep -q "^nyrqis ubld: GOP " "$LOG" \
-                   && grep -q "devices: display -- .* 32bpp .*read-back verified" "$LOG" \
-                   && grep -q "device-mode: shell rendered" "$LOG"; then
-                    ok "OVMF boots the disc through OUR stub: carrier walked, GOP handed over, shell rendered and verified"
-                else
-                    bad "the UEFI disc did not reach the stub+display verdict (see $LOG)"
-                    grep -E "nyrqis ubld|device-mode|devices: display" "$LOG" | sed 's/^/        /' | head -8
-                fi
-                # There is no kernel file to extract here, so the tie comes
-                # from the stub itself: it hashes the kernel bytes it loads and
-                # refuses to load them when they disagree with the build-time
-                # digest, so its printed digest IS the kernel this boot ran.
-                UBLD_KERNEL="$(tr -d '\r' < "$LOG" | sed -n 's/^nyrqis ubld: kernel image sha256 computed = \([0-9a-f]\{64\}\)$/\1/p' | tail -1)"
-                if [[ -z "$UBLD_KERNEL" ]]; then
-                    bad "the stub's transcript names no kernel digest -- the UEFI boot cannot be tied to a build"
-                elif [[ -n "$KERNEL_BUILD_SHA" && "$UBLD_KERNEL" != "$KERNEL_BUILD_SHA" ]]; then
-                    bad "the stub booted kernel $UBLD_KERNEL but $KERNEL_SHA_FILE records $KERNEL_BUILD_SHA -- the disc is not this build"
-                else
-                    ok "and the kernel it loaded is $UBLD_KERNEL -- the build the tree records"
-                fi
-                LEG_UEFI="$( [[ $FAILS -eq $LEG_FAILS ]] && echo PASS || echo FAIL ):$(sha256sum "$UISO" | cut -d' ' -f1):$UBLD_KERNEL"
             else
                 bad "OVMF firmware blobs missing under uefi/tools/ -- cannot boot the UEFI disc"
             fi
@@ -366,13 +1391,20 @@ fi
 # minting then fails, the tree is left with NO claim rather than yesterday's
 # PASS standing in for a boot nobody did.
 if [[ "$BOOT" == "1" || "$UEFI_BOOT" == "1" ]]; then
+    if [[ "$HOST_SKIPS" -gt 0 ]]; then
+        echo
+        echo "  note: $HOST_SKIPS ${BIG_RAM_MIB}MiB leg(s) were NOT measured -- this host could not give QEMU ${BIG_RAM_MIB}MiB, so the"
+        echo "        receipt below covers 2GiB only. That is a host limit, not a kernel failure: run the gate"
+        echo "        on a machine with ${BIG_RAM_MIB}MiB to earn the ${BIG_RAM_MIB}MiB claim."
+    fi
     echo
     echo "==> boot receipt (a boot verdict is evidence about one kernel)"
-    rm -f "$RECEIPT"
+    # On a mint failure leave NO claim: remove the old receipt, rather than
+    # letting yesterday's PASS stand in for a boot nobody wrote down.
     if [[ "$FAILS" -eq 0 ]]; then
-        mint_receipt PASS || bad "could not write $RECEIPT"
+        mint_receipt PASS || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
     else
-        mint_receipt FAIL || bad "could not write $RECEIPT"
+        mint_receipt FAIL || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
     fi
 fi
 
@@ -393,12 +1425,14 @@ else
         STALE=1
     fi
     LEGS_CLAIMED=""
-    for leg in bios uefi; do
+    for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
         RECORDED_ISO_SHA="$(receipt_field "legs.$leg.iso_sha256" || true)"
         [[ -n "$RECORDED_ISO_SHA" ]] || continue
         LEGS_CLAIMED="${LEGS_CLAIMED:+$LEGS_CLAIMED+}$leg"
-        LEG_ISO="dist/nyrqis-live.iso"
-        [[ "$leg" == "uefi" ]] && LEG_ISO="dist/nyrqis-live-uefi.iso"
+        case "$leg" in
+            uefi*) LEG_ISO="dist/nyrqis-live-uefi.iso" ;;
+            *)     LEG_ISO="dist/nyrqis-live.iso" ;;
+        esac
         if [[ ! -s "$LEG_ISO" ]]; then
             bad "the receipt records a $leg boot but $LEG_ISO is gone -- the claim has no artefact behind it"
             STALE=1
@@ -418,9 +1452,30 @@ else
             STALE=1
         fi
     done
+    for skip_leg in "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+        SKIP_REASON="$(receipt_skipped_reason "$skip_leg" || true)"
+        [[ -n "$SKIP_REASON" ]] && echo "  note: $skip_leg was not measured when this receipt was minted -- QEMU refused the guest RAM: $SKIP_REASON"
+    done
     if [[ "$STALE" -eq 0 ]]; then
         if [[ "$CLAIM_VERDICT" == "PASS" ]]; then
-            ok "the receipt covers this build: kernel ${CLAIM_KERNEL:-unrecorded}, leg(s) ${LEGS_CLAIMED:-none} -- a rebuild must earn a new claim (rerun --boot --uefi-boot)"
+            # A PASS that covers fewer than all four legs is refused: the two
+            # 2GiB legs cannot see RAM above the identity window, which is the
+            # whole reason the big-leg pair exists, so such a receipt is not the
+            # boot claim this tree needs -- whatever the reason it is narrow
+            # (flag not asked for, or this host could not give QEMU the big-leg size). The
+            # skip reasons were already quoted above when there are any.
+            MISSING=""
+            MISSING_COUNT=0
+            for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+                [[ -n "$(receipt_field "legs.$leg.iso_sha256" || true)" ]] && continue
+                MISSING="${MISSING:+$MISSING, }$leg"
+                MISSING_COUNT=$((MISSING_COUNT + 1))
+            done
+            if [[ "$MISSING_COUNT" -ne 0 ]]; then
+                bad "the receipt reads PASS but covers only $((4 - MISSING_COUNT)) of the four legs (missing $MISSING) -- a PASS that never ran the ${BIG_RAM_MIB}MiB legs cannot see a kernel that dies above the identity window, so it is not the boot claim for the discs on disk; earn the four-leg claim with --boot --uefi-boot on a host with ${BIG_RAM_MIB}MiB"
+            else
+                ok "the receipt covers this build across all four legs: kernel ${CLAIM_KERNEL:-unrecorded}, leg(s) ${LEGS_CLAIMED:-none} -- a rebuild must earn a new claim (rerun --boot --uefi-boot)"
+            fi
         else
             echo "  note: the receipt covers this build but records verdict ${CLAIM_VERDICT:-UNKNOWN} -- this build has no PASS boot evidence"
         fi

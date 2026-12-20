@@ -10,8 +10,9 @@ expect_used	src/lib.rs	1
 expect_used	src/memory/kernel_stack.rs	7
 expect_used	src/serial.rs	1
 expect_used	src/service84.rs	1
-indexing_slicing	src/acpi.rs	2
+indexing_slicing	src/acpi.rs	3
 indexing_slicing	src/ata.rs	49
+indexing_slicing	src/boot_splash.rs	5
 indexing_slicing	src/cursor.rs	6
 indexing_slicing	src/device_mode.rs	3
 indexing_slicing	src/devices/pci.rs	2
@@ -23,5 +24,7 @@ indexing_slicing	src/multiboot.rs	1
 indexing_slicing	src/platform_mode.rs	7
 indexing_slicing	src/ps2_aux.rs	1
 indexing_slicing	src/service84.rs	77
+indexing_slicing	src/shell_live.rs	6
 indexing_slicing	src/svc84_proof.rs	1
+indexing_slicing	src/usb_hid.rs	10
 unwrap_used	src/gdt.rs	3

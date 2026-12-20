@@ -1,0 +1,951 @@
+//! A small Dalvik bytecode interpreter core.
+//!
+//! This module executes a bounded subset of the instruction stream that
+//! [`crate::experimental::dex`] decodes. It is a real interpreter: each
+//! supported instruction changes the register frame, object heap, or static
+//! field table, and unsupported input returns a typed error instead of a
+//! pretend success.
+//!
+//! What it can do today:
+//!
+//! - instantiate classes with `new-instance` and run their constructors;
+//! - run static initializers (`<clinit>`) once per class;
+//! - execute integer, long, float, and double arithmetic and conversions;
+//! - execute moves, constants, branches, comparisons, `iget`/`iput`,
+//!   `sget`/`sput`, `const-string`, and in-file `invoke-*` calls;
+//! - reject external methods, except `java.lang.Object.<init>()V`, whose
+//!   Java-defined effect is empty.
+//!
+//! What it does NOT provide: an Android framework, JNI, APK loading, threads,
+//! garbage collection, exceptions (`throw` and catch transfer), arrays, or
+//! the ART compiler/runtime. Those missing pieces return errors or do not
+//! exist here; no app is claimed to run on this core alone.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::experimental::dex::{self, DecodedCode, Instruction, IndexSpace};
+
+/// Maximum instructions one method activation may execute.
+pub const MAX_STEPS: u32 = 1_000_000;
+/// Maximum nested method calls.
+pub const MAX_DEPTH: u32 = 64;
+
+const ACC_STATIC: u32 = 0x0000_0008;
+const NO_TYPE: u32 = u32::MAX;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DalvikError {
+    /// The file is not a DEX file this runtime can load.
+    BadDex,
+    /// No method with that class and name is declared in the file.
+    MethodNotFound,
+    /// The method is native or abstract and has no Dalvik code item.
+    MethodHasNoCode,
+    /// The decoder accepted the opcode, but this interpreter does not implement it.
+    UnsupportedOpcode(u8),
+    /// A call leaves this DEX file and is not a known empty Object constructor.
+    ExternalCall(u32),
+    /// A field or method instruction used a null object reference.
+    NullReference,
+    /// A field index does not exist in the file's field table.
+    FieldIndexOutOfBounds(u32),
+    /// A type index does not name a class defined by this DEX file.
+    ClassNotFound(u32),
+    /// The caller supplied a different number of arguments than the prototype.
+    BadArguments,
+    /// Integer or long division/remainder by zero.
+    DivideByZero,
+    /// A method exceeded [`MAX_STEPS`].
+    StepLimit,
+    /// Calls nested deeper than [`MAX_DEPTH`].
+    DepthLimit,
+    /// A decoded instruction or target did not fit the verified method shape.
+    BadCode,
+}
+
+#[derive(Debug)]
+struct Object {
+    /// Index into `class_defs`, not a type index.
+    class_def: u32,
+    /// Values for every `field_ids` entry; zero means the default value.
+    fields: Vec<u64>,
+}
+
+/// A Dalvik execution context for one DEX file.
+///
+/// The interpreter owns its heap, static fields, class-initialization state,
+/// and string handles. The DEX bytes stay borrowed; any DEX value that names
+/// another table is resolved against those same bytes before use.
+pub struct Vm<'a> {
+    data: &'a [u8],
+    class_count: u32,
+    field_count: u32,
+    string_count: u32,
+    heap: Vec<Object>,
+    statics: Vec<u64>,
+    /// 0 = not initialized, 1 = initializing, 2 = initialized.
+    class_state: Vec<u8>,
+    string_handles: Vec<Option<u64>>,
+    pending_result: Option<u64>,
+}
+
+impl<'a> Vm<'a> {
+    /// Loads one DEX file after running the parser's structural checks.
+    pub fn new(data: &'a [u8]) -> Result<Self, DalvikError> {
+        let info = dex::parse(data).map_err(|_| DalvikError::BadDex)?;
+        dex::resolve(data).map_err(|_| DalvikError::BadDex)?;
+        Ok(Vm {
+            data,
+            class_count: info.class_defs_count,
+            field_count: info.field_ids_count,
+            string_count: info.string_ids_count,
+            heap: Vec::new(),
+            statics: vec![0; info.field_ids_count as usize],
+            class_state: vec![0; info.class_defs_count as usize],
+            string_handles: vec![None; info.string_ids_count as usize],
+            pending_result: None,
+        })
+    }
+
+    /// Allocates an instance of the named class. The constructor is not called.
+    pub fn new_instance(&mut self, class_descriptor: &[u8]) -> Result<u64, DalvikError> {
+        let class_def = self
+            .class_def_index_for_descriptor(class_descriptor)
+            .ok_or(DalvikError::ClassNotFound(NO_TYPE))?;
+        self.ensure_class_initialized(class_def)?;
+        Ok(self.allocate(class_def))
+    }
+
+    /// Invokes an instance method directly on `object`.
+    pub fn invoke_instance(
+        &mut self,
+        object: u64,
+        method_name: &[u8],
+        args: &[u64],
+    ) -> Result<u64, DalvikError> {
+        let class_def = self.object(object)?.class_def;
+        let method = self
+            .find_method_in_class(class_def, method_name)
+            .ok_or(DalvikError::MethodNotFound)?;
+        self.invoke_with_values(method, Some(object), args, 0)
+    }
+
+    /// Invokes a static method, initializing its class first.
+    pub fn invoke_static(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        args: &[u64],
+    ) -> Result<u64, DalvikError> {
+        let class_def = self
+            .class_def_index_for_descriptor(class_descriptor)
+            .ok_or(DalvikError::ClassNotFound(NO_TYPE))?;
+        let method = self
+            .find_method_in_class(class_def, method_name)
+            .ok_or(DalvikError::MethodNotFound)?;
+        self.invoke_with_values(method, None, args, 0)
+    }
+
+    /// Reads a static field by its declaring class descriptor and field name.
+    pub fn static_field(
+        &mut self,
+        class_descriptor: &[u8],
+        field_name: &[u8],
+    ) -> Result<u64, DalvikError> {
+        let class_def = self
+            .class_def_index_for_descriptor(class_descriptor)
+            .ok_or(DalvikError::ClassNotFound(NO_TYPE))?;
+        self.ensure_class_initialized(class_def)?;
+        let class_idx = dex::class_def(self.data, class_def)
+            .map_err(|_| DalvikError::BadDex)?
+            .class_idx;
+        let count = dex::parse(self.data)
+            .map_err(|_| DalvikError::BadDex)?
+            .field_ids_count;
+        for index in 0..count {
+            let field = dex::field_id(self.data, index).map_err(|_| DalvikError::BadDex)?;
+            if field.class_idx == class_idx
+                && dex::string(self.data, field.name_idx).map_err(|_| DalvikError::BadDex)?
+                    == field_name
+            {
+                return self
+                    .statics
+                    .get(index as usize)
+                    .copied()
+                    .ok_or(DalvikError::FieldIndexOutOfBounds(index));
+            }
+        }
+        Err(DalvikError::FieldIndexOutOfBounds(NO_TYPE))
+    }
+
+    fn object(&self, handle: u64) -> Result<&Object, DalvikError> {
+        if handle == 0 {
+            return Err(DalvikError::NullReference);
+        }
+        self.heap
+            .get(handle as usize - 1)
+            .ok_or(DalvikError::NullReference)
+    }
+
+    fn allocate(&mut self, class_def: u32) -> u64 {
+        self.heap.push(Object {
+            class_def,
+            fields: vec![0; self.field_count as usize],
+        });
+        self.heap.len() as u64
+    }
+
+    fn class_def_index_for_type(&self, type_idx: u32) -> Option<u32> {
+        for class_def in 0..self.class_count {
+            let def = dex::class_def(self.data, class_def).ok()?;
+            if def.class_idx == type_idx {
+                return Some(class_def);
+            }
+        }
+        None
+    }
+
+    fn class_def_index_for_descriptor(&self, descriptor: &[u8]) -> Option<u32> {
+        for class_def in 0..self.class_count {
+            if dex::class_descriptor(self.data, class_def).ok()? == descriptor {
+                return Some(class_def);
+            }
+        }
+        None
+    }
+
+    fn find_method_in_class(&self, class_def: u32, method_name: &[u8]) -> Option<u32> {
+        let members = dex::class_data(self.data, class_def).ok()??;
+        for member in members
+            .direct_methods
+            .iter()
+            .chain(members.virtual_methods.iter())
+        {
+            let method = dex::method_id(self.data, member.index).ok()?;
+            if dex::string(self.data, method.name_idx).ok()? == method_name {
+                return Some(member.index);
+            }
+        }
+        None
+    }
+
+    /// Returns `(class_def, code_off, access_flags)` for a method this file defines.
+    fn method_member(&self, method_idx: u32) -> Option<(u32, Option<u32>, u32)> {
+        let method = dex::method_id(self.data, method_idx).ok()?;
+        let class_def = self.class_def_index_for_type(method.class_idx)?;
+        let members = dex::class_data(self.data, class_def).ok()??;
+        for member in members
+            .direct_methods
+            .iter()
+            .chain(members.virtual_methods.iter())
+        {
+            if member.index == method_idx {
+                return Some((class_def, member.code_off, member.access_flags));
+            }
+        }
+        None
+    }
+
+    fn param_types(&self, method_idx: u32) -> Result<Vec<u32>, DalvikError> {
+        let method = dex::method_id(self.data, method_idx).map_err(|_| DalvikError::BadDex)?;
+        let proto = dex::proto_id(self.data, method.proto_idx).map_err(|_| DalvikError::BadDex)?;
+        dex::type_list(self.data, proto.parameters_off).map_err(|_| DalvikError::BadDex)
+    }
+
+    fn ensure_class_initialized(&mut self, class_def: u32) -> Result<(), DalvikError> {
+        let state = *self
+            .class_state
+            .get(class_def as usize)
+            .ok_or(DalvikError::ClassNotFound(NO_TYPE))?;
+        if state != 0 {
+            return Ok(());
+        }
+        self.class_state[class_def as usize] = 1;
+        if let Some(initializer) = self.find_method_in_class(class_def, b"<clinit>") {
+            self.invoke_with_values(initializer, None, &[], 1)?;
+        }
+        self.class_state[class_def as usize] = 2;
+        Ok(())
+    }
+
+    /// Lowers typed arguments into the method's incoming register words and
+    /// executes it. Each `J`/`D` argument occupies two incoming words.
+    fn invoke_with_values(
+        &mut self,
+        method_idx: u32,
+        receiver: Option<u64>,
+        args: &[u64],
+        depth: u32,
+    ) -> Result<u64, DalvikError> {
+        if depth > MAX_DEPTH {
+            return Err(DalvikError::DepthLimit);
+        }
+        let (class_def, code_off, flags) =
+            self.method_member(method_idx).ok_or(DalvikError::MethodNotFound)?;
+        let code_off = code_off.ok_or(DalvikError::MethodHasNoCode)?;
+        let static_method = flags & ACC_STATIC != 0;
+        if static_method && receiver.is_some() {
+            return Err(DalvikError::BadArguments);
+        }
+        if !static_method {
+            self.ensure_class_initialized(class_def)?;
+        } else {
+            self.ensure_class_initialized(class_def)?;
+        }
+        let params = self.param_types(method_idx)?;
+        if params.len() != args.len() || (!static_method && receiver.is_none()) {
+            return Err(DalvikError::BadArguments);
+        }
+        let code = dex::code_item(self.data, code_off).map_err(|_| DalvikError::BadDex)?;
+        let mut incoming = vec![0u64; code.ins_size as usize];
+        let mut word = 0usize;
+        if let Some(receiver) = receiver {
+            if word >= incoming.len() {
+                return Err(DalvikError::BadArguments);
+            }
+            incoming[word] = receiver;
+            word += 1;
+        }
+        for (param, value) in params.iter().zip(args.iter()) {
+            let descriptor = dex::type_descriptor(self.data, *param)
+                .map_err(|_| DalvikError::BadDex)?;
+            let wide = descriptor == b"J" || descriptor == b"D";
+            if wide {
+                if word + 1 >= incoming.len() {
+                    return Err(DalvikError::BadArguments);
+                }
+                // A wide value occupies a register pair. Store the whole value
+                // in the low register and its high 32 bits in the next one, so
+                // both typed reads and pair moves see the same bits.
+                incoming[word] = *value;
+                incoming[word + 1] = *value >> 32;
+                word += 2;
+            } else {
+                if word >= incoming.len() {
+                    return Err(DalvikError::BadArguments);
+                }
+                incoming[word] = *value;
+                word += 1;
+            }
+        }
+        if word != incoming.len() {
+            return Err(DalvikError::BadArguments);
+        }
+        self.execute(method_idx, code_off, incoming, depth)
+    }
+
+    /// Decodes and executes one method activation.
+    fn execute(
+        &mut self,
+        method_idx: u32,
+        code_off: u32,
+        incoming: Vec<u64>,
+        depth: u32,
+    ) -> Result<u64, DalvikError> {
+        if depth > MAX_DEPTH {
+            return Err(DalvikError::DepthLimit);
+        }
+        let code: DecodedCode = dex::decode(self.data, code_off).map_err(|_| DalvikError::BadDex)?;
+        let mut regs = vec![0u64; code.registers_size as usize];
+        let base = code.registers_size as usize - code.ins_size as usize;
+        if incoming.len() != code.ins_size as usize {
+            return Err(DalvikError::BadArguments);
+        }
+        regs[base..].copy_from_slice(&incoming);
+
+        let mut pc = 0u32;
+        let mut instruction_index = 0usize;
+        let mut steps = 0u32;
+        self.pending_result = None;
+
+        while instruction_index < code.instructions.len() {
+            steps += 1;
+            if steps > MAX_STEPS {
+                return Err(DalvikError::StepLimit);
+            }
+            let decoded = &code.instructions[instruction_index];
+            if decoded.pc != pc {
+                return Err(DalvikError::BadCode);
+            }
+            let mut next_pc = pc + decoded.len;
+
+            match &decoded.instruction {
+                Instruction::Plain { opcode } => match *opcode {
+                    0x00 => {}
+                    0x0e => return Ok(0),
+                    opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                },
+                Instruction::Register { opcode, register } => {
+                    let r = *register as usize;
+                    let value = *regs.get(r).ok_or(DalvikError::BadCode)?;
+                    match *opcode {
+                        0x0a => {
+                            let result = self.pending_result.take().ok_or(DalvikError::BadCode)?;
+                            regs[r] = result;
+                        }
+                        0x0b => {
+                            let result = self.pending_result.take().ok_or(DalvikError::BadCode)?;
+                            regs[r] = result;
+                            if r + 1 < regs.len() {
+                                regs[r + 1] = result >> 32;
+                            }
+                        }
+                        0x0c => {
+                            let result = self.pending_result.take().ok_or(DalvikError::BadCode)?;
+                            regs[r] = result;
+                        }
+                        0x0f => return Ok((value as u32 as i32 as i64) as u64),
+                        0x10 => return Ok(value),
+                        0x11 => return Ok(value),
+                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                    }
+                }
+                Instruction::Registers { opcode, registers } => {
+                    let a = registers[0] as usize;
+                    let b = registers[1] as usize;
+                    if *opcode >= 0x01 && *opcode <= 0x09 {
+                        let value = *regs.get(b).ok_or(DalvikError::BadCode)?;
+                        regs[a] = value;
+                        match *opcode {
+                            0x04..=0x06 => {
+                                if a + 1 >= regs.len() || b + 1 >= regs.len() {
+                                    return Err(DalvikError::BadCode);
+                                }
+                                regs[a + 1] = regs[b + 1];
+                            }
+                            0x07..=0x09 => {}
+                            _ => {}
+                        }
+                    } else {
+                        let c = registers[2] as usize;
+                        let av = *regs.get(a).ok_or(DalvikError::BadCode)?;
+                        let bv = *regs.get(b).ok_or(DalvikError::BadCode)?;
+                        match *opcode {
+                            0x2d..=0x31 => {
+                                let cmp = match *opcode {
+                                    0x2d => float_cmp(f32::from_bits(av as u32), f32::from_bits(bv as u32), true),
+                                    0x2e => float_cmp(f32::from_bits(av as u32), f32::from_bits(bv as u32), false),
+                                    0x2f => double_cmp(f64::from_bits(av), f64::from_bits(bv), true),
+                                    0x30 => double_cmp(f64::from_bits(av), f64::from_bits(bv), false),
+                                    _ => (av as i64).cmp(&(bv as i64)) as i64,
+                                };
+                                regs[a] = (cmp as i32) as u32 as u64;
+                            }
+                            0x7b..=0x8f => {
+                                let result = unary_op(*opcode, av)?;
+                                regs[a] = result;
+                                if matches!(*opcode, 0x7d | 0x7e | 0x80 | 0x81 | 0x83 | 0x86 | 0x88 | 0x89 | 0x8b) {
+                                    if a + 1 < regs.len() {
+                                        regs[a + 1] = result >> 32;
+                                    }
+                                }
+                            }
+                            0xb0..=0xcf => {
+                                let result = binary_op(*opcode - 0x20, av, bv)?;
+                                regs[a] = result;
+                                if matches!(*opcode, 0xbb..=0xc5 | 0xcb..=0xcf) {
+                                    if a + 1 < regs.len() {
+                                        regs[a + 1] = result >> 32;
+                                    }
+                                }
+                            }
+                            0x90..=0xaf => {
+                                let cv = *regs.get(c).ok_or(DalvikError::BadCode)?;
+                                let result = binary_op(*opcode, bv, cv)?;
+                                regs[a] = result;
+                                if matches!(*opcode, 0x9b..=0xa5 | 0xab..=0xaf) {
+                                    if a + 1 < regs.len() {
+                                        regs[a + 1] = result >> 32;
+                                    }
+                                }
+                            }
+                            opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                        }
+                    }
+                }
+                Instruction::Literal {
+                    opcode,
+                    registers,
+                    literal,
+                } => {
+                    let a = registers[0] as usize;
+                    match *opcode {
+                        0x12..=0x15 => {
+                            regs[a] = match *opcode {
+                                0x12 | 0x13 => (*literal as i32 as i64) as u64,
+                                0x14 => (*literal as i32 as i64) as u64,
+                                _ => *literal as u64,
+                            };
+                        }
+                        0x16..=0x19 => {
+                            if a + 1 >= regs.len() {
+                                return Err(DalvikError::BadCode);
+                            }
+                            regs[a] = *literal as u64;
+                            regs[a + 1] = (*literal as u64) >> 32;
+                        }
+                        0xd0..=0xd7 => {
+                            let b = registers[1] as usize;
+                            let rhs = *literal as i32 as i64;
+                            let bv = *regs.get(b).ok_or(DalvikError::BadCode)?;
+                            regs[a] = int_literal_op(*opcode, bv, rhs)?;
+                        }
+                        0xd8..=0xe2 => {
+                            let b = registers[1] as usize;
+                            let bv = *regs.get(b).ok_or(DalvikError::BadCode)?;
+                            regs[a] = int_literal_op(*opcode, bv, *literal)?;
+                        }
+                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                    }
+                }
+                Instruction::Indexed {
+                    opcode,
+                    registers,
+                    index,
+                    space,
+                } => {
+                    let a = registers[0] as usize;
+                    match *opcode {
+                        0x1a | 0x1b if *space == IndexSpace::String => {
+                            let string_index = *index as usize;
+                            let handle = if let Some(handle) = self
+                                .string_handles
+                                .get(string_index)
+                                .copied()
+                                .flatten()
+                            {
+                                handle
+                            } else {
+                                let handle = self.allocate(NO_TYPE);
+                                if let Some(slot) = self.string_handles.get_mut(string_index) {
+                                    *slot = Some(handle);
+                                }
+                                handle
+                            };
+                            regs[a] = handle;
+                        }
+                        0x22 if *space == IndexSpace::Type => {
+                            let class_def = self
+                                .class_def_index_for_type(*index)
+                                .ok_or(DalvikError::ClassNotFound(*index))?;
+                            self.ensure_class_initialized(class_def)?;
+                            regs[a] = self.allocate(class_def);
+                        }
+                        0x52..=0x5f => {
+                            let object = registers[1] as usize;
+                            let object_ref = *regs.get(object).ok_or(DalvikError::BadCode)?;
+                            let field = *index as usize;
+                            if field >= self.field_count as usize {
+                                return Err(DalvikError::FieldIndexOutOfBounds(*index));
+                            }
+                            let obj = self.object_mut(object_ref)?;
+                            if *opcode <= 0x58 {
+                                regs[a] = obj.fields[field];
+                                if matches!(*opcode, 0x53) {
+                                    if a + 1 >= regs.len() {
+                                        return Err(DalvikError::BadCode);
+                                    }
+                                    regs[a + 1] = obj.fields[field] >> 32;
+                                }
+                            } else {
+                                obj.fields[field] = regs[a];
+                            }
+                        }
+                        0x60..=0x6d => {
+                            let field = *index as usize;
+                            if field >= self.field_count as usize {
+                                return Err(DalvikError::FieldIndexOutOfBounds(*index));
+                            }
+                            // Static instructions may appear inside <clinit>;
+                            // the class-state guard makes re-entry harmless.
+                            if *opcode <= 0x66 {
+                                regs[a] = self.statics[field];
+                                if matches!(*opcode, 0x61) {
+                                    if a + 1 >= regs.len() {
+                                        return Err(DalvikError::BadCode);
+                                    }
+                                    regs[a + 1] = self.statics[field] >> 32;
+                                }
+                            } else {
+                                self.statics[field] = regs[a];
+                            }
+                        }
+                        0x1c | 0x1f => {
+                            // const-class / check-cast: the core has no class
+                            // objects and no checked-cast hierarchy yet.
+                            return Err(DalvikError::UnsupportedOpcode(*opcode));
+                        }
+                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                    }
+                }
+                Instruction::Branch {
+                    opcode,
+                    registers,
+                    target,
+                } => {
+                    let taken = match *opcode {
+                        0x28..=0x2a => true,
+                        0x32..=0x37 => {
+                            let a = *regs.get(registers[0] as usize).ok_or(DalvikError::BadCode)?;
+                            let b = *regs.get(registers[1] as usize).ok_or(DalvikError::BadCode)?;
+                            let (a, b) = (a as u32 as i32, b as u32 as i32);
+                            match *opcode {
+                                0x32 => a == b,
+                                0x33 => a != b,
+                                0x34 => a < b,
+                                0x35 => a >= b,
+                                0x36 => a > b,
+                                0x37 => a <= b,
+                                _ => false,
+                            }
+                        }
+                        0x38..=0x3d => {
+                            let a = *regs.get(registers[0] as usize).ok_or(DalvikError::BadCode)?;
+                            let a = a as u32 as i32;
+                            match *opcode {
+                                0x38 => a == 0,
+                                0x39 => a != 0,
+                                0x3a => a < 0,
+                                0x3b => a >= 0,
+                                0x3c => a > 0,
+                                0x3d => a <= 0,
+                                _ => false,
+                            }
+                        }
+                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                    };
+                    if taken {
+                        next_pc = *target;
+                    }
+                }
+                Instruction::Invoke {
+                    opcode,
+                    registers,
+                    method,
+                } => {
+                    let is_static = matches!(*opcode, 0x71 | 0x77);
+                    let result =
+                        self.invoke_from_registers(*method, registers, &regs, is_static, depth + 1)?;
+                    self.pending_result = Some(result);
+                }
+                Instruction::Switch { .. } => {
+                    return Err(DalvikError::UnsupportedOpcode(0x2b));
+                }
+                Instruction::FillArrayData { .. } => {
+                    return Err(DalvikError::UnsupportedOpcode(0x26));
+                }
+                Instruction::FilledNewArray { opcode, .. } => {
+                    return Err(DalvikError::UnsupportedOpcode(*opcode));
+                }
+                Instruction::InvokeCustom { opcode, .. } => {
+                    return Err(DalvikError::UnsupportedOpcode(*opcode));
+                }
+                Instruction::InvokePolymorphic { opcode, .. } => {
+                    return Err(DalvikError::UnsupportedOpcode(*opcode));
+                }
+                Instruction::PackedSwitch(_)
+                | Instruction::SparseSwitch(_)
+                | Instruction::FillArray(_) => {
+                    return Err(DalvikError::BadCode);
+                }
+            }
+
+            pc = next_pc;
+            if next_pc != decoded.pc + decoded.len {
+                instruction_index = code
+                    .instructions
+                    .iter()
+                    .position(|candidate| candidate.pc == next_pc)
+                    .ok_or(DalvikError::BadCode)?;
+            } else {
+                instruction_index += 1;
+            }
+        }
+        // Falling off the end is not a return in verified Dalvik code.
+        Err(DalvikError::BadCode)
+    }
+
+    fn object_mut(&mut self, handle: u64) -> Result<&mut Object, DalvikError> {
+        if handle == 0 {
+            return Err(DalvikError::NullReference);
+        }
+        self.heap
+            .get_mut(handle as usize - 1)
+            .ok_or(DalvikError::NullReference)
+    }
+
+    /// Resolves an `invoke-*` instruction's register list into typed arguments.
+    fn invoke_from_registers(
+        &mut self,
+        method_idx: u32,
+        arg_registers: &[u16],
+        caller_regs: &[u64],
+        static_call: bool,
+        depth: u32,
+    ) -> Result<u64, DalvikError> {
+        if depth > MAX_DEPTH {
+            return Err(DalvikError::DepthLimit);
+        }
+        let method = dex::method_id(self.data, method_idx).map_err(|_| DalvikError::BadDex)?;
+        let class_descriptor =
+            dex::type_descriptor(self.data, method.class_idx).map_err(|_| DalvikError::BadDex)?;
+        let method_name =
+            dex::string(self.data, method.name_idx).map_err(|_| DalvikError::BadDex)?;
+        let params = self.param_types(method_idx)?;
+        let member = self.method_member(method_idx);
+        if member.is_none() {
+            // The one external method whose Java semantics are defined as an
+            // empty body. Anything else is a refusal, never a pretend call.
+            if class_descriptor == b"Ljava/lang/Object;"
+                && method_name == b"<init>"
+                && params.is_empty()
+            {
+                if arg_registers.is_empty() {
+                    return Err(DalvikError::BadArguments);
+                }
+                let receiver = *caller_regs
+                    .get(arg_registers[0] as usize)
+                    .ok_or(DalvikError::BadCode)?;
+                if receiver == 0 {
+                    return Err(DalvikError::NullReference);
+                }
+                return Ok(0);
+            }
+            return Err(DalvikError::ExternalCall(method_idx));
+        }
+
+        let mut cursor = 0usize;
+        let receiver = if static_call {
+            None
+        } else {
+            let register = *arg_registers.get(cursor).ok_or(DalvikError::BadArguments)?;
+            cursor += 1;
+            Some(
+                *caller_regs
+                    .get(register as usize)
+                    .ok_or(DalvikError::BadCode)?,
+            )
+        };
+        let mut args = Vec::with_capacity(params.len());
+        for param in &params {
+            let descriptor =
+                dex::type_descriptor(self.data, *param).map_err(|_| DalvikError::BadDex)?;
+            let wide = descriptor == b"J" || descriptor == b"D";
+            let register = *arg_registers.get(cursor).ok_or(DalvikError::BadArguments)?;
+            let value = *caller_regs
+                .get(register as usize)
+                .ok_or(DalvikError::BadCode)?;
+            args.push(value);
+            cursor += if wide { 2 } else { 1 };
+        }
+        if cursor != arg_registers.len() {
+            return Err(DalvikError::BadArguments);
+        }
+        self.invoke_with_values(method_idx, receiver, &args, depth)
+    }
+}
+
+fn float_cmp(a: f32, b: f32, nan_is_less: bool) -> i64 {
+    if a.is_nan() || b.is_nan() {
+        if nan_is_less { -1 } else { 1 }
+    } else if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+fn double_cmp(a: f64, b: f64, nan_is_less: bool) -> i64 {
+    if a.is_nan() || b.is_nan() {
+        if nan_is_less { -1 } else { 1 }
+    } else if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+fn unary_op(opcode: u8, value: u64) -> Result<u64, DalvikError> {
+    let int = value as u32 as i32;
+    let long = value as i64;
+    let float = f32::from_bits(value as u32);
+    let double = f64::from_bits(value);
+    let result = match opcode {
+        0x7b => (-int).wrapping_add(0) as u32 as u64,
+        0x7c => (!int) as u32 as u64,
+        0x7d => (-long).wrapping_add(0) as u64,
+        0x7e => (!long) as u64,
+        0x7f => (-float).to_bits() as u64,
+        0x80 => (-double).to_bits(),
+        0x81 => (int as i64) as u64,
+        0x82 => (int as f32).to_bits() as u64,
+        0x83 => (int as f64).to_bits(),
+        0x84 => (long as i32) as u32 as u64,
+        0x85 => (long as f32).to_bits() as u64,
+        0x86 => (long as f64).to_bits(),
+        0x87 => saturating_float_to_i32(float) as u32 as u64,
+        0x88 => saturating_float_to_i64(float) as u64,
+        0x89 => (float as f64).to_bits(),
+        0x8a => saturating_double_to_i32(double) as u32 as u64,
+        0x8b => saturating_double_to_i64(double) as u64,
+        0x8c => (double as f32).to_bits() as u64,
+        0x8d => (int as i8) as i32 as u32 as u64,
+        0x8e => (int as u16) as u32 as u64,
+        0x8f => (int as i16) as i32 as u32 as u64,
+        _ => return Err(DalvikError::UnsupportedOpcode(opcode)),
+    };
+    Ok(result)
+}
+
+fn saturating_float_to_i32(v: f32) -> i32 {
+    if v.is_nan() {
+        0
+    } else if v >= i32::MAX as f32 {
+        i32::MAX
+    } else if v <= i32::MIN as f32 {
+        i32::MIN
+    } else {
+        v as i32
+    }
+}
+
+fn saturating_float_to_i64(v: f32) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v >= i64::MAX as f32 {
+        i64::MAX
+    } else if v <= i64::MIN as f32 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+fn saturating_double_to_i32(v: f64) -> i32 {
+    if v.is_nan() {
+        0
+    } else if v >= i32::MAX as f64 {
+        i32::MAX
+    } else if v <= i32::MIN as f64 {
+        i32::MIN
+    } else {
+        v as i32
+    }
+}
+
+fn saturating_double_to_i64(v: f64) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v >= i64::MAX as f64 {
+        i64::MAX
+    } else if v <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+/// Binary arithmetic for opcodes `0x90..=0xaf` and their `/2addr` forms,
+/// which share the same operation order starting at `0xb0`.
+fn binary_op(opcode: u8, a: u64, b: u64) -> Result<u64, DalvikError> {
+    let ai = a as u32 as i32;
+    let bi = b as u32 as i32;
+    let al = a as i64;
+    let bl = b as i64;
+    let af = f32::from_bits(a as u32);
+    let bf = f32::from_bits(b as u32);
+    let ad = f64::from_bits(a);
+    let bd = f64::from_bits(b);
+    let result = match opcode {
+        0x90 => ai.wrapping_add(bi) as u32 as u64,
+        0x91 => ai.wrapping_sub(bi) as u32 as u64,
+        0x92 => ai.wrapping_mul(bi) as u32 as u64,
+        0x93 => {
+            if bi == 0 {
+                return Err(DalvikError::DivideByZero);
+            }
+            ai.wrapping_div(bi) as u32 as u64
+        }
+        0x94 => {
+            if bi == 0 {
+                return Err(DalvikError::DivideByZero);
+            }
+            ai.wrapping_rem(bi) as u32 as u64
+        }
+        0x95 => (ai & bi) as u32 as u64,
+        0x96 => (ai | bi) as u32 as u64,
+        0x97 => (ai ^ bi) as u32 as u64,
+        0x98 => ai.wrapping_shl((bi as u32) & 0x1f) as u32 as u64,
+        0x99 => ai.wrapping_shr((bi as u32) & 0x1f) as u32 as u64,
+        0x9a => ((ai as u32).wrapping_shr((bi as u32) & 0x1f)) as u64,
+        0x9b => al.wrapping_add(bl) as u64,
+        0x9c => al.wrapping_sub(bl) as u64,
+        0x9d => al.wrapping_mul(bl) as u64,
+        0x9e => {
+            if bl == 0 {
+                return Err(DalvikError::DivideByZero);
+            }
+            al.wrapping_div(bl) as u64
+        }
+        0x9f => {
+            if bl == 0 {
+                return Err(DalvikError::DivideByZero);
+            }
+            al.wrapping_rem(bl) as u64
+        }
+        0xa0 => (al & bl) as u64,
+        0xa1 => (al | bl) as u64,
+        0xa2 => (al ^ bl) as u64,
+        0xa3 => al.wrapping_shl((bl as u32) & 0x3f) as u64,
+        0xa4 => al.wrapping_shr((bl as u32) & 0x3f) as u64,
+        0xa5 => ((al as u64).wrapping_shr((bl as u32) & 0x3f)) as u64,
+        0xa6 => (af + bf).to_bits() as u64,
+        0xa7 => (af - bf).to_bits() as u64,
+        0xa8 => (af * bf).to_bits() as u64,
+        0xa9 => (af / bf).to_bits() as u64,
+        0xaa => (af % bf).to_bits() as u64,
+        0xab => (ad + bd).to_bits(),
+        0xac => (ad - bd).to_bits(),
+        0xad => (ad * bd).to_bits(),
+        0xae => (ad / bd).to_bits(),
+        0xaf => (ad % bd).to_bits(),
+        _ => return Err(DalvikError::UnsupportedOpcode(opcode)),
+    };
+    Ok(result)
+}
+
+/// Integer literal arithmetic for `0xd0..=0xd7` and `0xd8..=0xe2`.
+fn int_literal_op(opcode: u8, value: u64, literal: i64) -> Result<u64, DalvikError> {
+    let a = value as u32 as i32;
+    let b = literal as i32;
+    let result = match opcode {
+        0xd0 | 0xd8 => a.wrapping_add(b),
+        0xd1 | 0xd9 => b.wrapping_sub(a),
+        0xd2 | 0xda => a.wrapping_mul(b),
+        0xd3 | 0xdb => {
+            if b == 0 {
+                return Err(DalvikError::DivideByZero);
+            }
+            a.wrapping_div(b)
+        }
+        0xd4 | 0xdc => {
+            if b == 0 {
+                return Err(DalvikError::DivideByZero);
+            }
+            a.wrapping_rem(b)
+        }
+        0xd5 | 0xdd => a & b,
+        0xd6 | 0xde => a | b,
+        0xd7 | 0xdf => a ^ b,
+        0xe0 => a.wrapping_shl((b as u32) & 0x1f),
+        0xe1 => a.wrapping_shr((b as u32) & 0x1f),
+        0xe2 => (a as u32).wrapping_shr((b as u32) & 0x1f) as i32,
+        _ => return Err(DalvikError::UnsupportedOpcode(opcode)),
+    };
+    Ok(result as u32 as u64)
+}

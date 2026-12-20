@@ -37,6 +37,7 @@
 //! the shell's pixels are on the display and verified;
 //! it does not mean a touch on it does anything yet.
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::devices::framebuffer::Framebuffer;
@@ -283,31 +284,119 @@ pub fn content_pane(_mode: DeviceMode, _l: &Layout, w: u32, h: u32) -> (u32, u32
     (0, 0, w, h)
 }
 
-/// Draws the release's Material shell into the pane and verifies it read
-/// back. The shell writes 0x00RRGGBB directly (that is its contract), so
-/// the loader's scan-out order is applied to the pane afterwards -- one
-/// conversion, in one place.
+/// A whole-pane scratch surface, or `None` when the heap cannot hold it (a
+/// display bigger than the heap's spare room): the caller then paints straight
+/// into the framebuffer, which is how every build before this one drew. One
+/// scratch exists at a time, so the heap only needs room for one frame.
+fn scratch_surface(w: u32, h: u32) -> Option<Vec<u32>> {
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    if pixels == 0 {
+        return None;
+    }
+    let mut buf: Vec<u32> = Vec::new();
+    if buf.try_reserve_exact(pixels).is_err() {
+        crate::serial_println!(
+            "  device-mode: scratch frame {}x{} needs {} KiB, heap has {} KiB free of {} KiB -- painting straight into the display",
+            w,
+            h,
+            pixels * 4 / 1024,
+            crate::memory::heap::HEAP_SIZE_BYTES
+                .saturating_sub(crate::memory::heap::used_bytes())
+                / 1024,
+            crate::memory::heap::HEAP_SIZE_BYTES / 1024
+        );
+        return None;
+    }
+    buf.resize(pixels, 0);
+    Some(buf)
+}
+
+/// The shell's one draw entry point, over a surface of any backing memory.
+fn draw_shell(surface: &mut shell::Fb, lock: bool, posture: shell::Posture) -> shell::Info {
+    if lock {
+        shell::render_lockscreen(surface, shell::Theme::Dark)
+    } else {
+        shell::render_posture(surface, shell::Theme::Dark, posture)
+    }
+}
+
+/// Copies a finished scratch frame to the display at (`x`,`y`), one row at a
+/// time. `put` applies the loader's scan-out order as it writes, so this is
+/// the one pass over the region: there is no second convert pass afterwards.
+fn blit_scratch(fb: &mut Framebuffer, x: u32, y: u32, w: u32, h: u32, src: &[u32]) {
+    let stride = w as usize;
+    if stride == 0 {
+        return;
+    }
+    let rows = (h as usize).min(fb.height.saturating_sub(y) as usize);
+    let cols = (w as usize).min(fb.width.saturating_sub(x) as usize);
+    for (row, line) in src.chunks_exact(stride).take(rows).enumerate() {
+        let yy = y + row as u32;
+        for (col, px) in line.iter().take(cols).enumerate() {
+            fb.put(x + col as u32, yy, *px);
+        }
+    }
+}
+
+/// Draws one whole frame through a scratch surface, then copies it to the
+/// display in one pass. `None` means the heap could not hold the frame; the
+/// caller then draws straight into the display, which is how every build
+/// before this one drew.
+///
+/// The scratch is what keeps the boot screen up. Painted straight into the
+/// panel, the shell's own wallpaper wipes the brand mark at the first pixel
+/// and its text lands tens of seconds later on a slow host: the screen went
+/// dark in between, which is exactly the "stuck" look the boot screen exists
+/// to prevent. One copy per frame means the display shows either the boot
+/// screen or a finished frame, never a half-painted one.
+fn draw_frame<T>(
+    fb: &mut Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    draw: impl FnOnce(&mut shell::Fb) -> T,
+) -> Option<T> {
+    let mut buf = scratch_surface(w, h)?;
+    let mut surface = shell::Fb {
+        base: buf.as_mut_ptr() as *mut u8,
+        pitch: w as usize,
+        w: w as i32,
+        h: h as i32,
+        bpp: 32,
+    };
+    let out = draw(&mut surface);
+    blit_scratch(fb, x, y, w, h, &buf);
+    Some(out)
+}
+
 fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mode: DeviceMode) -> Option<Shell> {
     let (x, y, w, h) = pane;
     if w < 64 || h < 64 {
         return None;
     }
-    let (base, pitch, bpp) = fb.surface();
-    let mut surface = shell::Fb {
-        base: unsafe { base.add((y as usize * pitch + x as usize) * (bpp as usize / 8)) },
-        pitch,
-        w: w as i32,
-        h: h as i32,
-        bpp,
-    };
     let posture = posture_of(mode);
-    let info = if lock {
-        shell::render_lockscreen(&mut surface, shell::Theme::Dark)
-    } else {
-        shell::render_posture(&mut surface, shell::Theme::Dark, posture)
+    let drawn = draw_frame(fb, x, y, w, h, |surface| {
+        let info = draw_shell(surface, lock, posture);
+        (info, shell::hash(surface))
+    });
+    let (info, hash) = match drawn {
+        Some(v) => v,
+        None => {
+            let (base, pitch, bpp) = fb.surface();
+            let mut surface = shell::Fb {
+                base: unsafe { base.add((y as usize * pitch + x as usize) * (bpp as usize / 8)) },
+                pitch,
+                w: w as i32,
+                h: h as i32,
+                bpp,
+            };
+            let info = draw_shell(&mut surface, lock, posture);
+            let hash = shell::hash(&surface);
+            fb.convert_scanout_region(x, y, w, h);
+            (info, hash)
+        }
     };
-    let hash = shell::hash(&surface);
-    fb.convert_scanout_region(x, y, w, h);
     // Probe a pixel only a real render paints: the clock widget's
     // `container` fill, 4px in from the widget's own left edge and past
     // its corner radius. The pane background is device_mode's BG, and the
@@ -337,8 +426,10 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mo
 }
 
 /// The device mode IS the posture: one shell, four arrangements, which is Tide's
-/// own model (its mock switches `data-mode` between the same four).
-fn posture_of(mode: DeviceMode) -> shell::Posture {
+/// own model (its mock switches `data-mode` between the same four). Public for
+/// the live session, which must name the same posture the chrome was rendered
+/// with when it repaints only the top bar.
+pub fn posture_of(mode: DeviceMode) -> shell::Posture {
     match mode {
         DeviceMode::Desktop => shell::Posture::Desktop,
         DeviceMode::Tablet => shell::Posture::Tablet,
@@ -354,22 +445,35 @@ fn posture_of(mode: DeviceMode) -> shell::Posture {
 /// Returns whether the accent landed where it is read back (the brand tile).
 pub fn render_identity(mode: DeviceMode, fb: &mut Framebuffer, name: &[u8], accent: u32) -> bool {
     let (w, h) = (fb.width, fb.height);
-    fb.fill_rect(0, 0, w, h, BG);
-    let (base, pitch, bpp) = fb.surface();
-    let mut surface = shell::Fb {
-        base,
-        pitch,
-        w: w as i32,
-        h: h as i32,
-        bpp,
-    };
-    shell::render_named(
-        &mut surface,
-        shell::Theme::Dark,
-        posture_of(mode),
-        Some((name, accent)),
-    );
-    fb.convert_scanout_region(0, 0, w, h);
+    // The same one-pass rule as the shell render: the identity is painted into
+    // a scratch frame and copied when it is finished, so switching identity
+    // never leaves the display on a bare wallpaper.
+    let drawn = draw_frame(fb, 0, 0, w, h, |surface| {
+        shell::render_named(
+            surface,
+            shell::Theme::Dark,
+            posture_of(mode),
+            Some((name, accent)),
+        );
+    });
+    if drawn.is_none() {
+        fb.fill_rect(0, 0, w, h, BG);
+        let (base, pitch, bpp) = fb.surface();
+        let mut surface = shell::Fb {
+            base,
+            pitch,
+            w: w as i32,
+            h: h as i32,
+            bpp,
+        };
+        shell::render_named(
+            &mut surface,
+            shell::Theme::Dark,
+            posture_of(mode),
+            Some((name, accent)),
+        );
+        fb.convert_scanout_region(0, 0, w, h);
+    }
     let mut n = 0;
     let mut y = 0;
     while y < shell::TOP as u32 {
@@ -447,7 +551,9 @@ fn render_with(mode: DeviceMode, fb: &mut Framebuffer, lock: bool) -> Rendered {
 
     // Tide owns the screen. The kernel draws the paper and hands the shell the
     // whole display: its top bar, keel and posture layout ARE the chrome now.
-    fb.fill_rect(0, 0, w, h, BG);
+    // No background wipe here: `render_shell` paints a finished frame and copies
+    // it in one pass, so the boot screen stays on the display until the shell's
+    // own text replaces it.
     let pane = content_pane(mode, &l, w, h);
     let shell_render = render_shell(fb, pane, lock, mode);
 

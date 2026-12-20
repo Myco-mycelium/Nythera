@@ -46,7 +46,7 @@ log, not a description of what's planned.
 
 - Multiboot2-compliant boot via GRUB2 (`grub-mkrescue`) + QEMU
 - 32-bit protected mode -> 64-bit long mode transition (CPUID checks,
-  identity-mapped paging for the first 1GiB via 2MiB pages, EFER.LME,
+  identity-mapped paging for the first 4GiB via 2MiB pages, EFER.LME,
   CR0.PG)
 - A kernel-owned GDT with a TSS providing a dedicated double-fault IST
   stack
@@ -4917,6 +4917,49 @@ for the Linux backend):
    only one plausible implementor -- a one-line fix once the compiler
    pointed at it, but recorded because it's a common first-time
    `x86_64`-crate friction point worth knowing about in advance.
+9. **The 1GiB identity map was a contract nothing enforced.** The boot
+   path maps the first 1GiB with 2MiB pages, but neither side kept its
+   writes inside it. On a machine with more than 1GiB of RAM the frame
+   allocator's bump pointer walked straight past the mapping, and the
+   first frame handed out above 1GiB was written through an unmapped
+   page: `qemu -m 2048`, BIOS, halted after 27 serial lines with no
+   device transcript (on real hardware: a black screen and silence).
+   The UEFI stub had the mirror-image bug -- `IDENTITY_LIMIT` refused
+   any page the firmware placed above 1GiB, which on a 2GiB machine is
+   the whole free pool, so it printed `FAILED -- allocation outside the
+   1GiB identity window` and stopped. Fixed by making the window
+   explicit and symmetric, and its size now has ONE definition
+   (`src/identity_window.rs`, read by boot.s through build.sh's --defsym,
+   by the frame allocator, by the framebuffer driver and by the stub):
+   both paths identity-map 4GiB (boot.s with four 2MiB-page directories,
+   the stub with the same four), the frame allocator refuses frames at
+   or above `IDENTITY_WINDOW_BYTES`, and the
+   framebuffer driver uses the identity mapping for a surface inside
+   the window rather than refusing it (it used to refuse every LFB
+   below 1GiB, which is a black screen on hardware whose BAR sits low).
+   The boot gate now runs at `-m 2048` on both paths so this cannot
+   come back silently.
+
+
+10. **The UEFI stub could run outside its own identity window.** At
+    `-m 8192` OVMF loaded the stub at its preferred `0x1_4000_0000`
+    (5GiB) ImageBase -- a placement impossible below 4GiB of RAM, which
+    is why the `-m 2048` gate never saw it. The stub then switched CR3
+    to its 4GiB identity tables, which do not map 5GiB, and the next
+    instruction fetch faulted (`#PF`, `CR2 == RIP == 0x14000E1D9`,
+    `CR3` = the new tables) before `[s] cr3 switched` could print. The
+    BIOS disc never had this failure: GRUB loads the kernel at 1MiB.
+    Fixed by asking firmware, through `EFI_LOADED_IMAGE_PROTOCOL`,
+    where it actually put this image and mapping that range with 2MiB
+    pages in the same tables before the switch, with two spare
+    page-directory pages for the GiB spans above the window and a named
+    refusal if an image would need more. The final switch/COM1/jump is
+    one `nostack` asm block, so nothing after CR3 depends on the
+    firmware stack. Proved at `-m 8192` on both discs. (The gate's big legs
+    now run at `BIG_RAM_MIB`, 6144 MiB by default and overridable with
+    `NYKERNEL_LIVE_ISO_BIG_RAM_MIB`, because the legs only have to cross the
+    4GiB identity window and an 8GiB guest does not fit every host -- so 8GiB
+    is the recording above, not a requirement.)
 
 ## Parity-gate catalogue update (2026-11-03): the host's OVMF/GOP grew p
 ast the 2026-10-23 allowlist, so the two boot paths' ENVIRONMENT now tell

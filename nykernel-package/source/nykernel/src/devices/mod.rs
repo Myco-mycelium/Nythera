@@ -179,18 +179,34 @@ pub fn autoload(
         detail: aux_detail,
     });
 
-    // 4. USB HID: report the controller class, never a driver we do not
-    //    have. This is the row that keeps "USB found" from reading as
-    //    "USB works".
+    // 4. USB HID: bind the ported pointer driver (UHCI first, then xHCI)
+    //    and report what it found. A controller with no pointer on a root
+    //    port stays `unbound` with the reason, so "USB found" never reads
+    //    as "USB works". `map_mmio` runs here, before `init`, because an
+    //    xHCI register block above the identity window is unreachable
+    //    until it is mapped.
+    crate::usb_hid::map_mmio(mapper, fa);
+    let usb = crate::usb_hid::init();
+    let (usb_bind, usb_detail) = match usb {
+        1 => (
+            Bind::Bound,
+            "USB boot mouse configured (HID interrupt endpoint, polled by the pointer session)",
+        ),
+        2 => (
+            Bind::Bound,
+            "USB absolute tablet configured (HID interrupt endpoint, polled by the pointer session)",
+        ),
+        _ if hardware.pci.usb != 0 => (
+            Bind::Unbound,
+            "host controller present; no HID pointer answered on a root port",
+        ),
+        _ => (Bind::Absent, "no USB host controller found on the PCI bus"),
+    };
     binds.push(BindRecord {
         driver: "usb-hid",
         class: "input",
-        bind: if hardware.pci.usb != 0 { Bind::Unbound } else { Bind::Absent },
-        detail: if hardware.pci.usb != 0 {
-            "host controller present; HID driver is in the device port (release 1-71 usb.rs/xhci.rs)"
-        } else {
-            "no USB host controller found on the PCI bus"
-        },
+        bind: usb_bind,
+        detail: usb_detail,
     });
 
     // 5. Framebuffer: bound only when the loader granted a mode this
@@ -208,10 +224,6 @@ pub fn autoload(
                 framebuffer = Some(fb);
                 (Bind::Bound, "linear framebuffer mapped uncached, non-executable")
             }
-            Err(framebuffer::FbError::AddressTooLow) => (
-                Bind::Refused,
-                "framebuffer address is inside the kernel's static identity map",
-            ),
             Err(_) => (Bind::Refused, "framebuffer mapping failed"),
         },
     };

@@ -74,6 +74,12 @@ static GUARD_ADDR: AtomicU64 = AtomicU64::new(0);
 
 /// True iff [`run_and_prove`] has armed the terminal overflow probe.
 /// Read by `idt::page_fault_handler`.
+/// Clears the armed flag: the hand-off to the live shell must not leave
+/// a later fault looking like the guard probe.
+pub fn disarm() {
+    PROBE_ARMED.store(false, Ordering::SeqCst);
+}
+
 pub fn is_armed() -> bool {
     PROBE_ARMED.load(Ordering::SeqCst)
 }
@@ -182,7 +188,12 @@ pub fn fatal_page_fault(accessed: VirtAddr, error_code: x86_64::structures::idt:
         #[cfg(feature = "qemu_test")]
         crate::qemu_exit::success();
         #[cfg(not(feature = "qemu_test"))]
-        crate::hlt_loop();
+        {
+            // The last proof has reported. A normal boot now hands the
+            // machine to the live shell instead of halting on a picture.
+            disarm();
+            crate::shell_live::run();
+        }
     }
 
     serial_println!(

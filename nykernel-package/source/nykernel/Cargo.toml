@@ -56,6 +56,14 @@ linked_list_allocator = "0.10"
 [features]
 # Only for tools/qemu_boot_test.sh -- see src/qemu_exit.rs.
 qemu_test = []
+# Only for tools/live_iso_selfcheck.sh's size-gated mutant: arms a deliberate
+# fault in kernel_main that fires when the guest's memory map names RAM at or
+# above the identity window -- true for a -m 8192 guest, unreachable at
+# -m 2048. It exists so the selfcheck can show the gate's 8GiB legs can go RED
+# for a reason that is about the SIZE of the guest, which a disc-level mutant
+# cannot express. Every shipped build leaves it off; the line it prints says
+# MUTANT so no transcript can mistake it for a kernel finding.
+mutant_ram_above_window = []
 
 [profile.dev]
 panic = "abort"

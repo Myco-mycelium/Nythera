@@ -1,0 +1,854 @@
+//! The live shell -- what the machine does once every boot proof has passed.
+//!
+//! Until this module existed, a normal boot ended in `hlt_loop()` with the
+//! shell's chrome on screen: a picture. The pointer was served from the timer
+//! tick (`crate::cursor::service`), but nothing read the keyboard and the
+//! clock in the top bar was the ported mock's fixed `12:30`.
+//!
+//! This session is the fix. It owns the screen after `memory::guard_demo`'s
+//! last proof and answers three inputs:
+//!
+//! * the pointer -- not here: IRQ0's `cursor::service` moves and draws it, so
+//!   it works in this loop and everywhere before it;
+//! * the keyboard -- keys `1..5` switch the session identity through the same
+//!   `platform_mode::switch` path the boot's hotkey window uses, and redraw
+//!   the whole chrome; `F2` opens the file console;
+//! * the filesystem -- the console saves, reads, lists and deletes files
+//!   in `crate::memfs`, a writable in-memory filesystem whose files last
+//!   for the boot and survive closing the console;
+//! * the clock -- the top bar's clock is repainted from the CMOS real-time
+//!   clock once a second, and the home screen's big clock and date line
+//!   read the same registers, so the time on screen is the machine's time.
+//!
+//! Scope, stated plainly: there is no command line outside the file
+//! console, no window manager and no click handling yet -- a click is
+//! decoded by `ps2_aux` but no widget consumes it. The files are in RAM
+//! only: power off and they are gone.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use x86_64::instructions::port::Port;
+
+use crate::devices::framebuffer::Framebuffer;
+use crate::platform_mode::Platform;
+
+/// CMOS register reads. Index 0x70 selects, 0x71 returns -- the same two
+/// ports `crate::rtc` uses for its own test.
+fn cmos(reg: u8) -> u8 {
+    unsafe {
+        let mut idx: Port<u8> = Port::new(0x70);
+        let mut data: Port<u8> = Port::new(0x71);
+        idx.write(reg);
+        data.read()
+    }
+}
+
+fn bcd(v: u8) -> u8 {
+    (v & 0x0f) + ((v >> 4) & 0x0f) * 10
+}
+
+/// The wall clock as (hour, minute, second), 24-hour. Reads the registers
+/// twice around the update-in-progress flag only for the second, which is the
+/// one that can roll over mid-read; a hand is not watching that closely, and
+/// a wrong second is corrected by the next tick.
+fn read_clock() -> (u8, u8, u8) {
+    // Read the three registers until two consecutive reads agree. The RTC
+    // updates once a second and each register is read separately, so a
+    // single pass can pair a stale minute with a fresh second -- which put
+    // the displayed clock a minute backwards now and then.
+    let mut last = (0u8, 0u8, 0u8);
+    let mut raw = (0u8, 0u8, 0u8);
+    for _ in 0..8 {
+        for _ in 0..1_000_000 {
+            if cmos(0x0a) & 0x80 == 0 {
+                break;
+            }
+        }
+        raw = (cmos(0x00), cmos(0x02), cmos(0x04));
+        if raw == last {
+            break;
+        }
+        last = raw;
+    }
+    let status_b = cmos(0x0b);
+    let mut sec = raw.0;
+    let mut min = raw.1;
+    let mut hour = raw.2;
+    let pm = hour & 0x80 != 0;
+    hour &= 0x7f;
+    if status_b & 0x04 == 0 {
+        sec = bcd(sec);
+        min = bcd(min);
+        hour = bcd(hour);
+    }
+    if status_b & 0x02 == 0 {
+        // 12-hour mode: 12 AM is 0, 12 PM is 12.
+        hour = hour % 12;
+        if pm {
+            hour += 12;
+        }
+    }
+    (hour, min, sec)
+}
+
+/// The date as (weekday 1..=7 with 1 = Sunday, day, month). The weekday is
+/// the RTC's own register, so no year and no calendar arithmetic is needed;
+/// status B's bit 2 says whether the registers hold BCD, as for the clock.
+fn read_date() -> (u8, u8, u8) {
+    let status_b = cmos(0x0b);
+    let (mut wd, mut day, mut mon) = (cmos(0x06), cmos(0x07), cmos(0x08));
+    if status_b & 0x04 == 0 {
+        wd = bcd(wd);
+        day = bcd(day);
+        mon = bcd(mon);
+    }
+    (wd & 7, day, mon)
+}
+
+const WEEKDAYS: [&[u8]; 7] = [
+    b"Sunday",
+    b"Monday",
+    b"Tuesday",
+    b"Wednesday",
+    b"Thursday",
+    b"Friday",
+    b"Saturday",
+];
+const MONTHS: [&[u8]; 12] = [
+    b"January",
+    b"February",
+    b"March",
+    b"April",
+    b"May",
+    b"June",
+    b"July",
+    b"August",
+    b"September",
+    b"October",
+    b"November",
+    b"December",
+];
+
+fn put(buf: &mut [u8; 24], n: &mut usize, text: &[u8]) {
+    for &ch in text {
+        if *n < buf.len() {
+            buf[*n] = ch;
+            *n += 1;
+        }
+    }
+}
+
+/// `Thursday 21 November` from the RTC's own fields. The longest real date
+/// (`Wednesday 30 September`, 22 bytes) fits the shell's 24-byte line.
+fn format_date(wd: u8, day: u8, mon: u8) -> ([u8; 24], usize) {
+    let weekday = WEEKDAYS[wd.clamp(1, 7) as usize - 1];
+    let month = MONTHS[mon.clamp(1, 12) as usize - 1];
+    let mut buf = [0u8; 24];
+    let mut n = 0usize;
+    let day = day.min(31);
+    put(&mut buf, &mut n, weekday);
+    put(&mut buf, &mut n, b" ");
+    if day >= 10 {
+        put(&mut buf, &mut n, &[b'0' + day / 10]);
+    }
+    put(&mut buf, &mut n, &[b'0' + day % 10, b' ']);
+    put(&mut buf, &mut n, month);
+    (buf, n)
+}
+
+/// Hands the home screen its date line through the same statics the bar's
+/// clock uses; the chrome reads it on its next render, and the minute repaint
+/// reads it back out of the same place.
+fn publish_date(date: (u8, u8, u8)) {
+    let (buf, n) = format_date(date.0, date.1, date.2);
+    crate::shell::set_home_date(&buf[..n]);
+}
+
+/// Draws the new minute and date over the corner the shell saved under the
+/// home clock. A whole-chrome render per minute was the first version, and it
+/// left the clock a minute behind on this host: drawing a frame takes most of
+/// that minute. The desktop posture draws windows instead of a home screen, so
+/// it has no corner to repaint.
+fn repaint_home_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
+    let mode = crate::device_mode::current();
+    if mode == crate::device_mode::DeviceMode::Desktop {
+        return;
+    }
+    let posture = crate::device_mode::posture_of(mode);
+    let date = crate::shell::home_date_text();
+    let (base, pitch, bpp) = fb.surface();
+    let mut surface = crate::shell::Fb {
+        base,
+        pitch,
+        w: fb.width as i32,
+        h: fb.height as i32,
+        bpp,
+    };
+    crate::shell::repaint_home_clock(&mut surface, posture, &clock[..5], &date);
+    let (x, y, _) = crate::shell::home_clock_rect(posture, fb.width as i32);
+    fb.convert_scanout_region(
+        x.max(0) as u32,
+        y.max(0) as u32,
+        crate::shell::HOME_BAND_W as u32,
+        crate::shell::home_band_h(posture) as u32,
+    );
+}
+
+fn format(h: u8, m: u8, s: u8) -> [u8; 8] {
+    [
+        b'0' + h / 10,
+        b'0' + h % 10,
+        b':',
+        b'0' + m / 10,
+        b'0' + m % 10,
+        b':',
+        b'0' + s / 10,
+        b'0' + s % 10,
+    ]
+}
+
+/// Shows a new clock reading. Only the top bar is repainted: the clock is
+/// part of the status group, so the renderer lays the battery out to the LEFT
+/// of the wider text instead of the text covering it -- and the bar alone is
+/// cheap enough to do every second, where a whole-chrome render made the
+/// session unresponsive on a slow host.
+fn repaint_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
+    crate::shell::set_clock(clock);
+    let accent = crate::platform_mode::current().palette().accent;
+    let posture = crate::device_mode::posture_of(crate::device_mode::current());
+    let bar_h = crate::shell::top_bar_height(posture).max(1) as u32;
+    // Restore the pixels under the arrow first, so the bar does not leave a
+    // ghost arrow behind; the arrow is drawn again after the repaint.
+    let arrow_drawn = crate::cursor::suspend_arrow(fb);
+    let (base, pitch, bpp) = fb.surface();
+    let mut surface = crate::shell::Fb {
+        base,
+        pitch,
+        w: fb.width as i32,
+        h: fb.height as i32,
+        bpp,
+    };
+    crate::shell::repaint_top_bar(
+        &mut surface,
+        crate::shell::Theme::Dark,
+        posture,
+        Some(accent),
+    );
+    fb.convert_scanout_region(0, 0, fb.width, bar_h);
+    crate::cursor::resume_arrow(fb, arrow_drawn);
+}
+
+const CONSOLE_BG: u32 = 0x000d_1115;
+const CONSOLE_FG: u32 = 0x00e6_edf3;
+const CONSOLE_MAX_INPUT: usize = 96;
+const CONSOLE_MAX_OUTPUT_LINES: usize = 6;
+
+/// State of the file console overlaid on the live shell. `saved` holds the
+/// pixels under the panel so closing it restores the chrome underneath
+/// without a whole-chrome repaint.
+struct Console {
+    open: bool,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    rect: (u32, u32, u32, u32),
+    saved: Vec<u32>,
+}
+
+impl Console {
+    fn new() -> Self {
+        Console {
+            open: false,
+            input: Vec::new(),
+            output: Vec::new(),
+            rect: (0, 0, 0, 0),
+            saved: Vec::new(),
+        }
+    }
+}
+
+/// Scancode set 1 make code -> the typed byte. Letters, digits, space and
+/// the colon are the characters the shell's 5x7 font can draw; Shift turns
+/// letters into capitals.
+fn scancode_char(code: u8, shift: bool) -> Option<u8> {
+    let ch = match code {
+        0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r', 0x14 => b't',
+        0x15 => b'y', 0x16 => b'u', 0x17 => b'i', 0x18 => b'o', 0x19 => b'p',
+        0x1e => b'a', 0x1f => b's', 0x20 => b'd', 0x21 => b'f', 0x22 => b'g',
+        0x23 => b'h', 0x24 => b'j', 0x25 => b'k', 0x26 => b'l',
+        0x2c => b'z', 0x2d => b'x', 0x2e => b'c', 0x2f => b'v', 0x30 => b'b',
+        0x31 => b'n', 0x32 => b'm',
+        0x02 => b'1', 0x03 => b'2', 0x04 => b'3', 0x05 => b'4', 0x06 => b'5',
+        0x07 => b'6', 0x08 => b'7', 0x09 => b'8', 0x0a => b'9', 0x0b => b'0',
+        0x39 => b' ',
+        0x27 => b':',
+        _ => return None,
+    };
+    if shift && ch.is_ascii_lowercase() {
+        Some(ch.to_ascii_uppercase())
+    } else {
+        Some(ch)
+    }
+}
+
+fn trim_spaces(mut text: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = text.split_first() {
+        if first != b' ' {
+            break;
+        }
+        text = rest;
+    }
+    while let Some((&last, rest)) = text.split_last() {
+        if last != b' ' {
+            break;
+        }
+        text = rest;
+    }
+    text
+}
+
+fn take_word(text: &[u8]) -> (&[u8], &[u8]) {
+    let text = trim_spaces(text);
+    let end = match text.iter().position(|&byte| byte == b' ') {
+        Some(pos) => pos,
+        None => text.len(),
+    };
+    let (word, tail) = text.split_at(end);
+    (word, tail)
+}
+
+fn push_output(out: &mut Vec<u8>, line: &[u8]) {
+    out.extend_from_slice(line);
+    out.push(b'\n');
+    let mut newlines = out.iter().filter(|&&byte| byte == b'\n').count();
+    while newlines > CONSOLE_MAX_OUTPUT_LINES {
+        if let Some(pos) = out.iter().position(|&byte| byte == b'\n') {
+            out.drain(..=pos);
+        }
+        newlines -= 1;
+    }
+}
+
+fn wrapped_lines(text: &[u8], cols: usize) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    for &byte in text {
+        if byte == b'\n' {
+            lines.push(core::mem::take(&mut current));
+        } else {
+            if current.len() >= cols {
+                lines.push(core::mem::take(&mut current));
+            }
+            current.push(byte);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Paints the console panel. Every draw stays inside `console.rect`, so the
+/// saved pixels underneath are enough to restore the chrome exactly.
+fn paint_console(fb: &mut Framebuffer, console: &Console) {
+    let (x, y, w, h) = console.rect;
+    if w < 64 || h < 64 {
+        return;
+    }
+    let accent = crate::platform_mode::current().palette().accent;
+    fb.fill_rect(x, y, w, h, CONSOLE_BG);
+    fb.stroke_rect(x, y, w, h, accent);
+    crate::device_mode::draw_text(fb, x + 16, y + 14, b"FILES IN MEMORY", 2, accent);
+    // Narrow panels drop the hint to scale 1 so it cannot draw past the
+    // panel edge and leave pixels a close cannot restore.
+    let hint: &[u8] = b"SAVE NAME TEXT  READ NAME  LIST  DELETE NAME  HELP";
+    let hint_scale = if 32 + hint.len() as u32 * 12 <= w { 2 } else { 1 };
+    let hint_y = if hint_scale == 2 { y + 42 } else { y + 46 };
+    crate::device_mode::draw_text(fb, x + 16, hint_y, hint, hint_scale, CONSOLE_FG);
+    let help: &[u8] = b"TYPE A COMMAND AND PRESS ENTER  ESC CLOSES";
+    let help_scale = if 32 + help.len() as u32 * 12 <= w { 2 } else { 1 };
+    let help_y = if hint_scale == 2 { y + 66 } else { y + 58 };
+    crate::device_mode::draw_text(fb, x + 16, help_y, help, help_scale, CONSOLE_FG);
+    let body_y = if hint_scale == 2 { y + 100 } else { y + 78 };
+    let cols = (w.saturating_sub(40) / 12).max(8) as usize;
+    let max_rows = (h.saturating_sub(body_y - y + 40) / 20).max(1) as usize;
+    let lines = wrapped_lines(&console.output, cols);
+    let skip = lines.len().saturating_sub(max_rows);
+    let mut row_y = body_y;
+    for line in lines.iter().skip(skip) {
+        crate::device_mode::draw_text(fb, x + 16, row_y, line, 2, CONSOLE_FG);
+        row_y = row_y.saturating_add(20);
+    }
+    let input_y = y + h - 36;
+    crate::device_mode::draw_text(fb, x + 16, input_y, b":", 2, accent);
+    // Show the tail of the input when it is wider than the panel: the
+    // cursor and the latest keys stay visible and nothing spills outside.
+    let input_cols = (w.saturating_sub(40) / 12).max(1) as usize;
+    let start = console.input.len().saturating_sub(input_cols);
+    let visible = &console.input[start..];
+    crate::device_mode::draw_text(fb, x + 40, input_y, visible, 2, CONSOLE_FG);
+    let cursor_x = x + 40 + (visible.len() as u32).saturating_mul(12);
+    fb.fill_rect(cursor_x.min(x + w - 12), input_y, 10, 14, accent);
+}
+
+fn draw_console(fb: &mut Framebuffer, console: &Console) {
+    let was = crate::cursor::suspend_arrow(fb);
+    paint_console(fb, console);
+    crate::cursor::resume_arrow(fb, was);
+}
+
+fn run_console_command(console: &mut Console) {
+    let line = trim_spaces(&console.input).to_vec();
+    let (cmd, rest) = take_word(&line);
+    if cmd == b"save" {
+        let (name, text) = take_word(rest);
+        let data = trim_spaces(text);
+        let name_str = core::str::from_utf8(name).unwrap_or("?");
+        if name.is_empty() {
+            push_output(&mut console.output, b"save needs a name and text");
+            crate::serial_println!("memfs: save failed: file name is empty");
+        } else {
+            match crate::memfs::write(name, data) {
+                Ok(count) => {
+                    let msg = format!("saved {} ({} bytes)", name_str, count);
+                    push_output(&mut console.output, msg.as_bytes());
+                    crate::serial_println!("memfs: saved {} ({} bytes)", name_str, count);
+                }
+                Err(err) => {
+                    let msg = format!("save {} failed: {}", name_str, err.as_str());
+                    push_output(&mut console.output, msg.as_bytes());
+                    crate::serial_println!("memfs: save {} failed: {}", name_str, err.as_str());
+                }
+            }
+        }
+    } else if cmd == b"read" {
+        let (name, _) = take_word(rest);
+        let name_str = core::str::from_utf8(name).unwrap_or("?");
+        if name.is_empty() {
+            push_output(&mut console.output, b"read needs a name");
+            crate::serial_println!("memfs: read failed: file name is empty");
+        } else {
+            match crate::memfs::read(name) {
+                Ok(data) => {
+                    let text = core::str::from_utf8(&data).unwrap_or("?");
+                    let msg = format!("read {} ({} bytes): {}", name_str, data.len(), text);
+                    push_output(&mut console.output, msg.as_bytes());
+                    crate::serial_println!(
+                        "memfs: read {} ({} bytes): {}",
+                        name_str,
+                        data.len(),
+                        text
+                    );
+                }
+                Err(err) => {
+                    let msg = format!("read {} failed: {}", name_str, err.as_str());
+                    push_output(&mut console.output, msg.as_bytes());
+                    crate::serial_println!("memfs: read {} failed: {}", name_str, err.as_str());
+                }
+            }
+        }
+    } else if cmd == b"delete" {
+        let (name, _) = take_word(rest);
+        let name_str = core::str::from_utf8(name).unwrap_or("?");
+        if name.is_empty() {
+            push_output(&mut console.output, b"delete needs a name");
+            crate::serial_println!("memfs: delete failed: file name is empty");
+        } else {
+            match crate::memfs::remove(name) {
+                Ok(()) => {
+                    let msg = format!("deleted {}", name_str);
+                    push_output(&mut console.output, msg.as_bytes());
+                    crate::serial_println!("memfs: deleted {}", name_str);
+                }
+                Err(err) => {
+                    let msg = format!("delete {} failed: {}", name_str, err.as_str());
+                    push_output(&mut console.output, msg.as_bytes());
+                    crate::serial_println!("memfs: delete {} failed: {}", name_str, err.as_str());
+                }
+            }
+        }
+    } else if cmd == b"list" {
+        let entries = crate::memfs::list();
+        let total = crate::memfs::total_bytes();
+        let mut names = String::new();
+        for entry in &entries {
+            if !names.is_empty() {
+                names.push_str(", ");
+            }
+            names.push_str(core::str::from_utf8(&entry.name).unwrap_or("?"));
+        }
+        if names.is_empty() {
+            names.push_str("none");
+        }
+        let msg = format!(
+            "list -- {} file(s), {} bytes, names: {}",
+            entries.len(),
+            total,
+            names
+        );
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if cmd == b"help" {
+        push_output(&mut console.output, b"commands -- save NAME TEXT, read NAME, list, delete NAME");
+        push_output(&mut console.output, b"clock -- date, time, uptime");
+        push_output(&mut console.output, b"system -- mem, identity, mode");
+        push_output(&mut console.output, b"console -- clear, help");
+        crate::serial_println!("memfs: help -- listed commands");
+    } else if cmd == b"clear" {
+        console.output.clear();
+        crate::serial_println!("memfs: console output cleared");
+    } else if cmd == b"date" {
+        let (wd, day, mon) = read_date();
+        let (buf, n) = format_date(wd, day, mon);
+        let msg = format!(
+            "date -- {}",
+            core::str::from_utf8(&buf[..n]).unwrap_or("?")
+        );
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if cmd == b"time" {
+        let (h, m, s) = read_clock();
+        let msg = format!("time -- {:02}:{:02}:{:02}", h, m, s);
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if cmd == b"uptime" {
+        let ticks = crate::idt::timer_ticks();
+        let secs = ticks / 18;
+        let msg = format!(
+            "uptime -- {} timer tick(s), about {} second(s)",
+            ticks, secs
+        );
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if cmd == b"mem" {
+        let heap_used = crate::memory::heap::used_bytes();
+        let heap_total = crate::memory::heap::HEAP_SIZE_BYTES;
+        let entries = crate::memfs::list();
+        let bytes = crate::memfs::total_bytes();
+        let (tasks, live, blocked, done) = crate::experimental::scheduler::lifecycle_summary();
+        let msg = format!(
+            "mem -- heap {} / {} KB used, files {} ({} bytes), tasks {} (live {}, blocked {}, done {})",
+            heap_used / 1024,
+            heap_total / 1024,
+            entries.len(),
+            bytes,
+            tasks,
+            live,
+            blocked,
+            done
+        );
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if cmd == b"identity" || cmd == b"id" {
+        let platform = crate::platform_mode::current();
+        let msg = format!(
+            "identity -- {} ({}) -- keys 1..5 switch it",
+            platform.as_str(),
+            core::str::from_utf8(platform.wordmark()).unwrap_or("?")
+        );
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if cmd == b"mode" {
+        let msg = format!("mode -- {}", crate::device_mode::current().as_str());
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: {}", msg);
+    } else if !cmd.is_empty() {
+        let cmd_str = core::str::from_utf8(cmd).unwrap_or("?");
+        let msg = format!("unknown command {} -- type help for the command list", cmd_str);
+        push_output(&mut console.output, msg.as_bytes());
+        crate::serial_println!("memfs: unknown command {}", cmd_str);
+    }
+    console.input.clear();
+}
+
+fn console_key(console: &mut Console, fb: &mut Framebuffer, code: u8, shift: bool) {
+    match code {
+        0x01 => console_close(console, fb),
+        0x0e => {
+            console.input.pop();
+            draw_console(fb, console);
+        }
+        0x1c => {
+            run_console_command(console);
+            draw_console(fb, console);
+        }
+        _ => {
+            if let Some(ch) = scancode_char(code, shift) {
+                if console.input.len() < CONSOLE_MAX_INPUT {
+                    console.input.push(ch);
+                    draw_console(fb, console);
+                }
+            }
+        }
+    }
+}
+
+fn console_open(console: &mut Console, fb: &mut Framebuffer, mode: crate::device_mode::DeviceMode) {
+    let posture = crate::device_mode::posture_of(mode);
+    let bar_h = crate::shell::top_bar_height(posture).max(0) as u32;
+    let w = fb.width.saturating_sub(64).min(880).max(320).min(fb.width);
+    let h = fb
+        .height
+        .saturating_sub(bar_h + 96)
+        .min(420)
+        .max(220)
+        .min(fb.height);
+    let x = fb.width.saturating_sub(w) / 2;
+    let y = bar_h + fb.height.saturating_sub(bar_h + h) / 2;
+    console.rect = (x, y, w, h);
+    // Hide the arrow before saving the pixels underneath: the saved copy
+    // must not carry arrow pixels that a later close would restore as a
+    // ghost. The arrow is drawn again over the panel before returning.
+    let was = crate::cursor::suspend_arrow(fb);
+    console.saved.clear();
+    console.saved.reserve((w as usize).saturating_mul(h as usize));
+    for yy in y..y.saturating_add(h) {
+        for xx in x..x.saturating_add(w) {
+            console.saved.push(fb.get(xx, yy).unwrap_or(0));
+        }
+    }
+    console.open = true;
+    console.input.clear();
+    console.output.clear();
+    let ready = format!(
+        "ready -- {} file(s), {} bytes in memory",
+        crate::memfs::list().len(),
+        crate::memfs::total_bytes()
+    );
+    push_output(&mut console.output, ready.as_bytes());
+    paint_console(fb, console);
+    crate::cursor::resume_arrow(fb, was);
+    crate::serial_println!(
+        "shell: file console opened -- type help for commands, Esc closes"
+    );
+}
+
+fn console_close(console: &mut Console, fb: &mut Framebuffer) {
+    if !console.open {
+        return;
+    }
+    let (x, y, w, h) = console.rect;
+    let was = crate::cursor::suspend_arrow(fb);
+    let mut idx = 0usize;
+    for row in 0..h {
+        for col in 0..w {
+            if let Some(&px) = console.saved.get(idx) {
+                fb.put(x.saturating_add(col), y.saturating_add(row), px);
+            }
+            idx = idx.saturating_add(1);
+        }
+    }
+    crate::cursor::resume_arrow(fb, was);
+    console.open = false;
+    console.input.clear();
+    console.output.clear();
+    console.saved.clear();
+    crate::serial_println!("shell: file console closed");
+}
+
+/// Hands the machine to the shell. Never returns: this IS the last state of a
+/// normal boot. Called from `memory::guard_demo`'s success path, i.e. after
+/// every proof in `kernel_main`'s chain has reported -- so the shell is the
+/// hand-off, not a replacement for anything.
+pub fn run() -> ! {
+    let Some(mut fb) = (unsafe { crate::devices::framebuffer::from_bound() }) else {
+        crate::serial_println!("  shell: no display is bound -- nothing to drive, halting");
+        crate::hlt_loop();
+    };
+    let mode = crate::device_mode::current();
+
+    // One clean chrome for the session: the same switch path a hotkey uses,
+    // so the identity read-back is re-verified here rather than assumed.
+    let identity = crate::platform_mode::current();
+    let (mut h, mut m, mut s) = read_clock();
+    crate::shell::set_clock(&format(h, m, s));
+    // The home screen's clock reads the bar's text and its date line reads
+    // the same RTC, so the first chrome frame is already the real time.
+    publish_date(read_date());
+    let skin = crate::platform_mode::switch(&mut fb, mode, identity);
+    // A whole-chrome repaint paints over any arrow the pointer left on
+    // screen; tell the tick service so it does not restore stale pixels.
+    crate::cursor::forget_arrow();
+
+    x86_64::instructions::interrupts::enable();
+
+    // Publish the areas the clock repaints change by design, so a screenshot
+    // check can skip them without copying the layout constants. Sourced from
+    // the same shell functions that draw the chrome.
+    let posture = crate::device_mode::posture_of(mode);
+    let bar_h = crate::shell::top_bar_height(posture);
+    if mode == crate::device_mode::DeviceMode::Desktop {
+        crate::serial_println!("  shell: ignore-areas top={} clock=none", bar_h);
+    } else {
+        let (cx, cy, _) = crate::shell::home_clock_rect(posture, fb.width as i32);
+        crate::serial_println!(
+            "  shell: ignore-areas top={} clock={},{},{},{}",
+            bar_h,
+            cx,
+            cy,
+            crate::shell::HOME_BAND_W,
+            crate::shell::home_band_h(posture)
+        );
+    }
+
+    // A short hardware report for the serial log: what this machine showed
+    // the session, so a real-hardware test needs no debugger to be useful.
+    let oem = crate::acpi::reported_oem_id();
+    let oem_table = crate::acpi::reported_oem_table();
+    let posture_name = match posture {
+        crate::shell::Posture::Desktop => "desktop",
+        crate::shell::Posture::Tablet => "tablet",
+        crate::shell::Posture::Phone => "phone",
+        crate::shell::Posture::Console => "console",
+    };
+    crate::serial_println!(
+        "  shell: hardware report -- panel {}x{}, posture {}, identity {}, pointer {} ({}), firmware {}{} / {}, ACPI poweroff {}",
+        fb.width,
+        fb.height,
+        posture_name,
+        identity.as_str(),
+        if crate::usb_hid::pointer_kind() != 0 { "USB" } else { "PS/2" },
+        crate::usb_hid::name(),
+        core::str::from_utf8(&oem).unwrap_or("??????").trim_end(),
+        if crate::acpi::reported_fadt_found() { "" } else { " (no FADT)" },
+        core::str::from_utf8(&oem_table).unwrap_or("????????").trim_end(),
+        if crate::acpi::poweroff_available() { "available" } else { "unavailable" }
+    );
+
+    crate::serial_println!(
+        "  shell: live session -- identity {} (read-back {}), keys 1..5 switch it, F2 opens the file console, the pointer is served by IRQ0, clock {}:{:02} follows the CMOS RTC",
+        identity.as_str(),
+        if skin.verified { "verified" } else { "MISMATCH" },
+        h,
+        m
+    );
+
+    // Drop scancodes queued by boot-time proofs so they cannot act as
+    // session keys or console input.
+    crate::keyboard::clear_ring();
+
+    let mut console = Console::new();
+    let mut ext_next = false;
+    let mut shift_down = false;
+    let mut last_beat = s / 10;
+    let mut last_painted_min = m;
+    let mut clock_dirty = false;
+    loop {
+        // The pointer, reaped here as well as on the tick: the shell loop is
+        // woken by the RTC's periodic line, so a hand moving the mouse is
+        // answered at wakeup rate even on a machine whose IRQ0 is quiet.
+        crate::cursor::service();
+
+        if crate::keyboard::take_reboot_request() {
+            crate::serial_println!("  shell: Ctrl+Alt+Del -- rebooting");
+            crate::acpi::reboot();
+        }
+        if crate::keyboard::take_poweroff_request() {
+            if crate::acpi::poweroff_available() {
+                crate::serial_println!("  shell: Ctrl+Alt+P -- power off requested");
+                crate::acpi::poweroff();
+            } else {
+                crate::serial_println!("  shell: Ctrl+Alt+P -- no ACPI S5 path named, halting");
+            }
+            crate::hlt_loop();
+        }
+
+        // Drain every queued scancode, not only the last one: a fast type
+        // sends make and break back to back, and the ring keeps their order.
+        while let Some(code) = crate::keyboard::pop_scancode() {
+            if ext_next {
+                ext_next = false;
+                continue;
+            }
+            if code == 0xe0 {
+                ext_next = true;
+                continue;
+            }
+            match code {
+                0x2a | 0x36 => {
+                    shift_down = true;
+                    continue;
+                }
+                0xaa | 0xb6 => {
+                    shift_down = false;
+                    continue;
+                }
+                _ => {}
+            }
+            if code & 0x80 != 0 {
+                continue;
+            }
+            if console.open {
+                console_key(&mut console, &mut fb, code, shift_down);
+            } else if code == 0x3c {
+                console_open(&mut console, &mut fb, mode);
+            } else {
+                let index = match code {
+                    0x02 => Some(0),
+                    0x03 => Some(1),
+                    0x04 => Some(2),
+                    0x05 => Some(3),
+                    0x06 => Some(4),
+                    _ => None,
+                };
+                if let Some(i) = index {
+                    if let Some(&platform) = Platform::ALL.get(i) {
+                        let sk = crate::platform_mode::switch(&mut fb, mode, platform);
+                        crate::cursor::forget_arrow();
+                        crate::serial_println!(
+                            "  shell: key {} switched the session to {} (surface hash {:#010x}, read-back {})",
+                            i + 1,
+                            platform.as_str(),
+                            sk.hash,
+                            if sk.verified { "verified" } else { "MISMATCH" }
+                        );
+                    }
+                }
+            }
+        }
+
+        let (nh, nm, ns) = read_clock();
+        if (nh, nm, ns) != (h, m, s) {
+            h = nh;
+            m = nm;
+            s = ns;
+            clock_dirty = true;
+        }
+        // While the file console is open its panel owns the middle of the
+        // screen, so repaints wait; the dirty flag catches up the moment it
+        // closes, including a minute that changed while it was open.
+        if clock_dirty && !console.open {
+            clock_dirty = false;
+            let clock = format(h, m, s);
+            repaint_clock(&mut fb, &clock);
+            // One line per minute, so a log (and a test) can see the bar's
+            // clock change without a screenshot. The home screen's own clock
+            // is drawn back over its saved corner, not through a chrome
+            // render: the chrome takes most of a minute to draw here, so a
+            // per-minute re-render left the clock a minute behind.
+            if m != last_painted_min {
+                last_painted_min = m;
+                publish_date(read_date());
+                repaint_home_clock(&mut fb, &clock);
+                crate::serial_println!("  shell: clock {}", core::str::from_utf8(&clock).unwrap_or("?"));
+            }
+            // One heartbeat every ten seconds: proof the session is still
+            // running, with the pointer's own tally beside it.
+            let beat = s / 10;
+            if beat != last_beat {
+                last_beat = beat;
+                let (moves, at, drawn) = crate::cursor::stats();
+                crate::serial_println!(
+                    "  shell: alive at {} -- {} motion packet(s), pointer ({},{}) {}",
+                    core::str::from_utf8(&clock).unwrap_or("?"),
+                    moves,
+                    at.0,
+                    at.1,
+                    if drawn { "drawn" } else { "hidden" }
+                );
+            }
+        }
+
+        x86_64::instructions::hlt();
+    }
+}

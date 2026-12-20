@@ -77,6 +77,26 @@ pub struct MemoryDescriptor {
     pub attribute: u64,
 }
 
+/// EFI_LOADED_IMAGE_PROTOCOL (UEFI 2.10 section 9.2), truncated at
+/// `image_size`: the two facts this stub needs are where firmware
+/// actually put the image and how big it is. The leading members exist
+/// only to put those two at the spec's offsets and are never read.
+#[repr(C)]
+pub struct LoadedImage {
+    pub _revision: u32,
+    pub _pad: u32,
+    pub _parent_handle: Handle,
+    pub _system_table: *const SystemTable,
+    pub _device_handle: Handle,
+    pub _file_path: *const c_void,
+    pub _reserved: *mut c_void,
+    pub _load_options_size: u32,
+    pub _pad2: u32,
+    pub _load_options: *const c_void,
+    pub image_base: u64,
+    pub image_size: u64,
+}
+
 /// A 128-bit GUID, stored in the spec's little-endian mixed form.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +161,10 @@ pub const VARCHK_VENDOR_GUID: Guid =
 /// images against (UEFI 2.10 section 32.4.1).
 pub const IMAGE_SECURITY_DATABASE_GUID: Guid =
     Guid::new(0xd719b2cb, 0x3d3a, 0x4596, [0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f]);
+
+/// EFI_LOADED_IMAGE_PROTOCOL_GUID -- {5b1b31a1-9562-11d2-8e3f-00a0c969723b}.
+pub const LOADED_IMAGE_GUID: Guid =
+    Guid::new(0x5b1b31a1, 0x9562, 0x11d2, [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
 
 /// EFI_CERT_X509_GUID -- the signature-list entry type for a wrapped
 /// X.509 certificate (the shape the stub enrolls its anchor in).

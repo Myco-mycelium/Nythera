@@ -26,7 +26,7 @@
 //! physical addresses as directly accessible virtual addresses -- true
 //! under this kernel's identity-mapped-low-memory design only as long
 //! as the frame allocator keeps handing out frames from within the
-//! first 1GiB, which it does at this kernel's current, modest memory
+//! first 4GiB, which it does at this kernel's current, modest memory
 //! usage, but isn't a general guarantee. A production kernel needs an
 //! explicit physical-memory access strategy (a physmap window); that's
 //! real future work, not something this proof of concept solves.
@@ -44,7 +44,7 @@ use crate::memory::kernel_stack::{self, GuardedStack};
 /// Which top-level (PML4) entries are shared across every address
 /// space this kernel creates. Index 0 covers virtual addresses
 /// `0x0..0x8000000000` (512GiB) -- boot.s's identity-mapped first
-/// 1GiB, the kernel image, the IDT/GDT, and this kernel's stack all
+/// 4GiB, the kernel image, the IDT/GDT, and this kernel's stack all
 /// live there. Index 2 covers `0x10000000000..0x18000000000`, which
 /// is where `memory::heap::HEAP_START` (`0x10000000000`) falls --
 /// sharing it means every process's `int 0x80` handler can still use
