@@ -14,9 +14,11 @@
 //! - execute moves, constants, branches, comparisons, `iget`/`iput`,
 //!   `sget`/`sput`, `const-string`, and in-file `invoke-*` calls;
 //! - allocate and use arrays with `new-array`, `filled-new-array`,
-//!   `array-length`, and `aget`/`aput` (int/float, wide, object, boolean,
-//!   byte, char, short); array bounds, null arrays, negative or oversized
-//!   lengths and non-array descriptors are typed errors;
+//!   `fill-array-data`, `array-length`, and `aget`/`aput` (int/float, wide,
+//!   object, boolean, byte, char, short); array bounds, null arrays, negative
+//!   or oversized lengths and non-array descriptors are typed errors;
+//! - resolve `invoke-virtual` and `invoke-interface` against the receiver's
+//!   actual class and its superclass chain, so an override is called;
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
@@ -25,10 +27,10 @@
 //!   Every other external call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
-//! garbage collection, exceptions (`throw` and catch transfer), virtual
-//! dispatch across inheritance, `fill-array-data`, or the ART
-//! compiler/runtime. Those missing pieces return errors or do not exist here;
-//! no app is claimed to run on this core alone.
+//! garbage collection, exceptions (`throw` and catch transfer), interface
+//! default methods, `invoke-super` parent selection inside an override, or the
+//! ART compiler/runtime. Those missing pieces return errors or do not exist
+//! here; no app is claimed to run on this core alone.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -764,15 +766,60 @@ impl<'a> Vm<'a> {
                     method,
                 } => {
                     let is_static = matches!(*opcode, 0x71 | 0x77);
-                    let result =
-                        self.invoke_from_registers(*method, registers, &regs, is_static, depth + 1)?;
+                    let result = self.invoke_from_registers(
+                        *method,
+                        *opcode,
+                        registers,
+                        &regs,
+                        is_static,
+                        depth + 1,
+                    )?;
                     self.pending_result = Some(result);
                 }
                 Instruction::Switch { .. } => {
                     return Err(DalvikError::UnsupportedOpcode(0x2b));
                 }
-                Instruction::FillArrayData { .. } => {
-                    return Err(DalvikError::UnsupportedOpcode(0x26));
+                Instruction::FillArrayData { register, payload, .. } => {
+                    let payload_instruction = code
+                        .instructions
+                        .iter()
+                        .find(|entry| entry.pc == *payload)
+                        .map(|entry| &entry.instruction);
+                    let (width, count, data) = match payload_instruction {
+                        Some(Instruction::FillArray(fill)) => (
+                            fill.element_width as usize,
+                            fill.element_count as usize,
+                            fill.data.as_slice(),
+                        ),
+                        _ => return Err(DalvikError::BadCode),
+                    };
+                    if !matches!(width, 1 | 2 | 4 | 8) {
+                        return Err(DalvikError::BadCode);
+                    }
+                    let needed = count.checked_mul(width).ok_or(DalvikError::BadCode)?;
+                    if data.len() < needed {
+                        return Err(DalvikError::BadCode);
+                    }
+                    let array_handle = *regs
+                        .get(*register as usize)
+                        .ok_or(DalvikError::BadCode)?;
+                    let array = self.array_mut(array_handle)?;
+                    if count > array.len() {
+                        return Err(DalvikError::ArrayIndexOutOfBounds);
+                    }
+                    for index in 0..count {
+                        let mut value: u64 = 0;
+                        for byte_index in 0..width {
+                            let byte = *data
+                                .get(index * width + byte_index)
+                                .ok_or(DalvikError::BadCode)?;
+                            value |= (byte as u64) << (8 * byte_index);
+                        }
+                        let slot = array
+                            .get_mut(index)
+                            .ok_or(DalvikError::ArrayIndexOutOfBounds)?;
+                        *slot = value;
+                    }
                 }
                 Instruction::FilledNewArray {
                     array_type,
@@ -850,10 +897,39 @@ impl<'a> Vm<'a> {
             .ok_or(DalvikError::NullReference)
     }
 
+    /// Finds the method that handles a virtual call on `class_def`: the
+    /// class's own declaration first, then each superclass defined in this
+    /// DEX. Returns the first member whose name and prototype match.
+    fn find_virtual_method(&self, class_def: u32, name_idx: u32, proto_idx: u32) -> Option<u32> {
+        let mut current = Some(class_def);
+        for _ in 0..64 {
+            let def_index = current?;
+            if let Ok(Some(members)) = dex::class_data(self.data, def_index) {
+                for member in members
+                    .direct_methods
+                    .iter()
+                    .chain(members.virtual_methods.iter())
+                {
+                    if let Ok(candidate) = dex::method_id(self.data, member.index) {
+                        if candidate.name_idx == name_idx && candidate.proto_idx == proto_idx {
+                            return Some(member.index);
+                        }
+                    }
+                }
+            }
+            let class_def_item = dex::class_def(self.data, def_index).ok()?;
+            current = class_def_item
+                .superclass_idx
+                .and_then(|super_idx| self.class_def_index_for_type(super_idx));
+        }
+        None
+    }
+
     /// Resolves an `invoke-*` instruction's register list into typed arguments.
     fn invoke_from_registers(
         &mut self,
         method_idx: u32,
+        opcode: u8,
         arg_registers: &[u16],
         caller_regs: &[u64],
         static_call: bool,
@@ -868,7 +944,6 @@ impl<'a> Vm<'a> {
         let method_name =
             dex::string(self.data, method.name_idx).map_err(|_| DalvikError::BadDex)?;
         let params = self.param_types(method_idx)?;
-        let member = self.method_member(method_idx);
 
         let mut cursor = 0usize;
         let receiver = if static_call {
@@ -897,7 +972,28 @@ impl<'a> Vm<'a> {
         if cursor != arg_registers.len() {
             return Err(DalvikError::BadArguments);
         }
-        if member.is_none() {
+
+        // `invoke-virtual` and `invoke-interface` call the receiver's own
+        // implementation of the named method, not necessarily the method id's
+        // declaring class. String and array handles have no class_def and fall
+        // through to the external bridge below.
+        let mut target_method = method_idx;
+        if matches!(opcode, 0x6e | 0x72 | 0x74 | 0x78) {
+            if let Some(receiver_handle) = receiver {
+                if let Ok(object) = self.object(receiver_handle) {
+                    if object.class_def != NO_TYPE {
+                        if let Some(dispatched) = self.find_virtual_method(
+                            object.class_def,
+                            method.name_idx,
+                            method.proto_idx,
+                        ) {
+                            target_method = dispatched;
+                        }
+                    }
+                }
+            }
+        }
+        if self.method_member(target_method).is_none() {
             return self.invoke_external(
                 method_idx,
                 class_descriptor,
@@ -908,7 +1004,7 @@ impl<'a> Vm<'a> {
                 static_call,
             );
         }
-        self.invoke_with_values(method_idx, receiver, &args, depth)
+        self.invoke_with_values(target_method, receiver, &args, depth)
     }
 
     /// The kernel's small native method bridge. Only methods whose effect the

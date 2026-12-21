@@ -22,6 +22,7 @@ static APK: &[u8] = include_bytes!("../../userprog/hello.apk");
 static APK_DEX: &[u8] = include_bytes!("../../userprog/classes_apk.dex");
 static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
 static ARRAY_DEX: &[u8] = include_bytes!("../../userprog/classes_arrays.dex");
+static FLOW_DEX: &[u8] = include_bytes!("../../userprog/classes_flow.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -423,11 +424,40 @@ fn run_arrays() -> bool {
     ok
 }
 
+fn run_flow() -> bool {
+    let mut vm = match Vm::new(FLOW_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_flow.dex: {:?}", error);
+            return false;
+        }
+    };
+    let class = b"Lnyrqis/apk/Flow;";
+    let fill_sum = vm.invoke_static(class, b"fillSum", &[]);
+    let fill_short = vm.invoke_static(class, b"fillShort", &[]);
+    let dispatch = vm.invoke_static(class, b"dispatch", &[]);
+    let base_value = vm.invoke_static(class, b"baseValue", &[]);
+    let ok = fill_sum == Ok(24)
+        && fill_short == Err(DalvikError::ArrayIndexOutOfBounds)
+        && dispatch == Ok(20)
+        && base_value == Ok(10);
+    serial_println!(
+        "  experimental apk-demo: Dalvik flow -- fill-array-data sum {} (expect 24), too-short target {} (expect ArrayIndexOutOfBounds), virtual Base.value on Derived {} (expect 20), virtual Base.value on Base {} (expect 10) -- {}",
+        verdict(fill_sum == Ok(24)),
+        verdict(fill_short == Err(DalvikError::ArrayIndexOutOfBounds)),
+        verdict(dispatch == Ok(20)),
+        verdict(base_value == Ok(10)),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
     let dalvik_ok = run_dalvik_from_apk();
     let arrays_ok = run_arrays();
+    let flow_ok = run_flow();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
@@ -435,15 +465,17 @@ pub fn run() -> bool {
         && inflate_ok
         && dalvik_ok
         && arrays_ok
+        && flow_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
         verdict(arrays_ok),
+        verdict(flow_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),

@@ -9799,3 +9799,18 @@ indices return typed errors instead of aborting.
 `object()` == 1 through `String.length`, and the six refusal cases on every
 boot. `fill-array-data`, exceptions and virtual dispatch across inheritance
 remain unsupported.
+
+### Dalvik fill-array-data and virtual dispatch (2026-12-21)
+
+The Dalvik core now executes `fill-array-data` (width 1/2/4/8, little-endian
+elements, typed refusal when the target array is too short) and dispatches
+`invoke-virtual`/`invoke-interface` against the receiver's actual class and
+superclass chain, so an override runs instead of the method id's declaring
+class.
+
+`userprog/classes_flow.dex` (built by `tools/make_flow_fixture.py`) proves
+`Flow.fillSum()` == 24, `Flow.fillShort()` -> `ArrayIndexOutOfBounds`,
+`Flow.dispatch()` (Base.value on a Derived object) == 20, and
+`Flow.baseValue()` (Base.value on a Base object) == 10 on every boot.
+`invoke-super` parent selection inside an override, exceptions and switch
+payload execution remain unsupported.
