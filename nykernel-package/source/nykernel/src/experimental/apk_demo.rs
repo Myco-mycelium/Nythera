@@ -23,6 +23,7 @@ static APK_DEX: &[u8] = include_bytes!("../../userprog/classes_apk.dex");
 static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
 static ARRAY_DEX: &[u8] = include_bytes!("../../userprog/classes_arrays.dex");
 static FLOW_DEX: &[u8] = include_bytes!("../../userprog/classes_flow.dex");
+static THROW_DEX: &[u8] = include_bytes!("../../userprog/classes_throw.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -477,12 +478,68 @@ fn run_flow() -> bool {
     ok
 }
 
+fn run_throw() -> bool {
+    let mut vm = match Vm::new(THROW_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_throw.dex: {:?}", error);
+            return false;
+        }
+    };
+    let class = b"Lnyrqis/apk/ThrowFlow;";
+    let thrower = vm.invoke_static(class, b"thrower", &[]);
+    let catch_super = vm.invoke_static(class, b"catchSuper", &[]);
+    let catch_exact = vm.invoke_static(class, b"catchExact", &[]);
+    let catch_order = vm.invoke_static(class, b"catchOrder", &[]);
+    let catch_runtime = vm.invoke_static(class, b"catchRuntime", &[]);
+    let catch_bounds = vm.invoke_static(class, b"catchBounds", &[]);
+    let catch_null = vm.invoke_static(class, b"catchNull", &[]);
+    let catch_all = vm.invoke_static(class, b"catchAll", &[]);
+    let propagate = vm.invoke_static(class, b"propagate", &[]);
+    let catch_mismatch = vm.invoke_static(class, b"catchMismatch", &[]);
+    let uncaught = vm.invoke_static(class, b"uncaught", &[]);
+    let uncaught_null = vm.invoke_static(class, b"uncaughtNull", &[]);
+    let thrown = |result: &Result<u64, DalvikError>| matches!(result, Err(DalvikError::Thrown(handle)) if *handle != 0);
+    let mismatch_ok = thrown(&catch_mismatch);
+    let uncaught_ok = thrown(&uncaught);
+    let ok = thrown(&thrower)
+        && catch_super == Ok(11)
+        && catch_exact == Ok(12)
+        && catch_order == Ok(21)
+        && catch_runtime == Ok(13)
+        && catch_bounds == Ok(14)
+        && catch_null == Ok(15)
+        && catch_all == Ok(16)
+        && propagate == Ok(17)
+        && mismatch_ok
+        && uncaught_ok
+        && uncaught_null == Err(DalvikError::NullReference);
+    serial_println!(
+        "  experimental apk-demo: Dalvik throw -- thrower {} (expect Thrown), sub caught as super {} (expect 11), exact {} (expect 12), first typed match {} (expect 21), divide-by-zero caught {} (expect 13), out-of-bounds caught {} (expect 14), throw null caught {} (expect 15), catch-all {} (expect 16), callee throw caught by caller {} (expect 17), wrong catch propagates {}, uncaught propagates {}, uncaught null {} -- {}",
+        verdict(thrown(&thrower)),
+        verdict(catch_super == Ok(11)),
+        verdict(catch_exact == Ok(12)),
+        verdict(catch_order == Ok(21)),
+        verdict(catch_runtime == Ok(13)),
+        verdict(catch_bounds == Ok(14)),
+        verdict(catch_null == Ok(15)),
+        verdict(catch_all == Ok(16)),
+        verdict(propagate == Ok(17)),
+        verdict(mismatch_ok),
+        verdict(uncaught_ok),
+        verdict(uncaught_null == Err(DalvikError::NullReference)),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
     let dalvik_ok = run_dalvik_from_apk();
     let arrays_ok = run_arrays();
     let flow_ok = run_flow();
+    let throw_ok = run_throw();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
@@ -491,16 +548,18 @@ pub fn run() -> bool {
         && dalvik_ok
         && arrays_ok
         && flow_ok
+        && throw_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
         verdict(arrays_ok),
         verdict(flow_ok),
+        verdict(throw_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),

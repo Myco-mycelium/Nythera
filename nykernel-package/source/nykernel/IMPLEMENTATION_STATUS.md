@@ -9827,3 +9827,29 @@ an unmatched key falls through to the next instruction.
 100/102/999/999 and `sparse(100/200/300/150)` -> 100/101/102/999. Both
 switches sit at pc 1, so their stored offsets (6, 9, 12) differ from the
 resolved targets (7, 10, 13).
+
+### Dalvik throw and try/catch (2026-12-21)
+
+The Dalvik core now executes `throw` on any object the file defines and
+transfers to the matching handler in the method's decoded `try_item` array.
+A typed catch matches the thrown object's class, or a superclass the file
+defines, so `SubException` caught as `AppException` takes the first matching
+catch in file order. Runtime faults raised by this core map to their Java
+exception names: divide-by-zero (`Ljava/lang/ArithmeticException;`), array
+bounds (`Ljava/lang/ArrayIndexOutOfBoundsException;`), null dereference or
+`throw null` (`Ljava/lang/NullPointerException;`), and negative array size
+(`Ljava/lang/NegativeArraySizeException;`). A catch-all handler takes any
+other exception. An exception with no matching handler in the frame leaves it
+as `Thrown(handle)` (or the original typed error), and a caller's try item can
+catch a thrown object from its callee. VM limits and unsupported opcodes are
+not catchable.
+
+`userprog/classes_throw.dex` (built by `tools/make_throw_fixture.py`) proves
+on every boot: a thrown `SubException` is caught as `AppException` (11), an
+exact catch (12), first-match catch ordering (21), divide-by-zero caught
+(13), out-of-bounds caught (14), `throw null` caught as
+`NullPointerException` (15), catch-all (16), a callee's thrown exception
+caught by its caller (17), a wrong typed catch and an uncaught throw both
+propagate as `Thrown`, and uncaught `throw null` returns `NullReference`.
+`invoke-super` parent selection inside an override, interface default methods,
+JNI and the Android framework remain unsupported.

@@ -21,6 +21,13 @@
 //!   actual class and its superclass chain, so an override is called;
 //! - run `packed-switch` and `sparse-switch` over their decoded payloads,
 //!   with the default path taken when the key is outside the table;
+//! - execute `throw` of a real object and transfer to the matching handler in
+//!   the method's decoded try items: typed catches match the thrown object's
+//!   class through its superclass chain, and the runtime faults this core
+//!   raises (`ArithmeticException`, `ArrayIndexOutOfBoundsException`,
+//!   `NullPointerException`, `NegativeArraySizeException`) match a catch whose
+//!   type descriptor is exactly that class name; a catch-all takes the rest;
+//!   an unmatched exception propagates out of the frame as `Thrown`;
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
@@ -29,10 +36,10 @@
 //!   Every other external call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
-//! garbage collection, exceptions (`throw` and catch transfer), interface
-//! default methods, `invoke-super` parent selection inside an override, or the
-//! ART compiler/runtime. Those missing pieces return errors or do not exist
-//! here; no app is claimed to run on this core alone.
+//! garbage collection, interface default methods, `invoke-super` parent
+//! selection inside an override, or the ART compiler/runtime. Those missing
+//! pieces return errors or do not exist here; no app is claimed to run on this
+//! core alone.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -87,6 +94,9 @@ pub enum DalvikError {
     NotAnArray,
     /// An array index was negative or at/past the array's length.
     ArrayIndexOutOfBounds,
+    /// A `throw` instruction threw this heap handle. The method's try items
+    /// may catch it; if none matches, the error leaves the frame.
+    Thrown(u64),
 }
 
 #[derive(Debug)]
@@ -440,10 +450,11 @@ impl<'a> Vm<'a> {
             }
             let mut next_pc = pc + decoded.len;
 
-            match &decoded.instruction {
+            let step: Result<Option<u64>, DalvikError> = (|| {
+                match &decoded.instruction {
                 Instruction::Plain { opcode } => match *opcode {
                     0x00 => {}
-                    0x0e => return Ok(0),
+                    0x0e => return Ok(Some(0)),
                     other => return Err(DalvikError::UnsupportedOpcode(other)),
                 },
                 Instruction::Register { opcode, register } => {
@@ -465,9 +476,22 @@ impl<'a> Vm<'a> {
                             let result = self.pending_result.take().ok_or(DalvikError::BadCode)?;
                             regs[r] = result;
                         }
-                        0x0f => return Ok((value as u32 as i32 as i64) as u64),
-                        0x10 => return Ok(value),
-                        0x11 => return Ok(value),
+                        0x0f => return Ok(Some((value as u32 as i32 as i64) as u64)),
+                        0x10 => return Ok(Some(value)),
+                        0x11 => return Ok(Some(value)),
+                        0x27 => {
+                            // throw vAA: a null handle raises NullPointerException;
+                            // any other thrown value must be an object this file
+                            // defines, so its class can be matched by a catch.
+                            if value == 0 {
+                                return Err(DalvikError::NullReference);
+                            }
+                            let class_def = self.object(value)?.class_def;
+                            if class_def == NO_TYPE {
+                                return Err(DalvikError::BadCode);
+                            }
+                            return Err(DalvikError::Thrown(value));
+                        }
                         other => return Err(DalvikError::UnsupportedOpcode(other)),
                     }
                 }
@@ -905,6 +929,21 @@ impl<'a> Vm<'a> {
                 | Instruction::FillArray(_) => {
                     return Err(DalvikError::BadCode);
                 }
+                }
+                Ok(None)
+            })();
+
+            match step {
+                Ok(Some(value)) => return Ok(value),
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(target) = self.catch_target(&code, pc, &error) {
+                        self.pending_result = None;
+                        next_pc = target;
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
 
             pc = next_pc;
@@ -920,6 +959,63 @@ impl<'a> Vm<'a> {
         }
         // Falling off the end is not a return in verified Dalvik code.
         Err(DalvikError::BadCode)
+    }
+
+    /// Finds the handler for `error` raised at `pc`: the try item covering
+    /// that instruction is asked for a typed catch (or the catch-all). A
+    /// thrown object matches when its class, or a superclass this file
+    /// defines, has the catch's descriptor. A runtime fault matches only the
+    /// catch whose descriptor is exactly that runtime exception class.
+    fn catch_target(&self, code: &DecodedCode, pc: u32, error: &DalvikError) -> Option<u32> {
+        let covered = code.tries.iter().find(|item| {
+            pc >= item.start_addr
+                && pc < item.start_addr.saturating_add(item.insn_count as u32)
+        })?;
+        let thrown_class = match error {
+            DalvikError::Thrown(handle) => {
+                let class_def = self.object(*handle).ok()?.class_def;
+                if class_def == NO_TYPE {
+                    return None;
+                }
+                Some(class_def)
+            }
+            _ => None,
+        };
+        for catch in &covered.handler.catches {
+            let descriptor = dex::type_descriptor(self.data, catch.type_idx).ok()?;
+            let matched = match (thrown_class, runtime_exception_descriptor(error)) {
+                (Some(class_def), _) => self.class_chain_matches(class_def, descriptor),
+                (None, Some(runtime)) => runtime == descriptor,
+                (None, None) => false,
+            };
+            if matched {
+                return Some(catch.addr);
+            }
+        }
+        covered.handler.catch_all
+    }
+
+    /// True when `class_def`'s descriptor, or the descriptor of a superclass
+    /// defined in this file, equals `descriptor`.
+    fn class_chain_matches(&self, class_def: u32, descriptor: &[u8]) -> bool {
+        let mut current = Some(class_def);
+        for _ in 0..64 {
+            let def_index = match current {
+                Some(index) => index,
+                None => return false,
+            };
+            if dex::class_descriptor(self.data, def_index).ok() == Some(descriptor) {
+                return true;
+            }
+            let item = match dex::class_def(self.data, def_index) {
+                Ok(item) => item,
+                Err(_) => return false,
+            };
+            current = item
+                .superclass_idx
+                .and_then(|super_idx| self.class_def_index_for_type(super_idx));
+        }
+        false
     }
 
     fn object_mut(&mut self, handle: u64) -> Result<&mut Object, DalvikError> {
@@ -1105,6 +1201,20 @@ impl<'a> Vm<'a> {
             return Ok(units as u64);
         }
         Err(DalvikError::ExternalCall(method_idx))
+    }
+}
+
+/// The descriptor a runtime fault would have as a Java exception, or `None`
+/// when the fault is a VM limit and not a Java exception.
+fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
+    match error {
+        DalvikError::DivideByZero => Some(b"Ljava/lang/ArithmeticException;"),
+        DalvikError::ArrayIndexOutOfBounds => {
+            Some(b"Ljava/lang/ArrayIndexOutOfBoundsException;")
+        }
+        DalvikError::NullReference => Some(b"Ljava/lang/NullPointerException;"),
+        DalvikError::NegativeArrayLength => Some(b"Ljava/lang/NegativeArraySizeException;"),
+        _ => None,
     }
 }
 
