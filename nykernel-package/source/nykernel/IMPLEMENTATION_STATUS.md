@@ -9784,3 +9784,18 @@ no placeholder stubs:
 Honest boundary: this is an APK container and a small interpreter core --
 not ART, not an Android framework, not JNI, not Binder, and not support for
 running general Android apps.
+
+### Dalvik arrays (2026-12-21)
+
+The Dalvik core now allocates and uses arrays: `new-array`,
+`filled-new-array` (35c and range forms), `array-length`, and
+`aget`/`aput` with int/float, wide (`long`/`double`), object, boolean, byte,
+char and short element rules. Negative lengths, requests above the 65,536
+element cap, non-array type descriptors, non-array objects and out-of-bounds
+indices return typed errors instead of aborting.
+
+`userprog/classes_arrays.dex` (built by `tools/make_arrays_fixture.py`) proves
+`makeAndSum()` == 104, `filled()` == 12, `wide()` == `0x1122334455667788`,
+`object()` == 1 through `String.length`, and the six refusal cases on every
+boot. `fill-array-data`, exceptions and virtual dispatch across inheritance
+remain unsupported.

@@ -21,6 +21,7 @@ use crate::serial_println;
 static APK: &[u8] = include_bytes!("../../userprog/hello.apk");
 static APK_DEX: &[u8] = include_bytes!("../../userprog/classes_apk.dex");
 static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
+static ARRAY_DEX: &[u8] = include_bytes!("../../userprog/classes_arrays.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -376,24 +377,73 @@ fn run_manifest_refusals() -> bool {
     ok
 }
 
+fn run_arrays() -> bool {
+    let mut vm = match Vm::new(ARRAY_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_arrays.dex: {:?}", error);
+            return false;
+        }
+    };
+    let class = b"Lnyrqis/apk/Arrays;";
+    let make_and_sum = vm.invoke_static(class, b"makeAndSum", &[]);
+    let filled = vm.invoke_static(class, b"filled", &[]);
+    let wide = vm.invoke_static(class, b"wide", &[]);
+    let object = vm.invoke_static(class, b"object", &[]);
+    let bad_length = vm.invoke_static(class, b"badLength", &[]);
+    let out_of_bounds = vm.invoke_static(class, b"outOfBounds", &[]);
+    let null_array = vm.invoke_static(class, b"nullArray", &[]);
+    let too_large = vm.invoke_static(class, b"tooLarge", &[]);
+    let bad_type = vm.invoke_static(class, b"badType", &[]);
+    let not_an_array = vm.invoke_static(class, b"notAnArray", &[]);
+    let ok = make_and_sum == Ok(104)
+        && filled == Ok(12)
+        && wide == Ok(0x1122_3344_5566_7788)
+        && object == Ok(1)
+        && bad_length == Err(DalvikError::NegativeArrayLength)
+        && out_of_bounds == Err(DalvikError::ArrayIndexOutOfBounds)
+        && null_array == Err(DalvikError::NullReference)
+        && too_large == Err(DalvikError::ArrayTooLarge)
+        && bad_type == Err(DalvikError::BadArrayType)
+        && not_an_array == Err(DalvikError::NotAnArray);
+    serial_println!(
+        "  experimental apk-demo: Dalvik arrays -- new-array+aput+aget+array-length {} (expect 104), filled-new-array {} (expect 12), wide {} (expect 0x1122334455667788), object array+String.length {} (expect 1), negative length {}, out of bounds {}, null array {}, too large {}, bad type {}, not an array {} -- {}",
+        verdict(make_and_sum == Ok(104)),
+        verdict(filled == Ok(12)),
+        verdict(wide == Ok(0x1122_3344_5566_7788)),
+        verdict(object == Ok(1)),
+        verdict(bad_length == Err(DalvikError::NegativeArrayLength)),
+        verdict(out_of_bounds == Err(DalvikError::ArrayIndexOutOfBounds)),
+        verdict(null_array == Err(DalvikError::NullReference)),
+        verdict(too_large == Err(DalvikError::ArrayTooLarge)),
+        verdict(bad_type == Err(DalvikError::BadArrayType)),
+        verdict(not_an_array == Err(DalvikError::NotAnArray)),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
     let dalvik_ok = run_dalvik_from_apk();
+    let arrays_ok = run_arrays();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
     let ok = container_ok
         && inflate_ok
         && dalvik_ok
+        && arrays_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
+        verdict(arrays_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),

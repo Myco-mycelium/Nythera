@@ -13,6 +13,10 @@
 //! - execute integer, long, float, and double arithmetic and conversions;
 //! - execute moves, constants, branches, comparisons, `iget`/`iput`,
 //!   `sget`/`sput`, `const-string`, and in-file `invoke-*` calls;
+//! - allocate and use arrays with `new-array`, `filled-new-array`,
+//!   `array-length`, and `aget`/`aput` (int/float, wide, object, boolean,
+//!   byte, char, short); array bounds, null arrays, negative or oversized
+//!   lengths and non-array descriptors are typed errors;
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
@@ -21,9 +25,10 @@
 //!   Every other external call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
-//! garbage collection, exceptions (`throw` and catch transfer), arrays, or
-//! the ART compiler/runtime. Those missing pieces return errors or do not
-//! exist here; no app is claimed to run on this core alone.
+//! garbage collection, exceptions (`throw` and catch transfer), virtual
+//! dispatch across inheritance, `fill-array-data`, or the ART
+//! compiler/runtime. Those missing pieces return errors or do not exist here;
+//! no app is claimed to run on this core alone.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -34,6 +39,8 @@ use crate::experimental::dex::{self, DecodedCode, Instruction, IndexSpace};
 pub const MAX_STEPS: u32 = 1_000_000;
 /// Maximum nested method calls.
 pub const MAX_DEPTH: u32 = 64;
+/// Maximum number of elements one array allocation may request.
+pub const MAX_ARRAY_LENGTH: usize = 65_536;
 
 const ACC_STATIC: u32 = 0x0000_0008;
 const NO_TYPE: u32 = u32::MAX;
@@ -66,6 +73,16 @@ pub enum DalvikError {
     DepthLimit,
     /// A decoded instruction or target did not fit the verified method shape.
     BadCode,
+    /// `new-array` was given a negative length.
+    NegativeArrayLength,
+    /// An array allocation exceeded [`MAX_ARRAY_LENGTH`].
+    ArrayTooLarge,
+    /// `new-array`/`filled-new-array` named a type that is not an array.
+    BadArrayType,
+    /// `array-length`/`aget`/`aput` used a value that is not an array.
+    NotAnArray,
+    /// An array index was negative or at/past the array's length.
+    ArrayIndexOutOfBounds,
 }
 
 #[derive(Debug)]
@@ -76,6 +93,8 @@ struct Object {
     fields: Vec<u64>,
     /// Set only for a `const-string` handle: the DEX string index it names.
     string_index: Option<u32>,
+    /// Set only for an array handle: one slot per element.
+    array: Option<Vec<u64>>,
 }
 
 /// A Dalvik execution context for one DEX file.
@@ -197,6 +216,7 @@ impl<'a> Vm<'a> {
             class_def,
             fields: vec![0; self.field_count as usize],
             string_index: None,
+            array: None,
         });
         self.heap.len() as u64
     }
@@ -206,8 +226,34 @@ impl<'a> Vm<'a> {
             class_def: NO_TYPE,
             fields: Vec::new(),
             string_index: Some(string_index),
+            array: None,
         });
         self.heap.len() as u64
+    }
+
+    fn allocate_array(&mut self, length: usize) -> u64 {
+        self.allocate_array_with(vec![0; length])
+    }
+
+    fn allocate_array_with(&mut self, data: Vec<u64>) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            array: Some(data),
+        });
+        self.heap.len() as u64
+    }
+
+    fn array(&self, handle: u64) -> Result<&Vec<u64>, DalvikError> {
+        self.object(handle)?.array.as_ref().ok_or(DalvikError::NotAnArray)
+    }
+
+    fn array_mut(&mut self, handle: u64) -> Result<&mut Vec<u64>, DalvikError> {
+        self.object_mut(handle)?
+            .array
+            .as_mut()
+            .ok_or(DalvikError::NotAnArray)
     }
 
     /// Returns the MUTF-8 bytes behind a `const-string` handle.
@@ -441,6 +487,60 @@ impl<'a> Vm<'a> {
                         let av = *regs.get(a).ok_or(DalvikError::BadCode)?;
                         let bv = *regs.get(b).ok_or(DalvikError::BadCode)?;
                         match *opcode {
+                            0x21 => {
+                                // array-length vA, vB
+                                regs[a] = self.array(bv)?.len() as u64;
+                            }
+                            0x44..=0x4a => {
+                                // aget / aget-wide / aget-object / aget-{boolean,byte,char,short}
+                                let c = *registers.get(2).ok_or(DalvikError::BadCode)? as usize;
+                                let index = *regs.get(c).ok_or(DalvikError::BadCode)? as u32 as i32;
+                                let array = self.array(bv)?;
+                                if index < 0 || index as usize >= array.len() {
+                                    return Err(DalvikError::ArrayIndexOutOfBounds);
+                                }
+                                let value = *array
+                                    .get(index as usize)
+                                    .ok_or(DalvikError::ArrayIndexOutOfBounds)?;
+                                match *opcode {
+                                    0x44 => regs[a] = (value as u32 as i32 as i64) as u64,
+                                    0x45 => {
+                                        if a + 1 >= regs.len() {
+                                            return Err(DalvikError::BadCode);
+                                        }
+                                        regs[a] = value;
+                                        regs[a + 1] = value >> 32;
+                                    }
+                                    0x46 => regs[a] = value,
+                                    0x47 => regs[a] = value & 1,
+                                    0x48 => regs[a] = (value as i8 as i64) as u64,
+                                    0x49 => regs[a] = (value as u16) as u64,
+                                    0x4a => regs[a] = (value as i16 as i64) as u64,
+                                    _ => {}
+                                }
+                            }
+                            0x4b..=0x51 => {
+                                // aput / aput-wide / aput-object / aput-{boolean,byte,char,short}
+                                let c = *registers.get(2).ok_or(DalvikError::BadCode)? as usize;
+                                let index = *regs.get(c).ok_or(DalvikError::BadCode)? as u32 as i32;
+                                let normalized = match *opcode {
+                                    0x4b => (av as u32 as i32 as i64) as u64,
+                                    0x4c | 0x4d => av,
+                                    0x4e => av & 1,
+                                    0x4f => (av as i8 as i64) as u64,
+                                    0x50 => (av as u16) as u64,
+                                    0x51 => (av as i16 as i64) as u64,
+                                    _ => av,
+                                };
+                                let array = self.array_mut(bv)?;
+                                if index < 0 || index as usize >= array.len() {
+                                    return Err(DalvikError::ArrayIndexOutOfBounds);
+                                }
+                                let slot = array
+                                    .get_mut(index as usize)
+                                    .ok_or(DalvikError::ArrayIndexOutOfBounds)?;
+                                *slot = normalized;
+                            }
                             0x2d..=0x31 => {
                                 let cmp = match *opcode {
                                     0x2d => float_cmp(f32::from_bits(av as u32), f32::from_bits(bv as u32), true),
@@ -553,6 +653,24 @@ impl<'a> Vm<'a> {
                             self.ensure_class_initialized(class_def)?;
                             regs[a] = self.allocate(class_def);
                         }
+                        0x23 if *space == IndexSpace::Type => {
+                            // new-array vA, vB, type@CCCC
+                            let b = *registers.get(1).ok_or(DalvikError::BadCode)? as usize;
+                            let length_bits = *regs.get(b).ok_or(DalvikError::BadCode)? as u32 as i32;
+                            if length_bits < 0 {
+                                return Err(DalvikError::NegativeArrayLength);
+                            }
+                            let length = length_bits as usize;
+                            if length > MAX_ARRAY_LENGTH {
+                                return Err(DalvikError::ArrayTooLarge);
+                            }
+                            let descriptor =
+                                dex::type_descriptor(self.data, *index).map_err(|_| DalvikError::BadDex)?;
+                            if !descriptor.starts_with(b"[") || descriptor.len() < 2 {
+                                return Err(DalvikError::BadArrayType);
+                            }
+                            regs[a] = self.allocate_array(length);
+                        }
                         0x52..=0x5f => {
                             let object = registers[1] as usize;
                             let object_ref = *regs.get(object).ok_or(DalvikError::BadCode)?;
@@ -656,8 +774,44 @@ impl<'a> Vm<'a> {
                 Instruction::FillArrayData { .. } => {
                     return Err(DalvikError::UnsupportedOpcode(0x26));
                 }
-                Instruction::FilledNewArray { opcode, .. } => {
-                    return Err(DalvikError::UnsupportedOpcode(*opcode));
+                Instruction::FilledNewArray {
+                    array_type,
+                    registers,
+                    ..
+                } => {
+                    let descriptor =
+                        dex::type_descriptor(self.data, *array_type).map_err(|_| DalvikError::BadDex)?;
+                    if !descriptor.starts_with(b"[") || descriptor.len() < 2 {
+                        return Err(DalvikError::BadArrayType);
+                    }
+                    let element = *descriptor.get(1).ok_or(DalvikError::BadArrayType)?;
+                    let wide = element == b'J' || element == b'D';
+                    let words = registers.len();
+                    if wide && words % 2 != 0 {
+                        return Err(DalvikError::BadArguments);
+                    }
+                    let count = if wide { words / 2 } else { words };
+                    if count > MAX_ARRAY_LENGTH {
+                        return Err(DalvikError::ArrayTooLarge);
+                    }
+                    let mut data = Vec::with_capacity(count);
+                    let mut word = 0usize;
+                    while word < words {
+                        let reg = *registers.get(word).ok_or(DalvikError::BadCode)? as usize;
+                        let value = *regs.get(reg).ok_or(DalvikError::BadCode)?;
+                        let normalized = match element {
+                            b'Z' => value & 1,
+                            b'B' => (value as i8 as i64) as u64,
+                            b'C' => (value as u16) as u64,
+                            b'S' => (value as i16 as i64) as u64,
+                            b'I' | b'F' => (value as u32 as i32 as i64) as u64,
+                            _ => value,
+                        };
+                        data.push(normalized);
+                        word += if wide { 2 } else { 1 };
+                    }
+                    let handle = self.allocate_array_with(data);
+                    self.pending_result = Some(handle);
                 }
                 Instruction::InvokeCustom { opcode, .. } => {
                     return Err(DalvikError::UnsupportedOpcode(*opcode));
