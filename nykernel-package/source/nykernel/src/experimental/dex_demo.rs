@@ -1807,8 +1807,9 @@ fn run_dex_instructions() -> bool {
 /// `code_item` in the compiler's file whose 18-unit stream is rewritten to carry
 /// it. A payload's width is stated by its own header, so decoding one is how a
 /// reader learns where the next instruction starts -- and its targets are
-/// absolute code-unit addresses, checked against the instruction boundaries the
-/// same decode produced.
+/// offsets from the switch instruction, resolved to absolute code-unit
+/// addresses and checked against the instruction boundaries the same decode
+/// produced.
 fn run_dex_payloads() -> bool {
     let advance_off = match d8_method_code_off(D8_ADVANCE_METHOD) {
         Some(off) => off,
@@ -1816,7 +1817,7 @@ fn run_dex_payloads() -> bool {
     };
 
     // packed-switch v0, +11 at pc 1; payload at pc 12, one key starting at 0,
-    // its case targeting the nop at pc 3.
+    // its case offset +3 from the switch, landing on the nop at pc 4.
     let mut packed = vec![0u16; 18];
     packed[0] = 0x0012; // const/4 v0, #0
     packed[1] = 0x002b; // packed-switch v0, +11
@@ -1826,8 +1827,8 @@ fn run_dex_payloads() -> bool {
     packed[13] = 1; // size
     packed[14] = 0; // first_key (lo)
     packed[15] = 0; // first_key (hi)
-    packed[16] = 4; // target (lo): the first nop after the 3-unit switch
-    packed[17] = 0; // target (hi)
+    packed[16] = 3; // target offset (lo): +3 from the switch at pc 1
+    packed[17] = 0; // target offset (hi)
     let packed_decoded = dex::decode(&d8_with_insns(advance_off, &packed), advance_off as u32).ok();
     let packed_ok = match &packed_decoded {
         Some(decoded) => {
@@ -1844,7 +1845,8 @@ fn run_dex_payloads() -> bool {
         None => false,
     };
 
-    // sparse-switch v0, +10 at pc 0; payload at pc 10, one key, target pc 2.
+    // sparse-switch v0, +10 at pc 0; payload at pc 10, one key, offset +3
+    // from the switch, landing on pc 3.
     let mut sparse = vec![0u16; 18];
     sparse[0] = 0x002c; // sparse-switch v0, +10
     sparse[1] = 10;

@@ -2323,17 +2323,19 @@ pub enum IndexSpace {
     MethodHandle,
 }
 
-/// A `packed-switch-payload`: a first key and one absolute target per key, the
-/// keys being `first_key + index`. The targets are absolute CODE-UNIT addresses
-/// (the format's switch cases are not relative to the payload).
+/// A `packed-switch-payload`: a first key and one target per key, the keys
+/// being `first_key + index`. The payload stores each target as a signed
+/// offset from its switch instruction; [`decode`] resolves it to an absolute
+/// code-unit address, and `targets` holds the resolved addresses.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PackedSwitchPayload {
     pub first_key: i32,
     pub targets: Vec<i32>,
 }
 
-/// A `sparse-switch-payload`: the keys in ascending order and their targets,
-/// both absolute code-unit addresses.
+/// A `sparse-switch-payload`: the keys in ascending order and their targets.
+/// The payload stores each target as an offset from its switch instruction;
+/// [`decode`] resolves them to absolute code-unit addresses.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SparseSwitchPayload {
     pub keys: Vec<i32>,
@@ -2567,8 +2569,10 @@ fn opcode_index_space(opcode: u8) -> IndexSpace {
 ///   must leave room for the second half -- a bound the per-register check
 ///   cannot see on its own, because the register it reads is inside the frame.
 /// - **Branches land on instruction boundaries.** A relative branch resolves
-///   against its own `pc`, a switch case is absolute, and every target must be
-///   a `pc` an instruction (not a payload) starts at. A target inside a
+///   against its own `pc`. A switch payload's cases are also offsets from their
+///   switch instruction, so decode resolves them against the switch's `pc`.
+///   Every target must be a `pc` an instruction (not a payload) starts at. A
+///   target inside a
 ///   multi-unit instruction's operands is the classic hand-written-decoder
 ///   error, and it is invisible to a check that only bounds the target.
 /// - **Invokes match their callee.** An `invoke-*`'s encoded register count is
@@ -2663,6 +2667,41 @@ pub fn decode(data: &[u8], off: u32) -> Result<DecodedCode, DexError> {
     // header) rather than about the tiling.
     if outs_used > item.outs_size as u32 {
         return Err(DexError::OutsSizeExceeded);
+    }
+
+    // Switch payloads store targets as offsets from their switch instruction.
+    // Resolve them in place against the switch's pc before validating them.
+    let mut resolved_payloads: Vec<u32> = Vec::new();
+    let switch_sites: Vec<(u32, u8, u32)> = instructions
+        .iter()
+        .filter_map(|entry| match &entry.instruction {
+            Instruction::Switch {
+                opcode, payload, ..
+            } => Some((entry.pc, *opcode, *payload)),
+            _ => None,
+        })
+        .collect();
+    for (switch_pc, opcode, payload_pc) in switch_sites {
+        if resolved_payloads.contains(&payload_pc) {
+            return Err(DexError::BadSwitchPayload);
+        }
+        let payload_index = instructions
+            .iter()
+            .position(|entry| entry.pc == payload_pc)
+            .ok_or(DexError::BadSwitchPayload)?;
+        let targets = match (opcode, &mut instructions[payload_index].instruction) {
+            (0x2b, Instruction::PackedSwitch(packed)) => &mut packed.targets,
+            (0x2c, Instruction::SparseSwitch(sparse)) => &mut sparse.targets,
+            _ => return Err(DexError::BadSwitchPayload),
+        };
+        for target in targets.iter_mut() {
+            let absolute = absolute_target(switch_pc as usize, *target)?;
+            if absolute > i32::MAX as u32 {
+                return Err(DexError::BranchTargetOutOfBounds);
+            }
+            *target = absolute as i32;
+        }
+        resolved_payloads.push(payload_pc);
     }
 
     // Boundaries are known only once the whole stream is decoded, so targets are
@@ -2775,7 +2814,7 @@ fn check_target(target: u32, starts: &[u32], end: u32) -> Result<(), DexError> {
     Ok(())
 }
 
-/// A switch case's target is an ABSOLUTE signed address, not an offset.
+/// A switch case's target, already resolved to an absolute code-unit address.
 fn check_absolute_target(target: i32, starts: &[u32], end: u32) -> Result<(), DexError> {
     if target < 0 {
         return Err(DexError::BranchTargetOutOfBounds);

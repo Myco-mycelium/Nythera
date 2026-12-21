@@ -19,6 +19,8 @@
 //!   or oversized lengths and non-array descriptors are typed errors;
 //! - resolve `invoke-virtual` and `invoke-interface` against the receiver's
 //!   actual class and its superclass chain, so an override is called;
+//! - run `packed-switch` and `sparse-switch` over their decoded payloads,
+//!   with the default path taken when the key is outside the table;
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
@@ -776,8 +778,40 @@ impl<'a> Vm<'a> {
                     )?;
                     self.pending_result = Some(result);
                 }
-                Instruction::Switch { .. } => {
-                    return Err(DalvikError::UnsupportedOpcode(0x2b));
+                Instruction::Switch {
+                    opcode,
+                    register,
+                    payload,
+                } => {
+                    let key = *regs.get(*register as usize).ok_or(DalvikError::BadCode)?
+                        as u32 as i32;
+                    let payload_instruction = code
+                        .instructions
+                        .iter()
+                        .find(|entry| entry.pc == *payload)
+                        .map(|entry| &entry.instruction);
+                    let target = match (*opcode, payload_instruction) {
+                        (0x2b, Some(Instruction::PackedSwitch(packed))) => {
+                            let index = key.wrapping_sub(packed.first_key);
+                            if index >= 0 {
+                                packed.targets.get(index as usize).copied()
+                            } else {
+                                None
+                            }
+                        }
+                        (0x2c, Some(Instruction::SparseSwitch(sparse))) => sparse
+                            .keys
+                            .binary_search(&key)
+                            .ok()
+                            .and_then(|index| sparse.targets.get(index).copied()),
+                        _ => return Err(DalvikError::BadCode),
+                    };
+                    if let Some(target) = target {
+                        if target < 0 {
+                            return Err(DalvikError::BadCode);
+                        }
+                        next_pc = target as u32;
+                    }
                 }
                 Instruction::FillArrayData { register, payload, .. } => {
                     let payload_instruction = code

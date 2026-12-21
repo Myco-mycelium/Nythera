@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build `userprog/classes_flow.dex`.
 
-Exercises the Dalvik core's `fill-array-data` and real virtual dispatch
-through a class hierarchy:
+Exercises the Dalvik core's `fill-array-data`, real virtual dispatch through a
+class hierarchy, and packed/sparse switch payloads:
 
     Lnyrqis/apk/Base;       <init>()V, value()I = 10
     Lnyrqis/apk/Derived;    extends Base; <init>()V, value()I = 20
@@ -11,10 +11,15 @@ through a class hierarchy:
         fillShort()I     new int[2], fill-array-data [7,8,9] -> ArrayIndexOutOfBounds
         dispatch()I      new Derived(), call Base.value on it -> 20 (override)
         baseValue()I     new Base(), call Base.value -> 10
+        packed(I)I       packed-switch keys 10,11,12 -> 100,101,102, else 999
+        sparse(I)I       sparse-switch keys 100,200,300 -> 100,101,102, else 999
 
-The class hierarchy is structured the way the format requires: class_defs
-sorted by class index, each class_data's direct and virtual lists sorted by
-method index with delta encoding, and the payload placed after a return/goto.
+Both switches sit at pc 1 (after a nop), so their payload target offsets
+(6, 9, 12) differ from their resolved absolute addresses (7, 10, 13).
+
+The class hierarchy follows the format: class_defs sorted by class index,
+each class_data's direct and virtual lists sorted by method index with delta
+encoding, and every payload placed after a return/goto.
 """
 
 import hashlib
@@ -27,8 +32,8 @@ import make_dex_fixture as dexfix
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "userprog" / "classes_flow.dex"
 
-EXPECTED_SHA256 = "4f5081f88270fd5e826c069b7367fb6349357caeb02973dc37dd935ef43ff750"
-EXPECTED_SIZE = 1020
+EXPECTED_SHA256 = "3043fb920ad41ae424d887195e2d11947b5e3efded7727783383f9a164aea914"
+EXPECTED_SIZE = 1252
 
 BASE = b"Lnyrqis/apk/Base;"
 DERIVED = b"Lnyrqis/apk/Derived;"
@@ -113,7 +118,10 @@ def build_dex() -> bytes:
         b"fillShort",
         b"dispatch",
         b"baseValue",
+        b"packed",
+        b"sparse",
         b"I",
+        b"II",
         b"V",
         b"[I",
     ]
@@ -125,24 +133,26 @@ def build_dex() -> bytes:
     TYPES = [S[d] for d in descriptors]
     T = {d: i for i, d in enumerate(descriptors)}
 
-    protos = [b"I", b"V"]
-    protos.sort(key=lambda ret_desc: T[ret_desc])
-    PROTO_TYPES = [(S[ret_desc], T[ret_desc]) for ret_desc in protos]
-    proto_index = {ret_desc: i for i, ret_desc in enumerate(protos)}
+    protos = [(b"I", ()), (b"I", (b"I",)), (b"V", ())]
+    protos.sort(key=lambda p: (T[p[0]], tuple(T[x] for x in p[1])))
+    proto_index = {proto: i for i, proto in enumerate(protos)}
 
     method_defs = [
-        (OBJECT, b"<init>", b"V"),
-        (BASE, b"<init>", b"V"),
-        (BASE, b"value", b"I"),
-        (DERIVED, b"<init>", b"V"),
-        (DERIVED, b"value", b"I"),
-        (FLOW, b"fillSum", b"I"),
-        (FLOW, b"fillShort", b"I"),
-        (FLOW, b"dispatch", b"I"),
-        (FLOW, b"baseValue", b"I"),
+        (OBJECT, b"<init>", (b"V", ())),
+        (BASE, b"<init>", (b"V", ())),
+        (BASE, b"value", (b"I", ())),
+        (DERIVED, b"<init>", (b"V", ())),
+        (DERIVED, b"value", (b"I", ())),
+        (FLOW, b"fillSum", (b"I", ())),
+        (FLOW, b"fillShort", (b"I", ())),
+        (FLOW, b"dispatch", (b"I", ())),
+        (FLOW, b"baseValue", (b"I", ())),
+        (FLOW, b"packed", (b"I", (b"I",))),
+        (FLOW, b"sparse", (b"I", (b"I",))),
     ]
     method_defs.sort(key=lambda m: (T[m[0]], S[m[1]], proto_index[m[2]]))
-    M = {(cls, name): i for i, (cls, name, _ret) in enumerate(method_defs)}
+    M = {(cls, name): i for i, (cls, name, _proto) in enumerate(method_defs)}
+    PROTO_OF = {(cls, name): proto for cls, name, proto in method_defs}
 
     def units_fill_sum():
         body = []
@@ -208,6 +218,48 @@ def build_dex() -> bytes:
     def units_base_value_call():
         return instance_call(BASE), 1, 1
 
+    def switch_body(kind):
+        # nop at pc 0, switch at pc 1, default result 999, cases at pc 7/10/13,
+        # payload at pc 16.
+        body = [0x0000]
+        switch_at = len(body)
+        body += [0, 0, 0]
+        body += c16(0, 999)
+        body += ret(0)
+        for value in (100, 101, 102):
+            body += c16(0, value)
+            body += ret(0)
+        assert len(body) == 16 and switch_at == 1
+        payload_pc = len(body)
+        offset = payload_pc - switch_at
+        opcode = 0x2B if kind == "packed" else 0x2C
+        reg = 1  # p0: regs_size 2, ins_size 1
+        body[switch_at : switch_at + 3] = [
+            opcode | (reg << 8),
+            offset & 0xFFFF,
+            (offset >> 16) & 0xFFFF,
+        ]
+        absolute_targets = (7, 10, 13)
+        relative_targets = [target - switch_at for target in absolute_targets]
+        if kind == "packed":
+            payload = [0x0100, 3, 10 & 0xFFFF, 0]
+            for target in relative_targets:
+                payload += [target & 0xFFFF, (target >> 16) & 0xFFFF]
+        else:
+            payload = [0x0200, 3]
+            for key in (100, 200, 300):
+                payload += [key & 0xFFFF, 0]
+            for target in relative_targets:
+                payload += [target & 0xFFFF, (target >> 16) & 0xFFFF]
+        body += payload
+        return body, 2, 0
+
+    def units_packed():
+        return switch_body("packed")
+
+    def units_sparse():
+        return switch_body("sparse")
+
     builders = {
         (BASE, b"<init>"): units_base_init,
         (BASE, b"value"): units_base_value,
@@ -217,17 +269,20 @@ def build_dex() -> bytes:
         (FLOW, b"fillShort"): units_fill_short,
         (FLOW, b"dispatch"): units_dispatch,
         (FLOW, b"baseValue"): units_base_value_call,
+        (FLOW, b"packed"): units_packed,
+        (FLOW, b"sparse"): units_sparse,
     }
 
     header_size = 0x70
     string_ids_off = header_size
     type_ids_off = string_ids_off + 4 * len(strings)
     proto_ids_off = type_ids_off + 4 * len(TYPES)
-    method_ids_off = proto_ids_off + 12 * len(PROTO_TYPES)
+    method_ids_off = proto_ids_off + 12 * len(protos)
     method_count = len(method_defs)
     class_defs_count = 3
     class_defs_off = method_ids_off + 8 * method_count
-    string_data_off = class_defs_off + 32 * class_defs_count
+    type_list_off = dexfix.align4(class_defs_off + 32 * class_defs_count)
+    string_data_off = type_list_off + 8
 
     strings_blob = bytearray()
     string_offsets = []
@@ -239,13 +294,15 @@ def build_dex() -> bytes:
     code_items = {}
     code_offsets = {}
     cursor = code_base
-    for method_idx, (cls, name, _ret) in enumerate(method_defs):
+    for method_idx, (cls, name, _proto) in enumerate(method_defs):
         if (cls, name) not in builders:
             continue
         units, regs, outs = builders[(cls, name)]()
-        ins_size = 0
-        if cls != FLOW:
-            ins_size = 1  # receiver: constructors and instance methods
+        ret_desc, params = PROTO_OF[(cls, name)]
+        static = cls == FLOW
+        ins_size = sum(2 if p in (b"J", b"D") else 1 for p in params)
+        if not static:
+            ins_size += 1  # receiver
         item = struct.pack("<HHHHII", regs, ins_size, outs, 0, 0, len(units))
         item += b"".join(struct.pack("<H", unit) for unit in units)
         code_items[method_idx] = item
@@ -258,10 +315,10 @@ def build_dex() -> bytes:
     for _class_idx, cls in class_indexes:
         direct = []
         virtual = []
-        for method_idx, (mcls, name, _ret) in enumerate(method_defs):
+        for method_idx, (mcls, name, _proto) in enumerate(method_defs):
             if mcls != cls:
                 continue
-            if name == b"<init>" or (cls == FLOW):
+            if name == b"<init>" or cls == FLOW:
                 direct.append(method_idx)
             else:
                 virtual.append(method_idx)
@@ -283,9 +340,10 @@ def build_dex() -> bytes:
         (0x0000, 1, 0),
         (0x0001, len(strings), string_ids_off),
         (0x0002, len(TYPES), type_ids_off),
-        (0x0003, len(PROTO_TYPES), proto_ids_off),
+        (0x0003, len(protos), proto_ids_off),
         (0x0005, method_count, method_ids_off),
         (0x0006, class_defs_count, class_defs_off),
+        (0x1001, 1, type_list_off),
         (0x2002, len(strings), string_data_off),
         (0x2001, len(code_items), code_offsets[min(code_offsets)]),
         (
@@ -308,7 +366,7 @@ def build_dex() -> bytes:
     struct.pack_into("<I", header, 60, string_ids_off)
     struct.pack_into("<I", header, 64, len(TYPES))
     struct.pack_into("<I", header, 68, type_ids_off)
-    struct.pack_into("<I", header, 72, len(PROTO_TYPES))
+    struct.pack_into("<I", header, 72, len(protos))
     struct.pack_into("<I", header, 76, proto_ids_off)
     struct.pack_into("<I", header, 88, method_count)
     struct.pack_into("<I", header, 92, method_ids_off)
@@ -320,11 +378,15 @@ def build_dex() -> bytes:
     string_ids = b"".join(struct.pack("<I", string_offsets[i]) for i in order)
     type_ids = b"".join(struct.pack("<I", idx) for idx in TYPES)
     protos_blob = b""
-    for shorty_idx, return_type in PROTO_TYPES:
-        protos_blob += struct.pack("<III", shorty_idx, return_type, 0)
+    for return_desc, params in protos:
+        shorty = return_desc + b"".join(params)
+        params_off = type_list_off if params else 0
+        protos_blob += struct.pack("<III", S[shorty], T[return_desc], params_off)
     methods_blob = b""
-    for cls, name, ret_desc in method_defs:
-        methods_blob += struct.pack("<HHI", T[cls], proto_index[ret_desc], S[name])
+    for cls, name, proto in method_defs:
+        methods_blob += struct.pack("<HHI", T[cls], proto_index[proto], S[name])
+
+    type_list_blob = struct.pack("<I", 1) + struct.pack("<H", T[b"I"]) + b"\x00\x00"
 
     super_of = {BASE: OBJECT, DERIVED: BASE, FLOW: OBJECT}
     class_defs_blob = b""
@@ -343,6 +405,8 @@ def build_dex() -> bytes:
 
     body = bytearray()
     body += header + string_ids + type_ids + protos_blob + methods_blob + class_defs_blob
+    body += b"\x00" * (type_list_off - len(body))
+    body += type_list_blob
     assert len(body) == string_data_off
     body += strings_blob
     body += b"\x00" * (code_base - len(body))

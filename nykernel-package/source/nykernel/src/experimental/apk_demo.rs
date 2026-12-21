@@ -437,16 +437,41 @@ fn run_flow() -> bool {
     let fill_short = vm.invoke_static(class, b"fillShort", &[]);
     let dispatch = vm.invoke_static(class, b"dispatch", &[]);
     let base_value = vm.invoke_static(class, b"baseValue", &[]);
+    let packed_hit = vm.invoke_static(class, b"packed", &[10]);
+    let packed_last = vm.invoke_static(class, b"packed", &[12]);
+    let packed_below = vm.invoke_static(class, b"packed", &[9]);
+    let packed_above = vm.invoke_static(class, b"packed", &[13]);
+    let sparse_first = vm.invoke_static(class, b"sparse", &[100]);
+    let sparse_mid = vm.invoke_static(class, b"sparse", &[200]);
+    let sparse_last = vm.invoke_static(class, b"sparse", &[300]);
+    let sparse_miss = vm.invoke_static(class, b"sparse", &[150]);
+    let switches_ok = packed_hit == Ok(100)
+        && packed_last == Ok(102)
+        && packed_below == Ok(999)
+        && packed_above == Ok(999)
+        && sparse_first == Ok(100)
+        && sparse_mid == Ok(101)
+        && sparse_last == Ok(102)
+        && sparse_miss == Ok(999);
     let ok = fill_sum == Ok(24)
         && fill_short == Err(DalvikError::ArrayIndexOutOfBounds)
         && dispatch == Ok(20)
-        && base_value == Ok(10);
+        && base_value == Ok(10)
+        && switches_ok;
     serial_println!(
-        "  experimental apk-demo: Dalvik flow -- fill-array-data sum {} (expect 24), too-short target {} (expect ArrayIndexOutOfBounds), virtual Base.value on Derived {} (expect 20), virtual Base.value on Base {} (expect 10) -- {}",
+        "  experimental apk-demo: Dalvik flow -- fill-array-data sum {} (expect 24), too-short target {} (expect ArrayIndexOutOfBounds), virtual Base.value on Derived {} (expect 20), virtual Base.value on Base {} (expect 10), packed switch 10/12/9/13 -> {}/{} {}/{} (expect 100/102/999/999), sparse switch 100/200/300/150 -> {}/{}/{}/{} (expect 100/101/102/999) -- {}",
         verdict(fill_sum == Ok(24)),
         verdict(fill_short == Err(DalvikError::ArrayIndexOutOfBounds)),
         verdict(dispatch == Ok(20)),
         verdict(base_value == Ok(10)),
+        verdict(packed_hit == Ok(100)),
+        verdict(packed_last == Ok(102)),
+        verdict(packed_below == Ok(999)),
+        verdict(packed_above == Ok(999)),
+        verdict(sparse_first == Ok(100)),
+        verdict(sparse_mid == Ok(101)),
+        verdict(sparse_last == Ok(102)),
+        verdict(sparse_miss == Ok(999)),
         verdict(ok)
     );
     ok

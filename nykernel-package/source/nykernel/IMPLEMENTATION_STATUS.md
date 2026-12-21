@@ -9814,3 +9814,16 @@ class.
 `Flow.baseValue()` (Base.value on a Base object) == 10 on every boot.
 `invoke-super` parent selection inside an override, exceptions and switch
 payload execution remain unsupported.
+
+### Dalvik packed-switch and sparse-switch (2026-12-21)
+
+The DEX decoder now resolves switch payload targets as offsets from their
+switch instruction, as the format requires, then checks them as absolute
+instruction boundaries. Earlier it treated the stored value as already
+absolute. `packed-switch` and `sparse-switch` now execute in the Dalvik core;
+an unmatched key falls through to the next instruction.
+
+`userprog/classes_flow.dex` now also proves `packed(10/12/9/13)` ->
+100/102/999/999 and `sparse(100/200/300/150)` -> 100/101/102/999. Both
+switches sit at pc 1, so their stored offsets (6, 9, 12) differ from the
+resolved targets (7, 10, 13).
