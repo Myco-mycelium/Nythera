@@ -1319,6 +1319,90 @@ _start:
     movabs $SLOT_CLOSE7, %rdi
     mov %rax, (%rdi)
 
+    /* ---- tranche 14: the gdi32 pixel surface ---- */
+
+    /* GetDC(NULL): the desktop DC. */
+    xor %ecx, %ecx
+    call *__imp_GetDC(%rip)
+    movabs $SLOT_GDI_DC, %rdi
+    mov %rax, (%rdi)
+    mov %rax, %rbx
+
+    /* Read the kernel-side test pixel before changing it. */
+    mov %rbx, %rcx
+    mov $2, %edx
+    mov $2, %r8d
+    call *__imp_GetPixel(%rip)
+    movabs $SLOT_GDI_OLD, %rdi
+    mov %rax, (%rdi)
+
+    /* SetPixel(hdc, 2, 2, 0x001234ab), then read it back. */
+    mov %rbx, %rcx
+    mov $2, %edx
+    mov $2, %r8d
+    mov $0x001234ab, %r9d
+    call *__imp_SetPixel(%rip)
+    movabs $SLOT_GDI_SET, %rdi
+    mov %rax, (%rdi)
+
+    mov %rbx, %rcx
+    mov $2, %edx
+    mov $2, %r8d
+    call *__imp_GetPixel(%rip)
+    movabs $SLOT_GDI_GET, %rdi
+    mov %rax, (%rdi)
+
+    /* Out-of-range calls answer CLR_INVALID (0xffffffff), not a refusal. */
+    mov %rbx, %rcx
+    mov $0x7fffffff, %edx
+    xor %r8d, %r8d
+    call *__imp_GetPixel(%rip)
+    movabs $SLOT_GDI_BADGET, %rdi
+    mov %rax, (%rdi)
+
+    mov %rbx, %rcx
+    mov $-1, %edx
+    xor %r8d, %r8d
+    mov $0x001234ab, %r9d
+    call *__imp_SetPixel(%rip)
+    movabs $SLOT_GDI_BADSET, %rdi
+    mov %rax, (%rdi)
+
+    xor %ecx, %ecx
+    mov %rbx, %rdx
+    call *__imp_ReleaseDC(%rip)
+    movabs $SLOT_GDI_RELEASE, %rdi
+    mov %rax, (%rdi)
+
+    /* The GDI provider is a loaded module: its handle resolves by name and
+       GetProcAddress finds SetPixel at the same address the loader bound. */
+    lea name_gdi32(%rip), %rcx
+    call *__imp_GetModuleHandleA(%rip)
+    movabs $SLOT_GDI_MODULE, %rdi
+    mov %rax, (%rdi)
+    mov %rax, %rbx
+    mov %rbx, %rcx
+    lea proc_setpixel(%rip), %rdx
+    call *__imp_GetProcAddress(%rip)
+    movabs $SLOT_GDI_PROC, %rdi
+    mov %rax, (%rdi)
+    mov __imp_SetPixel(%rip), %rdx
+    xor %ecx, %ecx
+    cmp %rdx, %rax
+    sete %cl
+    movabs $SLOT_GDI_PROC_SAME, %rdi
+    mov %rcx, (%rdi)
+
+    /* SetPixel with an unissued HDC is refused by the GDI service, which
+       returns the export's Windows failure value CLR_INVALID. */
+    mov $0x99, %ecx
+    mov $2, %edx
+    mov $2, %r8d
+    mov $0x001234ab, %r9d
+    call *__imp_SetPixel(%rip)
+    movabs $SLOT_GDI_BADDCSET, %rdi
+    mov %rax, (%rdi)
+
     /* ---- tranche 1 again: the clock, then exit ---- */
 
     call *__imp_GetTickCount(%rip)
@@ -1355,6 +1439,10 @@ cmdline_expected:
 /* tranche 5's module and export names. The module name appears in both cases
    Windows must treat as one module; the export name appears in the exact case
    that resolves and beside a name this DLL does not export. */
+name_gdi32:
+    .asciz "gdi32.dll"
+proc_setpixel:
+    .asciz "SetPixel"
 name_kernel32:
     .asciz "kernel32.dll"
 name_kernel32_upper:
@@ -1601,6 +1689,20 @@ proc_dyn_value:
     .set SLOT_N8,               SLOT_BASE + 0xB78
     .set buf_seek_a,            SLOT_BASE + 0xB90
     .set buf_seek_b,            SLOT_BASE + 0xB98
+/* tranche 14: the gdi32 pixel surface. The client reads the original pixel,
+   sets a known color, reads it back, probes out-of-range coordinates and
+   releases the desktop DC; the kernel checks the framebuffer directly. */
+    .set SLOT_GDI_DC,           SLOT_BASE + 0xC00
+    .set SLOT_GDI_OLD,          SLOT_BASE + 0xC08
+    .set SLOT_GDI_SET,          SLOT_BASE + 0xC10
+    .set SLOT_GDI_GET,          SLOT_BASE + 0xC18
+    .set SLOT_GDI_RELEASE,      SLOT_BASE + 0xC20
+    .set SLOT_GDI_BADGET,       SLOT_BASE + 0xC28
+    .set SLOT_GDI_BADSET,       SLOT_BASE + 0xC30
+    .set SLOT_GDI_MODULE,       SLOT_BASE + 0xC38
+    .set SLOT_GDI_PROC,         SLOT_BASE + 0xC40
+    .set SLOT_GDI_PROC_SAME,    SLOT_BASE + 0xC48
+    .set SLOT_GDI_BADDCSET,     SLOT_BASE + 0xC50
     .set SLOT_BUF,       SLOT_BASE + 0x100
     .set SLOT_EOFBUF,    SLOT_BASE + 0x140
     .set SLOT_BUF2,      SLOT_BASE + 0x180

@@ -221,6 +221,41 @@ pub fn kernel_write_pixel(x: u32, y: u32, argb: u32) -> bool {
     true
 }
 
+/// Swaps the red and blue bytes of a 0x00RRGGBB pixel. The scan-out order on
+/// an RGBX display is the byte-swapped form of the renderer's color.
+#[inline]
+fn swap_red_blue(argb: u32) -> u32 {
+    (argb & 0xff00_ff00) | ((argb & 0xff) << 16) | ((argb >> 16) & 0xff)
+}
+
+/// Read one pixel in the renderer's 0x00RRGGBB space, applying the bound
+/// display's channel order. Returns `None` when the pixel is outside the
+/// display or no framebuffer is bound.
+#[inline]
+pub fn kernel_read_argb(x: u32, y: u32) -> Option<u32> {
+    let raw = kernel_read_pixel(x, y)?;
+    let color = raw & 0x00ff_ffff;
+    Some(if SURFACE_RGB_FIRST.load(Ordering::Relaxed) != 0 {
+        swap_red_blue(color)
+    } else {
+        color
+    })
+}
+
+/// Store one pixel given in the renderer's 0x00RRGGBB space, applying the
+/// bound display's channel order. Returns false when the pixel is outside
+/// the display or no framebuffer is bound.
+#[inline]
+pub fn kernel_write_argb(x: u32, y: u32, argb: u32) -> bool {
+    let color = argb & 0x00ff_ffff;
+    let stored = if SURFACE_RGB_FIRST.load(Ordering::Relaxed) != 0 {
+        swap_red_blue(color)
+    } else {
+        color
+    };
+    kernel_write_pixel(x, y, stored)
+}
+
 impl Framebuffer {
     /// The loader's scan-out order, for the boot transcript: a display
     /// that comes up in the wrong channel order is otherwise reported
@@ -268,7 +303,7 @@ impl Framebuffer {
     #[inline]
     fn encode(&self, argb: u32) -> u32 {
         if self.rgb_first {
-            (argb & 0xff00_ff00) | ((argb & 0xff) << 16) | ((argb >> 16) & 0xff)
+            swap_red_blue(argb)
         } else {
             argb
         }

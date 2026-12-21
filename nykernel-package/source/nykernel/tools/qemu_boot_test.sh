@@ -154,7 +154,9 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "and the caller resumed with 8 bytes reading 0x6b636162676e6f70" \
         "experimental win32-demo: kernel32.dll loaded at its own ImageBase 0x190000000000" \
         "experimental win32-demo: second provider nyrqis.dll loaded at its own ImageBase 0x190100000000" \
-        "experimental win32-demo: resolved 22 import(s) from the client's REAL .idata against kernel32.dll's REAL export directory (CloseHandle, CreateFileA, ExitProcess, FreeLibrary, GetCommandLineA, GetFileSize, GetLastError, GetModuleFileNameA, GetModuleHandleA, GetProcAddress, GetProcessHeap, GetStdHandle, GetTickCount, HeapAlloc, HeapFree, HeapReAlloc, HeapSize, LoadLibraryA, ReadFile, SetFilePointer, SetLastError, WriteFile), every slot reading back its export address -- OK" \
+        "experimental win32-demo: gdi32.dll loaded at its own ImageBase 0x190300000000" \
+        "experimental win32-demo: negative control 4b -- a trap outside gdi32's .text was refused as CallerOutsideGdi32" \
+        "experimental win32-demo: resolved 26 import(s) from the client's REAL .idata against kernel32.dll's and gdi32.dll's REAL export directories (GetDC, GetPixel, ReleaseDC, SetPixel, CloseHandle, CreateFileA, ExitProcess, FreeLibrary, GetCommandLineA, GetFileSize, GetLastError, GetModuleFileNameA, GetModuleHandleA, GetProcAddress, GetProcessHeap, GetStdHandle, GetTickCount, HeapAlloc, HeapFree, HeapReAlloc, HeapSize, LoadLibraryA, ReadFile, SetFilePointer, SetLastError, WriteFile), every slot reading back its export address -- OK" \
         "experimental win32-demo: negative control 6 -- the read-only volume refused a relative path" \
         "WriteFile returned 1 and wrote 33 byte(s)" \
         "bytes.bin read back byte-identically" \
@@ -174,7 +176,7 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "experimental win32-demo: forwarded exports -- nyrqis.dll's NyrqisTick (a forwarder to kernel32.dll.GetTickCount) answered 0x19000000104d" \
         "NyrqisGhost (a forwarder to kernel32.dll.NoSuchExport) answered ProcNotFound with ERROR_PROC_NOT_FOUND (127)" \
         "experimental win32-demo: runtime modules -- nyrqis.dll's forwarder NyrqisDyn answered ProcNotFound with no nyrqis_dyn.dll row" \
-        "LoadLibraryA(\"C:\\nyrqis\\nyrqis_dyn.dll\") answered the image's own base 0x190200000000 and made it a fourth row, a SECOND load of the same file answered the same base with no new row, a fifth registration was refused as ModuleTableFull (4 rows)" \
+        "LoadLibraryA(\"C:\\nyrqis\\nyrqis_dyn.dll\") answered the image's own base 0x190200000000 and made it a fifth row, a SECOND load of the same file answered the same base with no new row, a sixth registration was refused as ModuleTableFull (5 rows)" \
         "one FreeLibrary left it loaded with the forwarder still resolving, the second dropped the row so the name answered ERROR_MOD_NOT_FOUND (126) and the forwarder ERROR_PROC_NOT_FOUND (127)" \
         "a DLL the volume does not have answered NULL with ERROR_MOD_NOT_FOUND (126) -- OK, the module table grows and shrinks while a program runs" \
         "experimental win32-demo: module files -- GetModuleFileNameA(NULL) answered \"C:\\nyrqis\\win32_console.exe\" (27 bytes) for this process's own row, kernel32.dll's handle answered \"C:\\nyrqis\\kernel32.dll\" and nyrqis.dll's \"C:\\nyrqis\\nyrqis.dll\"" \
@@ -182,8 +184,8 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "nSize 0 wrote nothing and answered 0 with the same code, and the freed row's base was refused as ModuleNotLoaded" \
         "GetModuleFileNameA asked of that row answered the very path LoadLibraryA was given" \
         "asked WHICH FILE each handle came from, GetModuleFileNameA answered 27 bytes for the client's own row (its own byte-and-NUL compare 1 it), 22 for kernel32.dll and 24 for the runtime row while it was loaded" \
-        "kernel32.dll, nyrqis.dll and win32_console.exe then registered as three rows" \
-        "all 22 kernel32 exports and both nyrqis exports resolved BY NAME from their OWN export directories (22+2)" \
+        "kernel32.dll, nyrqis.dll, gdi32.dll and win32_console.exe then registered as four rows" \
+        "all 22 kernel32 exports, both nyrqis exports and all 4 gdi32 exports resolved BY NAME from their OWN export directories (22+2+4)" \
         "kernel32.dll asked for NyrqisBuild answered ProcNotFound and nyrqis.dll asked for GetTickCount answered ProcNotFound (so the rows are per-module)" \
         "experimental elf-dyn-demo: the same .so linked WITHOUT -z relro loaded at" \
         "GNU_RELRO outcome absent (None), GLOB_DAT slot" \
@@ -278,9 +280,16 @@ if [[ "$QEMU_STATUS" -eq 33 ]]; then
         "sput v8, field@0 at that frame's last register decodes because sput (0x67) is one word where sput-wide (0x68)" \
         "and shl-long v0, v3, v1 in a four-register frame refused WideRegisterPairOutOfRange for its wide FIRST source -- OK" \
         "experimental dex-demo self-test: crypto known-answer OK, valid parse+integrity OK, bad-magic rejection OK, map-self-reference rejection OK, checksum rejection OK, class tables OK, table refusals OK, table order OK, order refusals OK, method tables OK, method refusals OK, field and code tables OK, member refusals OK, annotation tables OK, annotation refusals OK, map sections OK, map refusals OK, third-party DEX OK, third-party refusals OK, resolution pass OK, resolution refusals OK, instruction decoding OK, payload decoding OK, instruction refusals OK, catch handlers OK, wide operands OK -- OK" \
+        "experimental dalvik-demo self-test: Beacon.advance(10,4,0) returned Ok(90)/Ok(102)/Ok(102) (expected 90/102/102), stamp() returned 0x123456789abcdef0 (expected 0x123456789abcdef0), a second instance advanced to Ok(6) while the first stayed Ok(102), static fields counter/label = Ok(0)/Ok(1), native body refused true, missing method refused true, null receiver refused true, wrong arity refused true, bad DEX refused true -- OK" \
         "the next 16-byte allocation answered" \
         "-- OK, a real Windows program can allocate and free its own memory through this kernel" \
-        "experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true realloc=true cursor=true" \
+        "experimental win32-demo self-test checks: console=true hello=true bytes=true empty=true closed=true miss=true errors=true monotonic=true exit=true handles=true refusals=true handle_test=1 startup=true bindings=true modules=true ordinals=true forwarders=true dynamic=true files=true heap=true realloc=true cursor=true gdi=true" \
+        "experimental win32-demo: gdi32 pixel surface -- GetDC(NULL) answered 0x1001; GetPixel(2,2) read the existing framebuffer color" \
+        "SetPixel(2,2,0x1234ab) returned 0x1234ab and GetPixel read 0x1234ab" \
+        "the original pixel (true) and the GDI gate refused 7 invalid request(s)" \
+        "experimental win32-demo: gdi32 module row -- GetModuleHandleA(\"gdi32.dll\") answered 0x190300000000" \
+        "GetProcAddress(gdi32,\"SetPixel\") answered 0x19030000103f" \
+        "SetPixel with an unissued HDC was refused by the service with CLR_INVALID (0xffffffff)" \
         "experimental win32-demo: a file's size and cursor -- GetFileSize(hello.txt) answered 33 byte(s) with the high dword written as 0" \
         "SetFilePointer(3, FILE_BEGIN) answered 3 and the read there answered 4 byte(s) reading \"lo f\"" \
         "a zero move from FILE_CURRENT answered 7" \

@@ -1761,6 +1761,19 @@ fn run_dex_instructions() -> bool {
         &advance.instructions[6].instruction,
         Instruction::Branch { opcode: 0x28, target: 2, .. }
     );
+    // 22b's destination is the full high byte and its source is the second
+    // unit's LOW nibble. The compiler's loop is the known answer: v2 = v1 * 2
+    // at pc 4, and v1 = v1 + 1 at pc 7. Reading the source from the first
+    // unit's top nibble turns both into vB=v0 and the loop never ends.
+    let lit8_operands_ok = matches!(
+        &advance.instructions[3].instruction,
+        Instruction::Literal { opcode: 0xda, registers, literal: 2 }
+            if registers.as_slice() == [2, 1]
+    ) && matches!(
+        &advance.instructions[5].instruction,
+        Instruction::Literal { opcode: 0xd8, registers, literal: 1 }
+            if registers.as_slice() == [1, 1]
+    );
 
     let mut methods = 0u32;
     let mut instructions = 0u32;
@@ -1790,6 +1803,7 @@ fn run_dex_instructions() -> bool {
         && tiled == 18
         && loop_target_ok
         && goto_target_ok
+        && lit8_operands_ok
         && methods == 4
         && instructions == 20
         && units == 32;

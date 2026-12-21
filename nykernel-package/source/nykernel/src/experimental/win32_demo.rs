@@ -90,8 +90,10 @@
 //!    is proved for every variant and not only for the three the client hits;
 //!    the client's own run must raise exactly the refusals it asks for.
 //!
-//! Deliberate scope, stated: eighteen functions, no NT system-call layer beneath
-//! them, no user32/gdi32, no Microsoft code, and `ExitProcess` records its code
+//! Deliberate scope, stated: twenty-two kernel32 functions plus four separate
+//! gdi32 pixel exports (GetDC, ReleaseDC, SetPixel, GetPixel) over the bound
+//! framebuffer, no NT system-call layer beneath them, no user32 or general
+//! display-list GDI, no Microsoft code, and `ExitProcess` records its code
 //! and returns (v0 has no task teardown to switch to) -- the client's next
 //! instruction is this link's completion trap, whose handler asserts the
 //! recorded code. `FreeLibrary` drops the module ROW but does not unmap the
@@ -114,8 +116,9 @@ use crate::serial_println;
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::VirtAddr;
 
+use crate::devices::framebuffer;
 use crate::experimental::address_space::AddressSpace;
-use crate::experimental::{isolation_demo, pe, usermode, win32, win32_fs};
+use crate::experimental::{gdi32, isolation_demo, pe, usermode, win32, win32_fs};
 use crate::memory::frame_allocator::BumpFrameAllocator;
 use crate::memory::paging;
 
@@ -128,6 +131,9 @@ const KERNEL32_DLL: &[u8] = include_bytes!("../../userprog/kernel32.dll");
 /// but this program has no import descriptor for it -- which is the point: the
 /// only route to its exports is `GetProcAddress`.
 const NYRQIS_DLL: &[u8] = include_bytes!("../../userprog/nyrqis.dll");
+/// The GDI provider. The client imports it directly, like kernel32.dll; its
+/// traps share vector 0x90 but carry their own call block and RIP window.
+const GDI32_DLL: &[u8] = include_bytes!("../../userprog/gdi32.dll");
 const APP_EXE: &[u8] = include_bytes!("../../userprog/win32_console.exe");
 
 /// The client's own load address and `SizeOfImage` (`objdump -p` reports
@@ -257,6 +263,16 @@ fn expected_rva(name: &[u8]) -> u64 {
 const EXPECTED_NYRQIS_EXPORTS: [(&[u8], u64); 2] =
     [(b"NyrqisBuild", 0x1000), (b"NyrqisMode", 0x1006)];
 
+/// The four exports the GDI provider declares, and their pinned RVAs inside
+/// `userprog/gdi32.dll` (measured with objdump; `build.sh` pins the `.text`
+/// window).
+const EXPECTED_GDI_EXPORTS: [(&[u8], u64); 4] = [
+    (b"GetDC", 0x1000),
+    (b"GetPixel", 0x1070),
+    (b"ReleaseDC", 0x101C),
+    (b"SetPixel", 0x103F),
+];
+
 /// The second provider's two FORWARDED exports: the export name, the module
 /// its forwarder string names, and the export it names there. They are not in
 /// [`EXPECTED_NYRQIS_EXPORTS`] because that table pins RVAs inside
@@ -278,7 +294,7 @@ const EXPECTED_NYRQIS_FORWARDERS: [(&[u8], &[u8], &[u8]); 3] = [
 /// exist to prevent.
 const DYNAMIC_PATH: &[u8] = b"C:\\nyrqis\\nyrqis_dyn.dll";
 
-/// The paths this boot's loader installed the three startup rows under -- what
+/// The paths this boot's loader installed the four startup rows under -- what
 /// `GetModuleFileNameA` must answer for each of them. They are the LOAD paths
 /// these kernel-embedded images were registered with (`install_module` takes
 /// the path and derives the module name from it), not strings re-derived at
@@ -288,6 +304,7 @@ const DYNAMIC_PATH: &[u8] = b"C:\\nyrqis\\nyrqis_dyn.dll";
 const CLIENT_PATH: &[u8] = b"C:\\nyrqis\\win32_console.exe";
 const KERNEL32_PATH: &[u8] = b"C:\\nyrqis\\kernel32.dll";
 const NYRQIS_PATH: &[u8] = b"C:\\nyrqis\\nyrqis.dll";
+const GDI32_PATH: &[u8] = b"C:\\nyrqis\\gdi32.dll";
 const DYNAMIC_NAME: &[u8] = b"nyrqis_dyn.dll";
 /// The export name that `nyrqis.dll`'s `NyrqisDyn` forwarder names, and the
 /// RVA the runtime image's own export table must give it (`build.sh` pins the
@@ -309,6 +326,16 @@ fn expected_nyrqis_rva(name: &[u8]) -> u64 {
         .find(|(pinned, _)| *pinned == name)
         .map(|(_, rva)| *rva)
         .unwrap_or_else(|| panic!("{:?} is not one of the pinned nyrqis exports", NameOf(name)))
+}
+
+/// The RVA of one of the GDI provider's exports, from the same pin the
+/// kernel-side control used.
+fn expected_gdi_rva(name: &[u8]) -> u64 {
+    EXPECTED_GDI_EXPORTS
+        .iter()
+        .find(|(pinned, _)| *pinned == name)
+        .map(|(_, rva)| *rva)
+        .unwrap_or_else(|| panic!("{:?} is not one of the pinned gdi32 exports", NameOf(name)))
 }
 
 /// The `OrdinalBase` the second provider's `userprog/nyrqis.def` declares, and
@@ -544,6 +571,28 @@ const SLOT_N7: u64 = 0xB70;
 const SLOT_N8: u64 = 0xB78;
 const BUF_SEEK_A: u64 = 0xB90;
 const BUF_SEEK_B: u64 = 0xB98;
+// Tranche 14: the GDI pixel surface. The client reads the original pixel,
+// sets a color, reads it back, probes out-of-range coordinates, and releases
+// the desktop DC; the kernel checks the bound framebuffer directly.
+const SLOT_GDI_DC: u64 = 0xC00;
+const SLOT_GDI_OLD: u64 = 0xC08;
+const SLOT_GDI_SET: u64 = 0xC10;
+const SLOT_GDI_GET: u64 = 0xC18;
+const SLOT_GDI_RELEASE: u64 = 0xC20;
+const SLOT_GDI_BADGET: u64 = 0xC28;
+const SLOT_GDI_BADSET: u64 = 0xC30;
+const SLOT_GDI_MODULE: u64 = 0xC38;
+const SLOT_GDI_PROC: u64 = 0xC40;
+const SLOT_GDI_PROC_SAME: u64 = 0xC48;
+const SLOT_GDI_BADDCSET: u64 = 0xC50;
+const GDI_TEST_X: u32 = 2;
+const GDI_TEST_Y: u32 = 2;
+const GDI_TEST_COLOR: u32 = 0x0012_34AB;
+/// The GDI refusals: six kernel-side probes (a trap outside .text, a non-NULL
+/// window, a wrong DC on ReleaseDC/SetPixel/GetPixel, and an unknown index) plus
+/// the client's deliberate SetPixel with an unissued HDC, which exercises the
+/// service error path and its CLR_INVALID failure value.
+const EXPECTED_GDI_REFUSALS: u64 = 7;
 // A compile-time check that the report fields do not overlap the client's read
 // buffers (which run up to SLOT_BIN + its eight bytes), the command-line string
 // the loader installs, the 0x300 region the kernel-side controls write their
@@ -567,7 +616,8 @@ const _: () = assert!(
         && SLOT_HEAP_SIZE_BAD_ERR + 8 <= 0xB00
         && SLOT_FILE7 >= 0xB00
         && SLOT_CLOSE7 + 8 <= BUF_SEEK_A
-        && BUF_SEEK_B + 4 <= 0xC00,
+        && BUF_SEEK_B + 4 <= SLOT_GDI_DC
+        && SLOT_GDI_BADDCSET + 8 <= 0x1000,
     "win32-demo report fields must sit between the read buffers and 0x300 (or above 0x700, past the kernel's control strings), must not overlap each other, and must not overlap the installed command line"
 );
 
@@ -625,6 +675,9 @@ static mut STAGE_SPACE: Option<AddressSpace> = None;
 /// been mapped yet, which is also how the hook knows the first load is the
 /// real one.
 static mut DYNAMIC_MAPPED: Option<(u64, u64)> = None;
+/// The framebuffer pixel the GDI client overwrites, saved so `on_trap` can
+/// prove the ring-3 write landed and then restore the display.
+static mut GDI_ORIGINAL_PIXEL: u32 = 0;
 
 /// `LoadLibraryA`'s loader half, installed into the surface by [`start`]'s
 /// stage. It maps the volume's bytes at the image's own `ImageBase` (the PE
@@ -867,6 +920,64 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         nyr_exports.name_count()
     );
 
+    // --- the GDI provider: a real PE32+ DLL over the bound framebuffer ---
+    let gdi = pe::load(GDI32_DLL, &mut mapper, fa, 0)
+        .unwrap_or_else(|e| panic!("failed to load gdi32.dll: {:?}", e));
+    assert_eq!(
+        gdi.load_base,
+        gdi32::IMAGE_BASE,
+        "gdi32.dll must map at its own pinned ImageBase"
+    );
+    let gdi_exports = pe::DllExportTable::parse(gdi32::IMAGE_BASE, gdi.image_max_rva)
+        .unwrap_or_else(|e| panic!("gdi32 export table failed to parse: {:?}", e));
+    let gdi_declared = gdi_exports
+        .declared_name()
+        .unwrap_or_else(|e| panic!("gdi32 export table name failed: {:?}", e))
+        .unwrap_or_else(|| panic!("gdi32 export table declares no DLL name"));
+    assert!(
+        gdi_declared.as_slice() == b"gdi32.dll",
+        "the GDI provider must declare the name the client's import descriptor uses"
+    );
+    assert_eq!(
+        gdi_exports.name_count(),
+        EXPECTED_GDI_EXPORTS.len() as u32,
+        "gdi32.dll must export exactly GetDC, ReleaseDC, SetPixel and GetPixel"
+    );
+    for (name, rva) in EXPECTED_GDI_EXPORTS {
+        let addr = gdi_exports
+            .lookup(name)
+            .unwrap_or_else(|| panic!("gdi32.dll does not export {:?}", NameOf(name)));
+        assert_eq!(
+            addr,
+            gdi32::IMAGE_BASE + rva,
+            "gdi32.dll's {:?} RVA drifted from the pinned toolchain answer",
+            NameOf(name)
+        );
+        assert!(
+            (gdi32::TEXT_RVA..gdi32::TEXT_RVA + gdi32::TEXT_SIZE).contains(&rva),
+            "gdi32 export {:?} at +{:#x} is outside its pinned .text window",
+            NameOf(name),
+            rva
+        );
+    }
+    let gdi_block_magic =
+        core::ptr::read_volatile((gdi32::IMAGE_BASE + gdi32::BLOCK_RVA) as *const u64);
+    assert_eq!(
+        gdi_block_magic,
+        gdi32::BLOCK_MAGIC,
+        "the GDI call block is not where the kernel pins it -- the fixture's .data moved"
+    );
+    serial_println!(
+        "  experimental win32-demo: gdi32.dll loaded at its own ImageBase {:#x}; export table declares {:?} with {} name(s) (GetDC, ReleaseDC, SetPixel, GetPixel), all inside .text (+{:#x}..+{:#x}); call block magic {:#x} at +{:#x} -- OK",
+        gdi32::IMAGE_BASE,
+        gdi_declared,
+        gdi_exports.name_count(),
+        gdi32::TEXT_RVA,
+        gdi32::TEXT_RVA + gdi32::TEXT_SIZE,
+        gdi_block_magic,
+        gdi32::BLOCK_RVA
+    );
+
     // --- the client: real import directory, not yet resolved ---
     let app = pe::load(APP_EXE, &mut mapper, fa, 0)
         .unwrap_or_else(|e| panic!("failed to load the Win32 console client: {:?}", e));
@@ -898,6 +1009,7 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         "the client executable must have no export directory of its own"
     );
     let mut wrong_reg = pe::DllRegistry::new();
+    wrong_reg.add(gdi_declared.as_slice(), Some(gdi_exports));
     wrong_reg.add(declared.as_slice(), Some(client_exports));
     match pe::resolve_imports(APP_IMAGE_BASE, &mut mapper, app.image_max_rva, &wrong_reg) {
         Err(pe::PeError::MissingImport) => serial_println!(
@@ -912,12 +1024,13 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
     // --- the real resolution: the client's IAT against kernel32's EAT ---
     let mut registry = pe::DllRegistry::new();
     registry.add(declared.as_slice(), Some(export));
+    registry.add(gdi_declared.as_slice(), Some(gdi_exports));
     let resolved = pe::resolve_imports(APP_IMAGE_BASE, &mut mapper, app.image_max_rva, &registry)
         .unwrap_or_else(|e| panic!("real import resolution failed: {:?}", e));
     assert_eq!(
         resolved.facts.len(),
-        EXPECTED_EXPORTS.len(),
-        "exactly the eighteen kernel32 imports must resolve"
+        EXPECTED_EXPORTS.len() + EXPECTED_GDI_EXPORTS.len(),
+        "exactly the kernel32 and gdi32 imports must resolve"
     );
     for (name, rva) in EXPECTED_EXPORTS {
         let fact = resolved
@@ -932,6 +1045,19 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
             NameOf(name)
         );
     }
+    for (name, rva) in EXPECTED_GDI_EXPORTS {
+        let fact = resolved
+            .facts
+            .iter()
+            .find(|f| f.symbol.as_slice() == name)
+            .unwrap_or_else(|| panic!("the {:?} GDI import did not resolve", NameOf(name)));
+        assert_eq!(
+            fact.value,
+            gdi32::IMAGE_BASE + rva,
+            "the {:?} IAT slot must hold gdi32's own export address",
+            NameOf(name)
+        );
+    }
     // The names are printed in the CLIENT'S OWN .idata order, read out of the
     // walk rather than written down here: a hand-kept list could disagree with
     // the file (and this line's whole value is that it names what resolved).
@@ -943,7 +1069,7 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         listing.extend_from_slice(fact.symbol.as_slice());
     }
     serial_println!(
-        "  experimental win32-demo: resolved {} import(s) from the client's REAL .idata against kernel32.dll's REAL export directory ({}), every slot reading back its export address -- OK",
+        "  experimental win32-demo: resolved {} import(s) from the client's REAL .idata against kernel32.dll's and gdi32.dll's REAL export directories ({}), every slot reading back its export address -- OK",
         resolved.facts.len(),
         core::str::from_utf8(&listing).unwrap_or("<unreadable>")
     );
@@ -1114,6 +1240,52 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
     );
     serial_println!(
         "  experimental win32-demo: negative control 4 -- a trap at kernel32+0x8 (outside .text) refused with the typed CallerOutsideKernel32 -- OK, the index is a claim and the trapping RIP is the evidence"
+    );
+    // Negative control 4b: the same evidence rule and argument checks on the
+    // GDI provider. The six refusals are counted so a missing probe cannot pass.
+    let gdi_from_text = gdi32::IMAGE_BASE + gdi32::TEXT_RVA + 4;
+    assert_eq!(
+        gdi32::dispatch(0, [0, 0, 0, 0], win32::IMAGE_BASE + 8),
+        Err(gdi32::GdiError::CallerOutsideGdi32),
+        "a GDI trap from outside gdi32's .text window must be refused"
+    );
+    assert_eq!(
+        gdi32::dispatch(0, [0x1234, 0, 0, 0], gdi_from_text),
+        Err(gdi32::GdiError::WindowUnsupported),
+        "GetDC of a non-NULL window has no window manager and must be refused"
+    );
+    assert_eq!(
+        gdi32::dispatch(1, [0, 0x99, 0, 0], gdi_from_text),
+        Err(gdi32::GdiError::InvalidDc),
+        "ReleaseDC must reject a DC the surface never issued"
+    );
+    assert_eq!(
+        gdi32::dispatch(2, [0x99, 2, 2, GDI_TEST_COLOR as u64], gdi_from_text),
+        Err(gdi32::GdiError::InvalidDc),
+        "SetPixel must reject an unissued HDC"
+    );
+    assert_eq!(
+        gdi32::dispatch(3, [0x99, 2, 2, 0], gdi_from_text),
+        Err(gdi32::GdiError::InvalidDc),
+        "GetPixel must reject an unissued HDC"
+    );
+    assert_eq!(
+        gdi32::dispatch(4, [0, 0, 0, 0], gdi_from_text),
+        Err(gdi32::GdiError::UnknownFunction),
+        "an index past the four GDI exports must be refused"
+    );
+    assert_eq!(
+        gdi32::dispatch(
+            3,
+            [gdi32::DC_HANDLE, 0x7fff_ffff, 0, 0],
+            gdi_from_text
+        ),
+        Ok(gdi32::CLR_INVALID),
+        "GetPixel outside the display must answer CLR_INVALID"
+    );
+    serial_println!(
+        "  experimental win32-demo: negative control 4b -- a trap outside gdi32's .text was refused as CallerOutsideGdi32; GetDC of a non-NULL window as WindowUnsupported; ReleaseDC, SetPixel and GetPixel with an unissued DC as InvalidDc; an unknown GDI index as UnknownFunction; and GetPixel outside the display answered CLR_INVALID ({:#x}) rather than touching memory -- OK, the GDI gate validates both the caller and its arguments",
+        gdi32::CLR_INVALID
     );
     expect_refusal(
         1,
@@ -1610,6 +1782,17 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
     )
     .unwrap_or_else(|e| panic!("registering the client image as a module failed: {:?}", e));
     assert_eq!(win32::module_count(), 3);
+    // ... and the GDI provider the client imports: a loaded DLL must also be a
+    // module-table row, or GetModuleHandleA and GetProcAddress would report it
+    // missing while its IAT slots point into it.
+    win32::install_module(
+        GDI32_PATH,
+        gdi32::IMAGE_BASE,
+        gdi.image_max_rva,
+        gdi_exports,
+    )
+    .unwrap_or_else(|e| panic!("registering gdi32.dll as a module failed: {:?}", e));
+    assert_eq!(win32::module_count(), 4);
     // Both spellings are one module; a duplicate row and a third row are not.
     assert_eq!(
         win32::dispatch(10, [dll_name, 0, 0, 0, 0], from_text),
@@ -1626,12 +1809,12 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         "a second row for a module already registered must be refused"
     );
     // The cap is proved where it is REACHABLE: with the runtime module loaded
-    // (control 11 below), where a fifth registration has no row left. Here the
-    // table has one spare row on purpose -- the runtime slot -- so a fourth
+    // (control 11 below), where a sixth registration has no row left. Here the
+    // table has one spare row on purpose -- the runtime slot -- so a fifth
     // registration would be a live row rather than a refusal.
     assert_eq!(
         win32::module_count(),
-        3,
+        4,
         "a duplicate row must not change the live rows"
     );
     // Every export of the provider, BY NAME, answered from that provider's own
@@ -1667,6 +1850,18 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
             NameOf(name)
         );
         second_resolved += 1;
+    }
+    // The GDI provider's exports, from its OWN row's export directory.
+    let mut gdi_resolved = 0;
+    for (i, (name, rva)) in EXPECTED_GDI_EXPORTS.iter().enumerate() {
+        let at = write_slot_string(0xE00 + (i as u64) * 0x20, name);
+        assert_eq!(
+            win32::dispatch(11, [gdi32::IMAGE_BASE, at, 0, 0, 0], from_text),
+            Ok(gdi32::IMAGE_BASE + rva),
+            "GetProcAddress({:?}) must answer the GDI provider's own export address",
+            NameOf(name)
+        );
+        gdi_resolved += 1;
     }
     // The per-module claim, in BOTH directions: each provider is asked for a
     // name the OTHER one exports. A surface that kept one name list, or that
@@ -1817,12 +2012,14 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         win32::ERROR_PROC_NOT_FOUND
     );
     serial_println!(
-        "  experimental win32-demo: negative control 10 -- with no module registered, GetProcAddress was refused as LoaderStateMissing and a named GetModuleHandleA as ModuleNotFound; five unusable rows (empty name, non-text name, zero base, zero image, an image too small for the exports it names) were refused as ModuleInstallInvalid and published nothing; kernel32.dll, nyrqis.dll and win32_console.exe then registered as three rows, both spellings of kernel32.dll's name answered {:#x} and nyrqis.dll answered its own {:#x}, a duplicate row was refused (ModuleInstallInvalid; the cap is proved in control 11, where the runtime row makes it reachable), all {} kernel32 exports and both nyrqis exports resolved BY NAME from their OWN export directories ({}+{}), a lowercase export name and the client's exportless image answered ProcNotFound, kernel32.dll asked for NyrqisBuild answered ProcNotFound and nyrqis.dll asked for GetTickCount answered ProcNotFound (so the rows are per-module), an unregistered base ModuleNotLoaded, a NULL name NameInvalid, and the ORDINAL form answered from the same directories -- nyrqis.dll's declared OrdinalBase {} made its first two exports ordinals {} and {} (both answered the addresses their NAMES did), kernel32.dll's first slot answered ordinal 1 under the ordinary base 1, and ordinals {} and {} (below that base and past its last slot) answered ProcNotFound rather than an index guess -- OK, GetProcAddress answers PER MODULE from a module table the loader built and then certified",
+        "  experimental win32-demo: negative control 10 -- with no module registered, GetProcAddress was refused as LoaderStateMissing and a named GetModuleHandleA as ModuleNotFound; five unusable rows (empty name, non-text name, zero base, zero image, an image too small for the exports it names) were refused as ModuleInstallInvalid and published nothing; kernel32.dll, nyrqis.dll, gdi32.dll and win32_console.exe then registered as four rows, both spellings of kernel32.dll's name answered {:#x} and nyrqis.dll answered its own {:#x}, a duplicate row was refused (ModuleInstallInvalid; the cap is proved in control 11, where the runtime row makes it reachable), all {} kernel32 exports, both nyrqis exports and all {} gdi32 exports resolved BY NAME from their OWN export directories ({}+{}+{}), a lowercase export name and the client's exportless image answered ProcNotFound, kernel32.dll asked for NyrqisBuild answered ProcNotFound and nyrqis.dll asked for GetTickCount answered ProcNotFound (so the rows are per-module), an unregistered base ModuleNotLoaded, a NULL name NameInvalid, and the ORDINAL form answered from the same directories -- nyrqis.dll's declared OrdinalBase {} made its first two exports ordinals {} and {} (both answered the addresses their NAMES did), kernel32.dll's first slot answered ordinal 1 under the ordinary base 1, and ordinals {} and {} (below that base and past its last slot) answered ProcNotFound rather than an index guess -- OK, GetProcAddress answers PER MODULE from a module table the loader built and then certified",
         win32::IMAGE_BASE,
         win32::SECOND_IMAGE_BASE,
         EXPECTED_EXPORTS.len(),
+        EXPECTED_GDI_EXPORTS.len(),
         named_resolved,
         second_resolved,
+        gdi_resolved,
         EXPECTED_NYRQIS_ORDINAL_BASE,
         EXPECTED_NYRQIS_ORDINAL_BASE,
         EXPECTED_NYRQIS_ORDINAL_BASE + 1,
@@ -1886,7 +2083,7 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         win32::DYNAMIC_IMAGE_BASE,
         "the runtime image must map at its own ImageBase"
     );
-    assert_eq!(win32::module_count(), 4, "LoadLibraryA must add exactly one row");
+    assert_eq!(win32::module_count(), 5, "LoadLibraryA must add exactly one row");
     // Loading it again answers the SAME base and adds no row: HMODULE identity
     // is per image, and the reference count is what a second load buys.
     assert_eq!(
@@ -1896,16 +2093,16 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
     );
     assert_eq!(
         win32::module_count(),
-        4,
+        5,
         "a second LoadLibraryA of one file must not add a row"
     );
     // The cap is reachable exactly now.
     assert_eq!(
         win32::install_module(b"C:\\nyrqis\\full.dll", win32::IMAGE_BASE, dll.image_max_rva, export),
         Err(win32::Win32Error::ModuleTableFull),
-        "with the runtime row live the table is full, and a fifth row is a typed refusal"
+        "with the runtime row live the table is full, and a sixth row is a typed refusal"
     );
-    assert_eq!(win32::module_count(), 4, "a refused registration must not add a row");
+    assert_eq!(win32::module_count(), 5, "a refused registration must not add a row");
     // The row answers by NAME, and the forwarder now lands in it: the export
     // comes from the dynamic image's OWN table, at the RVA its file states.
     assert_eq!(
@@ -1952,7 +2149,7 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
     );
     assert_eq!(
         win32::module_count(),
-        4,
+        5,
         "one FreeLibrary after two loads must leave the module loaded"
     );
     assert_eq!(
@@ -1967,7 +2164,7 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         Ok(1),
         "the last FreeLibrary must drop the row"
     );
-    assert_eq!(win32::module_count(), 3, "the dropped row must leave three live rows");
+    assert_eq!(win32::module_count(), 4, "the dropped row must leave four live rows");
     expect_refusal(
         10,
         [dyn_name, 0, 0, 0, 0],
@@ -2056,7 +2253,7 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         win32::ERROR_INSUFFICIENT_BUFFER
     );
     serial_println!(
-        "  experimental win32-demo: runtime modules -- nyrqis.dll's forwarder NyrqisDyn answered ProcNotFound with no nyrqis_dyn.dll row; LoadLibraryA(\"C:\\nyrqis\\nyrqis_dyn.dll\") answered the image's own base {:#x} and made it a fourth row, a SECOND load of the same file answered the same base with no new row, a fifth registration was refused as ModuleTableFull ({} rows), the module's name and the forwarder both answered {:#x} (its own export, at the RVA its file states, and the client's own row answered the same), GetModuleFileNameA asked of that row answered the very path LoadLibraryA was given, one FreeLibrary left it loaded with the forwarder still resolving, the second dropped the row so the name answered ERROR_MOD_NOT_FOUND ({}) and the forwarder ERROR_PROC_NOT_FOUND ({}), and FreeLibrary of the released base was refused as ModuleNotLoaded; a DLL the volume does not have answered NULL with ERROR_MOD_NOT_FOUND ({}) -- OK, the module table grows and shrinks while a program runs",
+        "  experimental win32-demo: runtime modules -- nyrqis.dll's forwarder NyrqisDyn answered ProcNotFound with no nyrqis_dyn.dll row; LoadLibraryA(\"C:\\nyrqis\\nyrqis_dyn.dll\") answered the image's own base {:#x} and made it a fifth row, a SECOND load of the same file answered the same base with no new row, a sixth registration was refused as ModuleTableFull ({} rows), the module's name and the forwarder both answered {:#x} (its own export, at the RVA its file states, and the client's own row answered the same), GetModuleFileNameA asked of that row answered the very path LoadLibraryA was given, one FreeLibrary left it loaded with the forwarder still resolving, the second dropped the row so the name answered ERROR_MOD_NOT_FOUND ({}) and the forwarder ERROR_PROC_NOT_FOUND ({}), and FreeLibrary of the released base was refused as ModuleNotLoaded; a DLL the volume does not have answered NULL with ERROR_MOD_NOT_FOUND ({}) -- OK, the module table grows and shrinks while a program runs",
         dyn_base,
         win32::MAX_MODULES,
         dyn_base + DYNAMIC_EXPORT_RVA,
@@ -2064,6 +2261,27 @@ unsafe extern "C" fn stage_two_after_stack_switch() -> ! {
         win32::ERROR_PROC_NOT_FOUND,
         win32::ERROR_MOD_NOT_FOUND
     );
+
+    // Save the framebuffer pixel the ring-3 GDI check will overwrite. The
+    // display is already bound by the boot's framebuffer init; refuse to run
+    // the check on a display that has no such pixel rather than skipping it.
+    let (display_w, display_h) = framebuffer::bound_mode()
+        .expect("the GDI check needs a bound framebuffer from the loader");
+    assert!(
+        display_w > GDI_TEST_X && display_h > GDI_TEST_Y,
+        "the bound display ({}x{}) is too small for the GDI test pixel ({},{})",
+        display_w,
+        display_h,
+        GDI_TEST_X,
+        GDI_TEST_Y
+    );
+    let gdi_original = framebuffer::kernel_read_argb(GDI_TEST_X, GDI_TEST_Y)
+        .expect("the GDI test pixel must be readable before ring 3");
+    assert_ne!(
+        gdi_original, GDI_TEST_COLOR,
+        "the GDI test pixel already has the test color; the check would prove nothing"
+    );
+    *(&raw mut GDI_ORIGINAL_PIXEL) = gdi_original;
 
     // No teardown for this demo (see teardown_demo): the space stays owned by
     // `STAGE_SPACE` for the rest of the boot, and this stack is the one the
@@ -2195,6 +2413,26 @@ pub unsafe fn on_trap() -> ! {
     let exit = win32::exit_code();
     let readback = slot_bytes(SLOT_BUF, EXPECTED_STDOUT.len());
     let bin = slot_bytes(SLOT_BIN, win32_fs::FILES[1].data.len());
+    let (gdi_dc, gdi_old, gdi_set, gdi_get) = (
+        slot(SLOT_GDI_DC),
+        slot(SLOT_GDI_OLD),
+        slot(SLOT_GDI_SET),
+        slot(SLOT_GDI_GET),
+    );
+    let (gdi_release, gdi_badget, gdi_badset) = (
+        slot(SLOT_GDI_RELEASE),
+        slot(SLOT_GDI_BADGET),
+        slot(SLOT_GDI_BADSET),
+    );
+    let (gdi_module, gdi_proc, gdi_proc_same, gdi_baddcset) = (
+        slot(SLOT_GDI_MODULE),
+        slot(SLOT_GDI_PROC),
+        slot(SLOT_GDI_PROC_SAME),
+        slot(SLOT_GDI_BADDCSET),
+    );
+    let gdi_original = *(&raw const GDI_ORIGINAL_PIXEL);
+    let gdi_pixel_after = framebuffer::kernel_read_argb(GDI_TEST_X, GDI_TEST_Y).unwrap_or(0);
+    let gdi_restored = framebuffer::kernel_write_argb(GDI_TEST_X, GDI_TEST_Y, gdi_original);
 
     // The file handles are checked as VALUES, because the volume's slot reuse
     // is part of its contract: the first free slot is handed out, so every
@@ -2322,7 +2560,7 @@ pub unsafe fn on_trap() -> ! {
         && dyn_after_err == win32::ERROR_PROC_NOT_FOUND as u64
         && dyn_miss_none == 0
         && dyn_miss_err == win32::ERROR_MOD_NOT_FOUND as u64;
-    // A handle's PROVENANCE, from ring 3: the three startup rows and the
+    // A handle's PROVENANCE, from ring 3: the four startup rows and the
     // runtime row answer their own paths (each compared byte for byte by the
     // client itself, so a plausible length with wrong bytes cannot pass), an
     // 8-byte buffer answers 8 with a 7-byte NUL-terminated prefix and
@@ -2424,7 +2662,30 @@ pub unsafe fn on_trap() -> ! {
         && size_bad == win32::INVALID_FILE_SIZE
         && size_bad_err == win32::ERROR_INVALID_HANDLE as u64
         && close7 == 1;
+    // The GDI pixel surface, from ring 3: GetDC(NULL) issued the desktop DC,
+    // the client's first GetPixel saw the pre-existing framebuffer color,
+    // SetPixel changed that exact pixel and GetPixel read it back, the
+    // kernel's own framebuffer read saw the ring-3 write, out-of-range calls
+    // answered CLR_INVALID, ReleaseDC succeeded, the original pixel was
+    // restored, gdi32.dll was a module-table row visible to GetModuleHandleA
+    // and GetProcAddress, the client's unissued-HDC SetPixel was refused by the
+    // service with CLR_INVALID, and the gate refused all seven requests.
+    let gdi_ok = gdi_restored
+        && gdi_dc == gdi32::DC_HANDLE
+        && gdi_old == gdi_original as u64
+        && gdi_set == GDI_TEST_COLOR as u64
+        && gdi_get == GDI_TEST_COLOR as u64
+        && gdi_pixel_after == GDI_TEST_COLOR
+        && gdi_badget == gdi32::CLR_INVALID
+        && gdi_badset == gdi32::CLR_INVALID
+        && gdi_baddcset == gdi32::CLR_INVALID
+        && gdi_release == 1
+        && gdi_module == gdi32::IMAGE_BASE
+        && gdi_proc == gdi32::IMAGE_BASE + expected_gdi_rva(b"SetPixel")
+        && gdi_proc_same == 1
+        && gdi32::refusals() == EXPECTED_GDI_REFUSALS;
     let ok = startup_ok
+        && gdi_ok
         && realloc_ok
         && heap_ok
         && cursor_ok
@@ -2444,14 +2705,14 @@ pub unsafe fn on_trap() -> ! {
         && tick2 >= tick1
         && exit == Some(EXPECTED_EXIT_CODE)
         && win32_fs::open_count() == 0
-        && win32::module_count() == 3
+        && win32::module_count() == 4
         && win32::refusals() == EXPECTED_REFUSALS;
     // State every check and the raw values behind the ones that are not part of
     // the sentence below (each handle, each close result). A MISMATCH verdict
     // then names its own cause in the transcript instead of asking the next
     // reader to re-derive it from a passing-looking line.
     serial_println!(
-        "  experimental win32-demo self-test checks: console={} hello={} bytes={} empty={} closed={} miss={} errors={} monotonic={} exit={} handles={} refusals={} handle_test={} startup={} bindings={} modules={} ordinals={} forwarders={} dynamic={} files={} heap={} realloc={} cursor={}; handles f1={:#x} f2={:#x} f3={:#x} f4={:#x} f5={:#x} f6={:#x} f7={:#x}; closes {} {} {} {}; reads {}/{}/{}/{}/{}/{}",
+        "  experimental win32-demo self-test checks: console={} hello={} bytes={} empty={} closed={} miss={} errors={} monotonic={} exit={} handles={} refusals={} handle_test={} startup={} bindings={} modules={} ordinals={} forwarders={} dynamic={} files={} heap={} realloc={} cursor={} gdi={}; handles f1={:#x} f2={:#x} f3={:#x} f4={:#x} f5={:#x} f6={:#x} f7={:#x}; closes {} {} {} {}; reads {}/{}/{}/{}/{}/{}",
         console_ok,
         hello_ok,
         bytes_ok,
@@ -2474,6 +2735,7 @@ pub unsafe fn on_trap() -> ! {
         heap_ok,
         realloc_ok,
         cursor_ok,
+        gdi_ok,
         file1,
         file2,
         file3,
@@ -2491,6 +2753,27 @@ pub unsafe fn on_trap() -> ! {
         r4,
         r5,
         r6
+    );
+    serial_println!(
+        "  experimental win32-demo: gdi32 pixel surface -- GetDC(NULL) answered {:#x}; GetPixel(2,2) read the existing framebuffer color {:#x}; SetPixel(2,2,{:#x}) returned {:#x} and GetPixel read {:#x}; the kernel's OWN framebuffer read saw {:#x}; out-of-range GetPixel/SetPixel answered {:#x}/{:#x} (CLR_INVALID); ReleaseDC answered {}; the kernel restored the original pixel ({}) and the GDI gate refused {} invalid request(s) -- OK, a real PE32+ gdi32.dll writes and reads the bound framebuffer from ring 3",
+        gdi_dc,
+        gdi_old,
+        GDI_TEST_COLOR,
+        gdi_set,
+        gdi_get,
+        gdi_pixel_after,
+        gdi_badget,
+        gdi_badset,
+        gdi_release,
+        gdi_restored,
+        gdi32::refusals()
+    );
+    serial_println!(
+        "  experimental win32-demo: gdi32 module row -- GetModuleHandleA(\"gdi32.dll\") answered {:#x} (the loader's pinned base), GetProcAddress(gdi32,\"SetPixel\") answered {:#x} -- the very address the loader bound into the IAT ({}) -- and SetPixel with an unissued HDC was refused by the service with CLR_INVALID ({:#x}) -- OK, the GDI provider is a real module-table row, not an import-only special case",
+        gdi_module,
+        gdi_proc,
+        gdi_proc_same,
+        gdi_baddcset
     );
     serial_println!(
         "  experimental win32-demo: the process heap -- GetProcessHeap answered {:#x}; HeapAlloc(0, 64) and HeapAlloc(HEAP_ZERO_MEMORY, 32) answered {:#x} and {:#x}, both 16-byte aligned inside the region and disjoint ({}), the zeroed block read back zero ({}), and the client WRITING and reading a byte through its own allocation {}; HeapFree answered {} then {}, with ERROR_INVALID_ADDRESS ({}) on the double free; the next 16-byte allocation answered {:#x} -- the freed address, so Free returned memory ({}); a foreign handle answered {:#x} with ERROR_INVALID_HANDLE ({}), HEAP_GENERATE_EXCEPTIONS answered {:#x} with ERROR_INVALID_PARAMETER ({}), a 1 MiB request answered {:#x} with ERROR_NOT_ENOUGH_MEMORY ({}), and a free of an address never issued answered {:#x} with ERROR_INVALID_ADDRESS ({}) -- OK, a real Windows program can allocate and free its own memory through this kernel",
@@ -2636,7 +2919,7 @@ pub unsafe fn on_trap() -> ! {
         file_bad_ret,
         file_bad_err,
         if ok {
-            "OK, a real Windows-format console program started the way a CRT does -- its command line and its own image base, both read from loader state -- then resolved kernel32.dll and a second provider, nyrqis.dll, by name AND by Windows' ordinal form (the second provider's declared OrdinalBase 10 making its exports ordinals 10 and 11, never bare indices), bound GetTickCount through GetProcAddress out of each module's own export directory (every name resolving only in the row that exports it), chased a forwarded export into the module it names (nyrqis.dll's NyrqisTick answering kernel32.dll's real GetTickCount, by name and by ordinal), then LOADED A MODULE AT RUNTIME -- LoadLibraryA mapping nyrqis_dyn.dll out of the read-only volume into a new row, the same forwarder resolving into it (NyrqisDyn answering the dynamic image's own export, which the client called for 42), and FreeLibrary dropping that row so the name and the forwarder failed again -- and called twenty kernel32 exports plus two nyrqis exports through real PE32+ DLLs, which the kernel performed in ring 0 for the kernel32 half against a read-only in-memory volume, explaining every failure through GetLastError -- a real Win32 API surface, not Windows compatibility (no NT syscall layer, no directories or writes, ExitProcess records and returns)"
+            "OK, a real Windows-format console program started the way a CRT does -- its command line and its own image base, both read from loader state -- then resolved kernel32.dll and a second provider, nyrqis.dll, by name AND by Windows' ordinal form (the second provider's declared OrdinalBase 10 making its exports ordinals 10 and 11, never bare indices), bound GetTickCount through GetProcAddress out of each module's own export directory (every name resolving only in the row that exports it), chased a forwarded export into the module it names (nyrqis.dll's NyrqisTick answering kernel32.dll's real GetTickCount, by name and by ordinal), then LOADED A MODULE AT RUNTIME -- LoadLibraryA mapping nyrqis_dyn.dll out of the read-only volume into a new row, the same forwarder resolving into it (NyrqisDyn answering the dynamic image's own export, which the client called for 42), and FreeLibrary dropping that row so the name and the forwarder failed again -- and called twenty-two kernel32 exports, two nyrqis exports and four gdi32 pixel exports through real PE32+ DLLs, which the kernel performed in ring 0 for the kernel32 and GDI halves against a read-only in-memory volume and the bound framebuffer, explaining every failure through GetLastError -- a real Win32 API surface, not Windows compatibility (no NT syscall layer, no directories or writes, ExitProcess records and returns)"
         } else {
             "MISMATCH"
         }

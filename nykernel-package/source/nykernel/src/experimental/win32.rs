@@ -23,7 +23,9 @@
 //! loader recorded for a row so a handle can be traced back to a file. It is
 //! **not** Windows
 //! compatibility: there is no NT system-call layer under it, no object
-//! manager, no user32/gdi32, and nothing here runs Microsoft's code. What it
+//! manager, no user32 or general display-list GDI (the separate
+//! [`crate::experimental::gdi32`] module owns the four-function pixel
+//! surface), and nothing here runs Microsoft's code. What it
 //! does prove is the mechanism every later function needs, end to end: a real
 //! Windows-format client's import resolves to a ring-3-callable stub; the call
 //! crosses into ring 0 carrying Microsoft's own argument convention; the
@@ -224,8 +226,8 @@
 //! Windows unload has happened.
 //!
 //! What the table deliberately does not do: it holds [`MAX_MODULES`] rows --
-//! this process's own image, the two link-time providers, and ONE runtime
-//! module. A registration with no row left is a typed refusal
+//! this process's own image, the three link-time providers (kernel32, nyrqis,
+//! and gdi32), and ONE runtime module. A registration with no row left is a typed refusal
 //! ([`Win32Error::ModuleTableFull`]), not a silent overflow: a bigger table
 //! would be a claim about a loader this kernel does not have yet, and the boot
 //! proves the cap is reachable only while the dynamic row is live.
@@ -475,27 +477,29 @@ pub const MAX_MODULE_NAME: usize = 63;
 /// are ones it derived from that volume or installed itself.
 pub const MAX_MODULE_PATH: usize = win32_fs::MAX_PATH;
 
-/// How many modules the table holds: this process's own image, the TWO
-/// providers the loader registers before ring 3, and ONE module a program may
-/// load at runtime. Stated as a cap rather than "as many as asked" because a
-/// fixed static table has to be sized, and a FULL table is a typed refusal
-/// ([`Win32Error::ModuleTableFull`]) rather than an overflow -- growing past
-/// this is a claim about a loader (search paths, dependency walking, unloading)
-/// that this kernel does not have yet.
+/// How many modules the table holds: this process's own image, the THREE
+/// providers the loader registers before ring 3 (kernel32, nyrqis, gdi32), and
+/// ONE module a program may load at runtime. Stated as a cap rather than "as
+/// many as asked" because a fixed static table has to be sized, and a FULL
+/// table is a typed refusal ([`Win32Error::ModuleTableFull`]) rather than an
+/// overflow -- growing past this is a claim about a loader (search paths,
+/// dependency walking, unloading) that this kernel does not have yet.
 ///
-/// # Why the cap is four
+/// # Why the cap is five
 ///
 /// Three is the smallest table in which "this name is in THAT module and not
 /// in this one" is testable (the client image occupies a row of its own so
 /// `GetProcAddress` against it is `ERROR_PROC_NOT_FOUND`, not
-/// `ERROR_MOD_NOT_FOUND`; the two providers make the rows per-module). The
-/// fourth is `LoadLibraryA`'s: without a spare row the surface could only
-/// refuse a runtime load, and "the module table grows at runtime" would be a
-/// sentence rather than a boot fact. One spare row is enough for that claim
-/// and is deliberately not "a few": this table should be exactly as big as
-/// the loader's ability to fill it, and the loader can map one image on
-/// request.
-pub const MAX_MODULES: usize = 4;
+/// `ERROR_MOD_NOT_FOUND`; two providers make the rows per-module). The fourth
+/// row is gdi32.dll, which the client imports: a loaded provider that is not in
+/// the table cannot answer `GetModuleHandleA` or `GetProcAddress`, which is not
+/// how Windows reports a loaded module. The fifth is `LoadLibraryA`'s: without
+/// a spare row the surface could only refuse a runtime load, and "the module
+/// table grows at runtime" would be a sentence rather than a boot fact. One
+/// spare row is enough for that claim and is deliberately not "a few": this
+/// table should be exactly as big as the loader's ability to fill it, and the
+/// loader can map one image on request.
+pub const MAX_MODULES: usize = 5;
 
 /// `GetProcAddress`'s documented ordinal form is `(LPCSTR)(ULONG_PTR)ordinal`,
 /// so an argument whose high word is zero names a number rather than a string.
@@ -2203,6 +2207,11 @@ unsafe fn call(index: u64, args: [u64; 5], rip: u64) -> Result<u64, Win32Error> 
 /// # Safety
 /// Called from the installed IDT entry.
 pub unsafe fn service(frame: &InterruptStackFrame) {
+    // GDI traps share this gate but carry their own call block and RIP window.
+    if crate::experimental::gdi32::owns_caller(frame.instruction_pointer.as_u64()) {
+        crate::experimental::gdi32::service(frame);
+        return;
+    }
     let block = IMAGE_BASE + BLOCK_RVA;
     if core::ptr::read_volatile(block as *const u64) != BLOCK_MAGIC {
         REFUSALS.fetch_add(1, Ordering::Relaxed);

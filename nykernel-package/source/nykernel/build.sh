@@ -252,8 +252,12 @@ ld -m i386pep --shared --enable-auto-import --image-base=0x190100000000 -o userp
 # second provider, the same non-overlap rule the other two images follow.
 as --64 userprog/prog_win32_nyrqis_dyn.s -o userprog/prog_win32_nyrqis_dyn.o
 ld -m i386pep --shared --enable-auto-import --image-base=0x190200000000 -o userprog/nyrqis_dyn.dll userprog/prog_win32_nyrqis_dyn.o userprog/nyrqis_dyn.def
+# The GDI provider: a real PE32+ DLL with four trap-stub exports into the
+# kernel's pixel surface. Its own ImageBase, one gigabyte past nyrqis_dyn's.
+as --64 userprog/prog_win32_gdi32.s -o userprog/prog_win32_gdi32.o
+ld -m i386pep --shared --enable-auto-import --image-base=0x190300000000 -o userprog/gdi32.dll userprog/prog_win32_gdi32.o
 as --64 userprog/prog_win32_app.s -o userprog/prog_win32_app.o
-ld -m i386pep --subsystem console -e _start --image-base=0x1A0000000000 -o userprog/win32_console.exe userprog/prog_win32_app.o userprog/kernel32.dll
+ld -m i386pep --subsystem console -e _start --image-base=0x1A0000000000 -o userprog/win32_console.exe userprog/prog_win32_app.o userprog/kernel32.dll userprog/gdi32.dll
 # The IAT is written at load time, so `.idata` must DECLARE writable. ld 2.45
 # stopped emitting that flag (2.42 did), and the loader's rule is to refuse an
 # undeclared write rather than grant one -- so the artifact is corrected here,
@@ -269,6 +273,8 @@ _win32_nyr=$(objdump -h userprog/nyrqis.dll | awk '$2==".text"{print $4" "$3}')
 _win32_nyr_ordbase=$(objdump -p userprog/nyrqis.dll | awk '/Export Address Table -- Ordinal Base/{print $NF}')
 _win32_nyr_fwd=$(objdump -p userprog/nyrqis.dll | awk '/Forwarder RVA/{print $NF}' | sort | tr '\n' ' ')
 _win32_dyn=$(objdump -h userprog/nyrqis_dyn.dll | awk '$2==".text"{print $4" "$3}')
+_win32_gdi_text=$(objdump -h userprog/gdi32.dll | awk '$2==".text"{print $4" "$3}')
+_win32_gdi_data=$(objdump -h userprog/gdi32.dll | awk '$2==".data"{print $4" "$3}')
 _win32_appbase=$(objdump -p userprog/win32_console.exe | awk '/ImageBase/{print $2}')
 _win32_appsize=$(objdump -p userprog/win32_console.exe | awk '/SizeOfImage/{print $2}')
 # `.text` ends at the last export's `ret` padded to 16 bytes: the Linux GNU ld
@@ -304,6 +310,15 @@ fi
 if [[ "$_win32_nyr" != "0000190100001000 00000030" && \
       "$_win32_nyr" != "0000190100001000 00000010" ]]; then
     echo "FAIL: nyrqis.dll .text drifted ($_win32_nyr); update experimental::win32's SECOND_IMAGE_BASE and win32_demo's export pins" >&2; exit 1
+fi
+# The GDI provider's pinned .text/.data windows: the service gate accepts a
+# trap from inside this .text, and the boot checks the block magic at +0x2000.
+if [[ "$_win32_gdi_text" != "0000190300001000 000000a0" && \
+      "$_win32_gdi_text" != "0000190300001000 000000a8" ]]; then
+    echo "FAIL: gdi32.dll .text drifted ($_win32_gdi_text); update experimental::gdi32's TEXT_RVA/TEXT_SIZE pins" >&2; exit 1
+fi
+if [[ "$_win32_gdi_data" != "0000190300002000 00000040" ]]; then
+    echo "FAIL: gdi32.dll .data drifted ($_win32_gdi_data); update experimental::gdi32's BLOCK_RVA pin" >&2; exit 1
 fi
 # The declared ordinal base is a pin too: the boot's ordinal proof is only
 # discriminating while this provider's exports are ordinals 10/11 rather than

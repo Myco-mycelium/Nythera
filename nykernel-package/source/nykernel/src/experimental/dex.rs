@@ -3106,14 +3106,21 @@ fn decode_instruction(
                 2,
             )
         }
-        Format::F22b => (
-            Instruction::Literal {
-                opcode,
-                registers: Vec::from([a4, b4]),
-                literal: (word(pc + 1)? >> 8) as i8 as i64,
-            },
-            2,
-        ),
+        Format::F22b => {
+            // `AA|op CC|BB`: the destination is the full high byte, the source
+            // register is the low nibble of the second unit, and the literal is
+            // that unit's high byte. Reading B from the first unit's top nibble
+            // would fold the destination's top nibble into the source register.
+            let second = word(pc + 1)?;
+            (
+                Instruction::Literal {
+                    opcode,
+                    registers: Vec::from([high, second & 0xf]),
+                    literal: (second >> 8) as i8 as i64,
+                },
+                2,
+            )
+        }
         Format::F22t => (
             Instruction::Branch {
                 opcode,

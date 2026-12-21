@@ -1014,6 +1014,13 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     let dex_ok = experimental::dex_demo::run();
     assert!(dex_ok, "DEX parsing proof failed -- either the valid file didn't parse, or a corrupted one wasn't rejected");
 
+    // ---- experimental: Dalvik bytecode interpreter core ----
+    // Executes the real d8-compiled Beacon class in-process. Scope is the
+    // stated subset in experimental::dalvik; there is no Android framework,
+    // JNI, APK loader, ART, threads, arrays or exception dispatch yet.
+    let dalvik_ok = experimental::dalvik_demo::run();
+    assert!(dalvik_ok, "Dalvik interpreter self-test failed");
+
     // ---- experimental: address-space teardown proof ----
     // NOT NPS-002/NPS-003 conformance -- see crate::experimental's doc
     // comment. Every other demo mem::forgets its address spaces --
