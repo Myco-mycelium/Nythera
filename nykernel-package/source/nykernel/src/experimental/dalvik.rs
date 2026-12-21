@@ -34,6 +34,13 @@
 //!   `NullPointerException`, `NegativeArraySizeException`) match a catch whose
 //!   type descriptor is exactly that class name; a catch-all takes the rest;
 //!   an unmatched exception propagates out of the frame as `Thrown`;
+//! - execute `const-class`, `check-cast`, and `instance-of`: a class literal
+//!   is a real heap handle that is an instance of `java.lang.Class`, and a
+//!   type test walks the class's superclass chain and implemented interfaces.
+//!   Arrays match their exact descriptor and `java.lang.Object`; strings match
+//!   `java.lang.String` and `java.lang.Object`. A failed `check-cast` raises
+//!   `ClassCastException` (caught like any other runtime fault); null passes
+//!   any cast and is never an instance.
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
@@ -102,6 +109,8 @@ pub enum DalvikError {
     /// A `throw` instruction threw this heap handle. The method's try items
     /// may catch it; if none matches, the error leaves the frame.
     Thrown(u64),
+    /// `check-cast` found an object that is not assignable to the target type.
+    ClassCast,
 }
 
 #[derive(Debug)]
@@ -114,6 +123,10 @@ struct Object {
     string_index: Option<u32>,
     /// Set only for an array handle: one slot per element.
     array: Option<Vec<u64>>,
+    /// Set only for an array handle: its array type index in `type_ids`.
+    array_type: Option<u32>,
+    /// Set only for a `const-class` handle: the type index it names.
+    class_object: Option<u32>,
 }
 
 /// A Dalvik execution context for one DEX file.
@@ -130,6 +143,8 @@ pub struct Vm<'a> {
     /// 0 = not initialized, 1 = initializing, 2 = initialized.
     class_state: Vec<u8>,
     string_handles: Vec<Option<u64>>,
+    /// One cached class-literal handle per `type_ids` entry.
+    class_handles: Vec<Option<u64>>,
     pending_result: Option<u64>,
 }
 
@@ -146,6 +161,7 @@ impl<'a> Vm<'a> {
             statics: vec![0; info.field_ids_count as usize],
             class_state: vec![0; info.class_defs_count as usize],
             string_handles: vec![None; info.string_ids_count as usize],
+            class_handles: vec![None; info.type_ids_count as usize],
             pending_result: None,
         })
     }
@@ -236,6 +252,8 @@ impl<'a> Vm<'a> {
             fields: vec![0; self.field_count as usize],
             string_index: None,
             array: None,
+            array_type: None,
+            class_object: None,
         });
         self.heap.len() as u64
     }
@@ -246,22 +264,57 @@ impl<'a> Vm<'a> {
             fields: Vec::new(),
             string_index: Some(string_index),
             array: None,
+            array_type: None,
+            class_object: None,
         });
         self.heap.len() as u64
     }
 
-    fn allocate_array(&mut self, length: usize) -> u64 {
-        self.allocate_array_with(vec![0; length])
+    fn allocate_array(&mut self, length: usize, array_type: u32) -> u64 {
+        self.allocate_array_with(vec![0; length], array_type)
     }
 
-    fn allocate_array_with(&mut self, data: Vec<u64>) -> u64 {
+    fn allocate_array_with(&mut self, data: Vec<u64>, array_type: u32) -> u64 {
         self.heap.push(Object {
             class_def: NO_TYPE,
             fields: Vec::new(),
             string_index: None,
             array: Some(data),
+            array_type: Some(array_type),
+            class_object: None,
         });
         self.heap.len() as u64
+    }
+
+    fn allocate_class_object(&mut self, type_index: u32) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            array: None,
+            array_type: None,
+            class_object: Some(type_index),
+        });
+        self.heap.len() as u64
+    }
+
+    /// Returns the one class-literal handle for `type_index`, allocating it on
+    /// first use so two `const-class` instructions on the same type compare
+    /// equal, as they do in Dalvik.
+    fn class_object_handle(&mut self, type_index: u32) -> Option<u64> {
+        if let Some(handle) = self
+            .class_handles
+            .get(type_index as usize)
+            .copied()
+            .flatten()
+        {
+            return Some(handle);
+        }
+        let handle = self.allocate_class_object(type_index);
+        if let Some(slot) = self.class_handles.get_mut(type_index as usize) {
+            *slot = Some(handle);
+        }
+        Some(handle)
     }
 
     fn array(&self, handle: u64) -> Result<&Vec<u64>, DalvikError> {
@@ -703,7 +756,7 @@ impl<'a> Vm<'a> {
                             if !descriptor.starts_with(b"[") || descriptor.len() < 2 {
                                 return Err(DalvikError::BadArrayType);
                             }
-                            regs[a] = self.allocate_array(length);
+                            regs[a] = self.allocate_array(length, *index);
                         }
                         0x52..=0x5f => {
                             let object = registers[1] as usize;
@@ -744,10 +797,33 @@ impl<'a> Vm<'a> {
                                 self.statics[field] = regs[a];
                             }
                         }
-                        0x1c | 0x1f => {
-                            // const-class / check-cast: the core has no class
-                            // objects and no checked-cast hierarchy yet.
-                            return Err(DalvikError::UnsupportedOpcode(*opcode));
+                        0x1c => {
+                            // const-class vAA, type@BBBB: check that the type
+                            // index resolves, then make a class-literal handle.
+                            dex::type_descriptor(self.data, *index)
+                                .map_err(|_| DalvikError::BadDex)?;
+                            regs[a] = self
+                                .class_object_handle(*index)
+                                .ok_or(DalvikError::BadDex)?;
+                        }
+                        0x1f => {
+                            // check-cast vAA, type@BBBB: null passes any cast; a
+                            // non-null value must be assignable to the target.
+                            let value = *regs.get(a).ok_or(DalvikError::BadCode)?;
+                            if value != 0 && !self.value_is_instance(value, *index)? {
+                                return Err(DalvikError::ClassCast);
+                            }
+                        }
+                        0x20 => {
+                            // instance-of vA, vB, type@CCCC: null is never an
+                            // instance; otherwise test assignability.
+                            let b = registers[1] as usize;
+                            let value = *regs.get(b).ok_or(DalvikError::BadCode)?;
+                            regs[a] = if self.value_is_instance(value, *index)? {
+                                1
+                            } else {
+                                0
+                            };
                         }
                         other => return Err(DalvikError::UnsupportedOpcode(other)),
                     }
@@ -922,7 +998,7 @@ impl<'a> Vm<'a> {
                         data.push(normalized);
                         word += if wide { 2 } else { 1 };
                     }
-                    let handle = self.allocate_array_with(data);
+                    let handle = self.allocate_array_with(data, *array_type);
                     self.pending_result = Some(handle);
                 }
                 Instruction::InvokeCustom { opcode, .. } => {
@@ -1002,8 +1078,9 @@ impl<'a> Vm<'a> {
         covered.handler.catch_all
     }
 
-    /// True when `class_def`'s descriptor, or the descriptor of a superclass
-    /// defined in this file, equals `descriptor`.
+    /// True when the descriptor of `class_def`, one of its superclasses
+    /// defined in this file, or one of their interfaces or super-interfaces
+    /// equals `descriptor`.
     fn class_chain_matches(&self, class_def: u32, descriptor: &[u8]) -> bool {
         let mut current = Some(class_def);
         for _ in 0..64 {
@@ -1018,11 +1095,80 @@ impl<'a> Vm<'a> {
                 Ok(item) => item,
                 Err(_) => return false,
             };
+            if self.interfaces_match(item.interfaces_off, descriptor, 0) {
+                return true;
+            }
             current = item
                 .superclass_idx
                 .and_then(|super_idx| self.class_def_index_for_type(super_idx));
         }
         false
+    }
+
+    /// True when one of the interfaces in `interfaces_off`, or one of their
+    /// super-interfaces, has `descriptor`.
+    fn interfaces_match(&self, interfaces_off: u32, descriptor: &[u8], depth: u32) -> bool {
+        if interfaces_off == 0 || depth > 32 {
+            return false;
+        }
+        let interfaces = match dex::type_list(self.data, interfaces_off) {
+            Ok(list) => list,
+            Err(_) => return false,
+        };
+        for interface_idx in interfaces {
+            let iface_desc = match dex::type_descriptor(self.data, interface_idx) {
+                Ok(desc) => desc,
+                Err(_) => continue,
+            };
+            if iface_desc == descriptor {
+                return true;
+            }
+            if let Some(iface_def) = self.class_def_index_for_type(interface_idx) {
+                if let Ok(item) = dex::class_def(self.data, iface_def) {
+                    if self.interfaces_match(item.interfaces_off, descriptor, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// True when the heap value `handle` is an instance of the type named by
+    /// `target_idx`. Zero (null) is never an instance. A value outside the
+    /// heap is a bad code reference, not an instance.
+    fn value_is_instance(&self, handle: u64, target_idx: u32) -> Result<bool, DalvikError> {
+        if handle == 0 {
+            return Ok(false);
+        }
+        let target = dex::type_descriptor(self.data, target_idx).map_err(|_| DalvikError::BadDex)?;
+        let object = self
+            .heap
+            .get(handle as usize - 1)
+            .ok_or(DalvikError::BadCode)?;
+        if object.class_object.is_some() {
+            return Ok(target == b"Ljava/lang/Class;" || target == b"Ljava/lang/Object;");
+        }
+        if let Some(array_type) = object.array_type {
+            if target == b"Ljava/lang/Object;" {
+                return Ok(true);
+            }
+            if !target.starts_with(b"[") {
+                return Ok(false);
+            }
+            let source = dex::type_descriptor(self.data, array_type).map_err(|_| DalvikError::BadDex)?;
+            return Ok(source == target);
+        }
+        if object.string_index.is_some() {
+            return Ok(target == b"Ljava/lang/String;" || target == b"Ljava/lang/Object;");
+        }
+        if object.class_def == NO_TYPE {
+            return Err(DalvikError::BadCode);
+        }
+        if target == b"Ljava/lang/Object;" {
+            return Ok(true);
+        }
+        Ok(self.class_chain_matches(object.class_def, target))
     }
 
     fn object_mut(&mut self, handle: u64) -> Result<&mut Object, DalvikError> {
@@ -1327,8 +1473,9 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             Some(b"Ljava/lang/ArrayIndexOutOfBoundsException;")
         }
         DalvikError::NullReference => Some(b"Ljava/lang/NullPointerException;"),
-        DalvikError::NegativeArrayLength => Some(b"Ljava/lang/NegativeArraySizeException;"),
-        _ => None,
+                    DalvikError::NegativeArrayLength => Some(b"Ljava/lang/NegativeArraySizeException;"),
+            DalvikError::ClassCast => Some(b"Ljava/lang/ClassCastException;"),
+            _ => None,
     }
 }
 

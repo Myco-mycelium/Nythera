@@ -9890,3 +9890,27 @@ implements `SubGreeter` only) returns 7 through the super-interface, and
 `Greeter.greet()` on `Child` returns 7 through its superclass `Parent`'s
 interface list. Calling the unimplemented abstract declaration returns
 `MethodHasNoCode`. JNI and the Android framework remain unsupported.
+
+### Dalvik type checks (2026-12-21)
+
+The Dalvik core now executes `const-class`, `check-cast` and `instance-of`.
+A class literal is a real heap handle cached per `type_ids` entry, so two
+`const-class` instructions for the same type return the same handle and that
+handle is an instance of `java.lang.Class` and `java.lang.Object`. `instance-of`
+and `check-cast` walk the value's class chain, implemented interfaces and
+super-interfaces; throw-type matching for a thrown object now also follows
+those interfaces. Arrays match their exact array descriptor and
+`java.lang.Object`; strings match `java.lang.String` and `java.lang.Object`.
+A `check-cast` passes null, and raises `ClassCastException` (mapped to
+`Ljava/lang/ClassCastException;`) on a mismatch, so a try item can catch it.
+
+`userprog/classes_type.dex` (built by `tools/make_type_fixture.py`) proves on
+every boot: `Dog` cast as `Animal` passes (1), null cast as `Dog` passes (2),
+`Dog` cast as `Cat` returns `ClassCast`, a caught bad cast returns 7, `Dog`
+`instance-of` `Animal` is 1, `Dog` `instance-of` `Speaker` through `Talker` is
+1, `Dog` `instance-of` `Cat` is 0, null `instance-of` `Dog` is 0, a
+`const-class` value is an instance of `Class` and `Object`, two `const-class`
+handles for `Dog` compare equal, `"hi"` is an instance of `String` but not
+`Animal`, and `int[]` is an instance of `[I` and `Object` but not `[J`.
+Array covariance, external class hierarchies, JNI and the Android framework
+remain unsupported.

@@ -26,6 +26,7 @@ static FLOW_DEX: &[u8] = include_bytes!("../../userprog/classes_flow.dex");
 static THROW_DEX: &[u8] = include_bytes!("../../userprog/classes_throw.dex");
 static SUPER_DEX: &[u8] = include_bytes!("../../userprog/classes_super.dex");
 static INTERFACE_DEX: &[u8] = include_bytes!("../../userprog/classes_interface.dex");
+static TYPE_DEX: &[u8] = include_bytes!("../../userprog/classes_type.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -606,6 +607,70 @@ fn run_interface() -> bool {
     ok
 }
 
+fn run_type() -> bool {
+    let mut vm = match Vm::new(TYPE_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_type.dex: {:?}", error);
+            return false;
+        }
+    };
+    let class = b"Lnyrqis/apk/TypeFlow;";
+    let cast_ok = vm.invoke_static(class, b"castOk", &[]);
+    let cast_null = vm.invoke_static(class, b"castNull", &[]);
+    let cast_bad = vm.invoke_static(class, b"castBad", &[]);
+    let cast_catch = vm.invoke_static(class, b"castCatch", &[]);
+    let is_animal = vm.invoke_static(class, b"isAnimal", &[]);
+    let is_interface = vm.invoke_static(class, b"isInterface", &[]);
+    let is_not_cat = vm.invoke_static(class, b"isNotCat", &[]);
+    let null_instance = vm.invoke_static(class, b"nullInstance", &[]);
+    let class_is_class = vm.invoke_static(class, b"classLiteralIsClass", &[]);
+    let class_is_object = vm.invoke_static(class, b"classLiteralIsObject", &[]);
+    let class_identity = vm.invoke_static(class, b"classIdentity", &[]);
+    let string_is_string = vm.invoke_static(class, b"stringIsString", &[]);
+    let string_is_animal = vm.invoke_static(class, b"stringIsAnimal", &[]);
+    let array_is_int = vm.invoke_static(class, b"arrayIsIntArray", &[]);
+    let array_is_not_long = vm.invoke_static(class, b"arrayIsNotLongArray", &[]);
+    let array_is_object = vm.invoke_static(class, b"arrayIsObject", &[]);
+    let ok = cast_ok == Ok(1)
+        && cast_null == Ok(2)
+        && cast_bad == Err(DalvikError::ClassCast)
+        && cast_catch == Ok(7)
+        && is_animal == Ok(1)
+        && is_interface == Ok(1)
+        && is_not_cat == Ok(0)
+        && null_instance == Ok(0)
+        && class_is_class == Ok(1)
+        && class_is_object == Ok(1)
+        && class_identity == Ok(1)
+        && string_is_string == Ok(1)
+        && string_is_animal == Ok(0)
+        && array_is_int == Ok(1)
+        && array_is_not_long == Ok(0)
+        && array_is_object == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik type checks -- cast Dog as Animal {} (expect 1), cast null {} (expect 2), bad cast {} (expect ClassCast), caught bad cast {} (expect 7), Dog instanceof Animal {} (expect 1), Dog instanceof Speaker through Talker {} (expect 1), Dog instanceof Cat {} (expect 0), null instanceof Dog {} (expect 0), const-class instanceof Class {} (expect 1), const-class instanceof Object {} (expect 1), const-class identity {} (expect 1), String instanceof String {} (expect 1), String instanceof Animal {} (expect 0), int[] instanceof int[] {} (expect 1), int[] instanceof long[] {} (expect 0), int[] instanceof Object {} (expect 1) -- {}",
+        verdict(cast_ok == Ok(1)),
+        verdict(cast_null == Ok(2)),
+        verdict(cast_bad == Err(DalvikError::ClassCast)),
+        verdict(cast_catch == Ok(7)),
+        verdict(is_animal == Ok(1)),
+        verdict(is_interface == Ok(1)),
+        verdict(is_not_cat == Ok(0)),
+        verdict(null_instance == Ok(0)),
+        verdict(class_is_class == Ok(1)),
+        verdict(class_is_object == Ok(1)),
+        verdict(class_identity == Ok(1)),
+        verdict(string_is_string == Ok(1)),
+        verdict(string_is_animal == Ok(0)),
+        verdict(array_is_int == Ok(1)),
+        verdict(array_is_not_long == Ok(0)),
+        verdict(array_is_object == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
@@ -615,6 +680,7 @@ pub fn run() -> bool {
     let throw_ok = run_throw();
     let super_ok = run_super();
     let interface_ok = run_interface();
+    let type_ok = run_type();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
@@ -626,11 +692,12 @@ pub fn run() -> bool {
         && throw_ok
         && super_ok
         && interface_ok
+        && type_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -639,6 +706,7 @@ pub fn run() -> bool {
         verdict(throw_ok),
         verdict(super_ok),
         verdict(interface_ok),
+        verdict(type_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),
