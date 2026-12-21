@@ -1,0 +1,403 @@
+//! APK boot proof: a real APK archive is opened, decompressed, its binary
+//! manifest parsed, and the DEX inside executed by the Dalvik core.
+//!
+//! The fixture `userprog/hello.apk` is built by `tools/make_apk_fixture.py`.
+//! It is a real ZIP archive with two DEFLATE-compressed entries
+//! (`AndroidManifest.xml`, `classes.dex`) and one stored entry
+//! (`META-INF/MANIFEST.MF`). The manifest is compiled binary XML with a
+//! UTF-8 string pool; the DEX calls two framework methods through the
+//! Dalvik core's native bridge (`Log.d` and `String.length`).
+//!
+//! Every negative control below runs on every boot on a copy of the real
+//! fixture, and each expects a specific typed refusal.
+
+use alloc::vec::Vec;
+
+use crate::experimental::apk::{self, Apk, ApkError, Archive};
+use crate::experimental::dalvik::{DalvikError, Vm};
+use crate::experimental::dex;
+use crate::serial_println;
+
+static APK: &[u8] = include_bytes!("../../userprog/hello.apk");
+static APK_DEX: &[u8] = include_bytes!("../../userprog/classes_apk.dex");
+static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
+
+const EOCD_OFF: usize = 970;
+// AndroidManifest.xml: local header 0, data 49..265.
+// classes.dex: local header 265, method field 273, name 295..306, data 306..689.
+// META-INF/MANIFEST.MF: local header 689, stored data 739..782.
+// Central directory: entry 0 at 782, entry 1 at 847, entry 2 at 904.
+const DEX_CENTRAL: usize = 847;
+const DEX_FLAGS_OFF: usize = DEX_CENTRAL + 8;
+const DEX_METHOD_OFF: usize = DEX_CENTRAL + 10;
+const DEX_CRC_OFF: usize = DEX_CENTRAL + 16;
+const DEX_UNCOMP_OFF: usize = DEX_CENTRAL + 24;
+const DEX_NAME_CENTRAL: usize = DEX_CENTRAL + 46;
+const META_CENTRAL: usize = 904;
+const META_CRC_OFF: usize = META_CENTRAL + 16;
+const DEX_LOCAL: usize = 265;
+const DEX_LOCAL_METHOD_OFF: usize = DEX_LOCAL + 8;
+const DEX_LOCAL_NAME: usize = DEX_LOCAL + 30;
+const DEX_DATA_OFF: usize = 306;
+
+// EOCD fields: disk 974, cd_disk 976, entries-on-disk 978, total 980,
+// cd_size 982, cd_offset 986.
+const EOCD_DISK_OFF: usize = EOCD_OFF + 4;
+const EOCD_TOTAL_OFF: usize = EOCD_OFF + 10;
+const EOCD_CD_OFF_OFF: usize = EOCD_OFF + 16;
+
+// RFC 1951 fixed-Huffman raw DEFLATE stream for
+// "fixed huffman probe 0123456789" (zlib, wbits=-15, Z_FIXED).
+const FIXED_PROBE_PLAIN: &[u8] = b"fixed huffman probe 0123456789";
+const FIXED_PROBE_DEFLATE: &[u8] = &[
+    0x4b, 0xcb, 0xac, 0x48, 0x4d, 0x51, 0xc8, 0x28, 0x4d, 0x4b, 0xcb, 0x4d, 0xcc, 0x53, 0x28,
+    0x28, 0xca, 0x4f, 0x4a, 0x55, 0x30, 0x30, 0x34, 0x32, 0x36, 0x31, 0x35, 0x33, 0xb7, 0xb0,
+    0x04, 0x00,
+];
+
+fn verdict(ok: bool) -> &'static str {
+    if ok {
+        "PASS"
+    } else {
+        "FAILED"
+    }
+}
+
+fn patched(source: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut out = source.to_vec();
+    out[at..at + bytes.len()].copy_from_slice(bytes);
+    out
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len()).find(|&at| haystack.get(at..at + needle.len()) == Some(needle))
+}
+
+fn run_container() -> bool {
+    let archive = match Archive::new(APK) {
+        Ok(archive) => archive,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to open hello.apk: {:?}", error);
+            return false;
+        }
+    };
+    let entries = archive.entries();
+    let names_ok = entries.len() == 3
+        && entries[0].name == b"AndroidManifest.xml"
+        && entries[1].name == b"classes.dex"
+        && entries[2].name == b"META-INF/MANIFEST.MF";
+    let methods_ok = entries[0].method == 8
+        && entries[0].compressed_size == 216
+        && entries[0].uncompressed_size == 344
+        && entries[1].method == 8
+        && entries[1].compressed_size == 383
+        && entries[1].uncompressed_size == 668
+        && entries[2].method == 0
+        && entries[2].compressed_size == 43;
+    let dex_bytes = match archive.extract(b"classes.dex") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to extract classes.dex: {:?}", error);
+            return false;
+        }
+    };
+    let dex_ok = dex_bytes == APK_DEX && dex::verify(&dex_bytes).is_ok();
+    let manifest_bytes = match archive.extract(b"AndroidManifest.xml") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to extract AndroidManifest.xml: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let manifest_ok = match apk::parse_manifest(&manifest_bytes) {
+        Ok(manifest) => {
+            manifest.element == b"manifest" && manifest.package == b"dev.nyrqis.hello"
+        }
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to parse AndroidManifest.xml: {:?}",
+                error
+            );
+            false
+        }
+    };
+    let stored_ok = archive.extract(b"META-INF/MANIFEST.MF").as_deref()
+        == Ok(b"Manifest-Version: 1.0\r\nCreated-By: nyrqis\r\n".as_slice());
+    let missing_ok = archive.extract(b"not-there").err() == Some(ApkError::MissingEntry);
+    let apk_helper_ok = match Apk::new(APK) {
+        Ok(apk) => {
+            apk.primary_dex().as_deref() == Ok(APK_DEX)
+                && matches!(apk.manifest(), Ok(manifest) if manifest.package == b"dev.nyrqis.hello")
+        }
+        Err(_) => false,
+    };
+    entries.len() == 3
+        && names_ok
+        && methods_ok
+        && dex_ok
+        && manifest_ok
+        && stored_ok
+        && missing_ok
+        && apk_helper_ok
+}
+
+fn run_dalvik_from_apk() -> bool {
+    let apk = match Apk::new(APK) {
+        Ok(apk) => apk,
+        Err(_) => return false,
+    };
+    let dex_bytes = match apk.primary_dex() {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    if dex_bytes != APK_DEX {
+        return false;
+    }
+    let mut vm = match Vm::new(&dex_bytes) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load DEX VM: {:?}", error);
+            return false;
+        }
+    };
+    let run_result = vm.invoke_static(b"Lnyrqis/apk/Hello;", b"run", &[]);
+    let len_result = vm.invoke_static(b"Lnyrqis/apk/Hello;", b"len", &[]);
+    let bad_args = vm.invoke_static(b"Lnyrqis/apk/Hello;", b"run", &[1])
+        == Err(DalvikError::BadArguments);
+    let missing_method = vm.invoke_static(b"Lnyrqis/apk/Hello;", b"nope", &[])
+        == Err(DalvikError::MethodNotFound);
+    let ok = run_result == Ok(42) && len_result == Ok(3) && bad_args && missing_method;
+    serial_println!(
+        "  experimental apk-demo: DEX from the APK -- run()={:?} (expect 42: Log.d returned 14, +28), len()={:?} (expect 3), wrong arity refused {}, missing method refused {} -- {}",
+        run_result,
+        len_result,
+        verdict(bad_args),
+        verdict(missing_method),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_third_party_dex() -> bool {
+    let mut vm = match Vm::new(D8_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_d8.dex: {:?}", error);
+            return false;
+        }
+    };
+    let object = match vm.new_instance(b"Ldev/nyrqis/probe/Beacon;") {
+        Ok(object) => object,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED new_instance Beacon: {:?}", error);
+            return false;
+        }
+    };
+    let stamp: u64 = 0x1122_3344_5566_7788;
+    let ctor = vm.invoke_instance(object, b"<init>", &[stamp]);
+    let first = vm.invoke_instance(object, b"advance", &[5]);
+    let second = vm.invoke_instance(object, b"advance", &[2]);
+    let got_stamp = vm.invoke_instance(object, b"stamp", &[]);
+    let label_handle = vm.static_field(b"Ldev/nyrqis/probe/Beacon;", b"label");
+    let label_ok = matches!(label_handle, Ok(handle) if vm.string_bytes(handle) == Some(b"beacon"));
+    let ok = ctor == Ok(0)
+        && first == Ok(20)
+        && second == Ok(22)
+        && got_stamp == Ok(stamp)
+        && label_ok;
+    serial_println!(
+        "  experimental apk-demo: third-party DEX execution -- d8-compiled Beacon: <init>(stamp)={:?}, advance(5)={:?} (expect 20), advance(2)={:?} (expect 22), stamp()={:#x}, static label={} -- {}",
+        ctor,
+        first,
+        second,
+        got_stamp.unwrap_or(0),
+        if label_ok { "beacon" } else { "MISMATCH" },
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_inflate_vectors() -> bool {
+    let fixed_ok = apk::inflate(FIXED_PROBE_DEFLATE, FIXED_PROBE_PLAIN.len())
+        .as_deref()
+        == Ok(FIXED_PROBE_PLAIN);
+    // A hand-built stored block: BFINAL=1, BTYPE=00, LEN=3, NLEN=~3, "abc".
+    let stored = [0x01u8, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c'];
+    let stored_ok = apk::inflate(&stored, 3).as_deref() == Ok(b"abc".as_slice());
+    let stored_limit_ok = apk::inflate(&stored, 2).err()
+        == Some(ApkError::BadDeflate("output exceeds declared size"));
+    let bad_nlen = [0x01u8, 0x03, 0x00, 0x00, 0x00, b'a', b'b', b'c'];
+    let bad_nlen_ok = apk::inflate(&bad_nlen, 3).err()
+        == Some(ApkError::BadDeflate("stored length check failed"));
+    let reserved = [0x07u8, 0, 0, 0, 0, 0, 0, 0];
+    let reserved_ok = apk::inflate(&reserved, 8).err()
+        == Some(ApkError::BadDeflate("reserved block type"));
+    let ok = fixed_ok && stored_ok && stored_limit_ok && bad_nlen_ok && reserved_ok;
+    serial_println!(
+        "  experimental apk-demo: DEFLATE vectors -- fixed-Huffman {}, stored block {}, stored output limit {}, stored length check {}, reserved block type {} -- {}",
+        verdict(fixed_ok),
+        verdict(stored_ok),
+        verdict(stored_limit_ok),
+        verdict(bad_nlen_ok),
+        verdict(reserved_ok),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_container_refusals() -> bool {
+    let bad_eocd = Archive::new(&patched(APK, EOCD_OFF, &[0, 0, 0, 0])).err()
+        == Some(ApkError::NoEndOfCentralDirectory);
+    let truncated = Archive::new(APK.get(..500).unwrap_or(&[])).err()
+        == Some(ApkError::NoEndOfCentralDirectory);
+    let bad_cd = match Archive::new(&patched(APK, EOCD_CD_OFF_OFF, &0x000F_FFF0u32.to_le_bytes())) {
+        Ok(archive) => archive.extract(b"classes.dex").err() == Some(ApkError::BadCentralDirectory),
+        Err(error) => error == ApkError::BadCentralDirectory,
+    };
+    let multi_disk = Archive::new(&patched(APK, EOCD_DISK_OFF, &1u16.to_le_bytes())).err()
+        == Some(ApkError::MultiDiskUnsupported);
+    let zip64 = Archive::new(&patched(APK, EOCD_TOTAL_OFF, &0xFFFFu16.to_le_bytes())).err()
+        == Some(ApkError::Zip64Unsupported);
+
+    let bad_crc = Archive::new(&patched(APK, DEX_CRC_OFF, &[0, 0, 0, 0]))
+        .and_then(|archive| archive.extract(b"classes.dex"))
+        .err()
+        == Some(ApkError::CrcMismatch(0, 0x6557_C497));
+    let encrypted = Archive::new(&patched(APK, DEX_FLAGS_OFF, &1u16.to_le_bytes()))
+        .and_then(|archive| archive.extract(b"classes.dex"))
+        .err()
+        == Some(ApkError::Encrypted);
+    let unsupported_method = {
+        let mut file = patched(APK, DEX_METHOD_OFF, &12u16.to_le_bytes());
+        file[DEX_LOCAL_METHOD_OFF..DEX_LOCAL_METHOD_OFF + 2].copy_from_slice(&12u16.to_le_bytes());
+        Archive::new(&file)
+            .and_then(|archive| archive.extract(b"classes.dex"))
+            .err()
+            == Some(ApkError::UnsupportedMethod(12))
+    };
+    let bad_local = Archive::new(&patched(APK, DEX_LOCAL, &[0, 0, 0, 0]))
+        .and_then(|archive| archive.extract(b"classes.dex"))
+        .err()
+        == Some(ApkError::BadLocalHeader);
+    let corrupt_deflate = Archive::new(&patched(APK, DEX_DATA_OFF, &[0xFF]))
+        .and_then(|archive| archive.extract(b"classes.dex"))
+        .err()
+        == Some(ApkError::BadDeflate("reserved block type"));
+    let length_mismatch = Archive::new(&patched(APK, DEX_UNCOMP_OFF, &700u32.to_le_bytes()))
+        .and_then(|archive| archive.extract(b"classes.dex"))
+        .err()
+        == Some(ApkError::LengthMismatch);
+    let missing_dex = {
+        let mut file = patched(APK, DEX_NAME_CENTRAL, b"x");
+        file[DEX_LOCAL_NAME] = b'x';
+        Archive::new(&file)
+            .and_then(|archive| archive.extract(b"classes.dex"))
+            .err()
+            == Some(ApkError::MissingEntry)
+    };
+    let stored_crc = Archive::new(&patched(APK, META_CRC_OFF, &[0, 0, 0, 0]))
+        .and_then(|archive| archive.extract(b"META-INF/MANIFEST.MF"))
+        .err()
+        == Some(ApkError::CrcMismatch(0, 0x15F1_F0A4));
+    let ok = bad_eocd
+        && truncated
+        && bad_cd
+        && multi_disk
+        && zip64
+        && bad_crc
+        && encrypted
+        && unsupported_method
+        && bad_local
+        && corrupt_deflate
+        && length_mismatch
+        && missing_dex
+        && stored_crc;
+    serial_println!(
+        "  experimental apk-demo: container refusals -- bad EOCD {}, truncated {}, bad central directory {}, multi-disk {}, ZIP64 {}, CRC mismatch {}, encrypted {}, unsupported method {}, bad local header {}, corrupt DEFLATE {}, length mismatch {}, missing classes.dex {}, stored-entry CRC {} -- {}",
+        verdict(bad_eocd),
+        verdict(truncated),
+        verdict(bad_cd),
+        verdict(multi_disk),
+        verdict(zip64),
+        verdict(bad_crc),
+        verdict(encrypted),
+        verdict(unsupported_method),
+        verdict(bad_local),
+        verdict(corrupt_deflate),
+        verdict(length_mismatch),
+        verdict(missing_dex),
+        verdict(stored_crc),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_manifest_refusals() -> bool {
+    let manifest_bytes = match Archive::new(APK).and_then(|archive| archive.extract(b"AndroidManifest.xml")) {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    let bad_magic = apk::parse_manifest(&patched(&manifest_bytes, 0, &[0, 0]))
+        .err()
+        == Some(ApkError::BadManifest);
+    let truncated = apk::parse_manifest(manifest_bytes.get(..20).unwrap_or(&[])).err()
+        == Some(ApkError::BadManifest);
+    let no_package = match find_bytes(&manifest_bytes, b"package") {
+        Some(at) => {
+            let file = patched(&manifest_bytes, at, b"packagX");
+            apk::parse_manifest(&file).err() == Some(ApkError::ManifestMissingPackage)
+        }
+        None => false,
+    };
+    let bad_chunk_size = {
+        // Manifest: root header 8, then the string pool chunk header at 8;
+        // its size field is at 8 + 4 = 12. Make it larger than the document.
+        let mut file = manifest_bytes.clone();
+        let size = u32::from_le_bytes([file[12], file[13], file[14], file[15]]);
+        let too_big = size.saturating_add(4096).to_le_bytes();
+        file[12..16].copy_from_slice(&too_big);
+        apk::parse_manifest(&file).err() == Some(ApkError::BadManifest)
+    };
+    let ok = bad_magic && truncated && no_package && bad_chunk_size;
+    serial_println!(
+        "  experimental apk-demo: manifest refusals -- bad root chunk {}, truncated {}, missing package {}, chunk past document {} -- {}",
+        verdict(bad_magic),
+        verdict(truncated),
+        verdict(no_package),
+        verdict(bad_chunk_size),
+        verdict(ok)
+    );
+    ok
+}
+
+pub fn run() -> bool {
+    let container_ok = run_container();
+    let inflate_ok = run_inflate_vectors();
+    let dalvik_ok = run_dalvik_from_apk();
+    let third_party_ok = run_third_party_dex();
+    let refusals_ok = run_container_refusals();
+    let manifest_refusals_ok = run_manifest_refusals();
+    let ok = container_ok
+        && inflate_ok
+        && dalvik_ok
+        && third_party_ok
+        && refusals_ok
+        && manifest_refusals_ok;
+    serial_println!(
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        verdict(container_ok),
+        verdict(inflate_ok),
+        verdict(dalvik_ok),
+        verdict(third_party_ok),
+        verdict(refusals_ok),
+        verdict(manifest_refusals_ok),
+        verdict(ok)
+    );
+    ok
+}

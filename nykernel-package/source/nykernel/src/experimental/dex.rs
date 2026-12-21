@@ -3106,14 +3106,21 @@ fn decode_instruction(
                 2,
             )
         }
-        Format::F22b => (
-            Instruction::Literal {
-                opcode,
-                registers: Vec::from([a4, b4]),
-                literal: (word(pc + 1)? >> 8) as i8 as i64,
-            },
-            2,
-        ),
+        Format::F22b => {
+            // 22b: `AA|op CC|BB` -- the destination A is unit 0's high byte,
+            // the source B is unit 1's LOW byte, and the lit8 C is unit 1's
+            // HIGH byte. Reading B from unit 0's high nibble would silently
+            // read 0 for most registers (advance()'s `i++` exposed this).
+            let second = word(pc + 1)?;
+            (
+                Instruction::Literal {
+                    opcode,
+                    registers: Vec::from([high, second & 0xff]),
+                    literal: (second >> 8) as i8 as i64,
+                },
+                2,
+            )
+        }
         Format::F22t => (
             Instruction::Branch {
                 opcode,
@@ -3198,12 +3205,15 @@ fn decode_instruction(
             }
             let index = word(pc + 1)? as u32;
             let packed = word(pc + 2)?;
+            // The format orders the argument registers C, D, E, F, then G. G
+            // lives in the low nibble of the first unit's high byte (a4), so it
+            // is the FIFTH slot, not the first.
             let nibbles = [
-                a4,
                 packed & 0xf,
                 (packed >> 4) & 0xf,
                 (packed >> 8) & 0xf,
                 (packed >> 12) & 0xf,
+                a4,
             ];
             let registers = nibbles[..count].to_vec();
             let instruction = match opcode {

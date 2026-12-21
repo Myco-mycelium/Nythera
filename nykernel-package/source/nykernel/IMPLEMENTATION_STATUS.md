@@ -9746,3 +9746,41 @@ Named limits unchanged: the UEFI stub is a `dev` build, and the UEFI disc
 has no extracted-kernel attribution because the kernel lives inside the stub
 binary; its attribution is the one build run that produced both discs from
 one `target/kernel.elf`.
+
+## Android APK foundation: real ZIP/DEFLATE container, manifest parser, and Dalvik execution (2026-12-21)
+
+The Android track now has a real container and a bounded execution core, with
+no placeholder stubs:
+
+- `src/experimental/apk.rs`: reads the End of Central Directory and every
+  central-directory entry, checks local headers, extracts stored and raw
+  DEFLATE entries with a real RFC 1951 decoder (stored, fixed and dynamic
+  Huffman blocks), and verifies each entry's declared size and CRC-32. Typed
+  refusals cover a bad/missing EOCD, truncated input, bad central directory,
+  multi-disk archives, ZIP64 markers, duplicate/malformed entries, encryption,
+  unsupported compression methods, bad local headers, corrupt DEFLATE, size
+  mismatch, CRC mismatch and missing entries. `parse_manifest` reads a
+  compiled binary `AndroidManifest.xml` through its UTF-8/UTF-16 string pool
+  and returns the root element and `package` attribute.
+- `src/experimental/dalvik.rs` is now compiled and wired into the kernel. It
+  executes a bounded Dalvik subset with a small native bridge: an empty
+  `java.lang.Object.<init>()V`, `java.lang.String.length()I`, and
+  `android.util.Log.d(String,String)I` (writes the message to the kernel
+  serial log). Every other external method is a typed `ExternalCall` refusal.
+- Two real decoder bugs were fixed while executing the compiler's own file:
+  `35c` invokes read the argument registers in the wrong order (`G` before
+  `C..F`), and `22b` literal instructions read the source register from the
+  wrong half of the code unit. `advance(I)` on d8's `Beacon` now runs its loop
+  instead of spinning to the step limit.
+- `src/experimental/apk_demo.rs` proves on every boot: the real ZIP/APK
+  fixture (`userprog/hello.apk`, built by `tools/make_apk_fixture.py` with
+  Python `zipfile` and DEFLATE) extracts byte-identically, its manifest parses
+  to `dev.nyrqis.hello`, the DEX inside runs `run()` == 42 (through `Log.d`)
+  and `len()` == 3 (through `String.length`), the third-party d8-compiled
+  `classes_d8.dex` runs `Beacon` (`advance(5)` == 20, `advance(2)` == 22,
+  `stamp()` round-trips a 64-bit value, `label` is `"beacon"`), and every
+  negative control returns its named typed refusal.
+
+Honest boundary: this is an APK container and a small interpreter core --
+not ART, not an Android framework, not JNI, not Binder, and not support for
+running general Android apps.

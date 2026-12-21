@@ -32,6 +32,23 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// CRC-32 (IEEE 802.3, reflected polynomial 0xEDB8_8320), the checksum each
+/// ZIP/APK entry carries. Start value and final XOR are both 0xFFFF_FFFF.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let low = crc & 1;
+            crc >>= 1;
+            if low != 0 {
+                crc ^= 0xEDB8_8320;
+            }
+        }
+    }
+    !crc
+}
+
 /// SHA-1 (FIPS 180-4). Returns the 20-byte digest.
 ///
 /// Straightforward implementation: pad to a 64-byte block boundary

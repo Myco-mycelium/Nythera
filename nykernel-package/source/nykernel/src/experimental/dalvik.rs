@@ -13,8 +13,12 @@
 //! - execute integer, long, float, and double arithmetic and conversions;
 //! - execute moves, constants, branches, comparisons, `iget`/`iput`,
 //!   `sget`/`sput`, `const-string`, and in-file `invoke-*` calls;
-//! - reject external methods, except `java.lang.Object.<init>()V`, whose
-//!   Java-defined effect is empty.
+//! - reject external methods, except three whose effect this kernel can make
+//!   real without pretending to be Android: `java.lang.Object.<init>()V`
+//!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
+//!   count), and `Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I`
+//!   (writes the message to the kernel serial log and returns its byte count).
+//!   Every other external call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
 //! garbage collection, exceptions (`throw` and catch transfer), arrays, or
@@ -70,6 +74,8 @@ struct Object {
     class_def: u32,
     /// Values for every `field_ids` entry; zero means the default value.
     fields: Vec<u64>,
+    /// Set only for a `const-string` handle: the DEX string index it names.
+    string_index: Option<u32>,
 }
 
 /// A Dalvik execution context for one DEX file.
@@ -81,7 +87,6 @@ pub struct Vm<'a> {
     data: &'a [u8],
     class_count: u32,
     field_count: u32,
-    string_count: u32,
     heap: Vec<Object>,
     statics: Vec<u64>,
     /// 0 = not initialized, 1 = initializing, 2 = initialized.
@@ -99,7 +104,6 @@ impl<'a> Vm<'a> {
             data,
             class_count: info.class_defs_count,
             field_count: info.field_ids_count,
-            string_count: info.string_ids_count,
             heap: Vec::new(),
             statics: vec![0; info.field_ids_count as usize],
             class_state: vec![0; info.class_defs_count as usize],
@@ -192,8 +196,25 @@ impl<'a> Vm<'a> {
         self.heap.push(Object {
             class_def,
             fields: vec![0; self.field_count as usize],
+            string_index: None,
         });
         self.heap.len() as u64
+    }
+
+    fn allocate_string(&mut self, string_index: u32) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: Some(string_index),
+        });
+        self.heap.len() as u64
+    }
+
+    /// Returns the MUTF-8 bytes behind a `const-string` handle.
+    pub fn string_bytes(&self, handle: u64) -> Option<&[u8]> {
+        let object = self.object(handle).ok()?;
+        let index = object.string_index?;
+        dex::string(self.data, index).ok()
     }
 
     fn class_def_index_for_type(&self, type_idx: u32) -> Option<u32> {
@@ -332,13 +353,12 @@ impl<'a> Vm<'a> {
         if word != incoming.len() {
             return Err(DalvikError::BadArguments);
         }
-        self.execute(method_idx, code_off, incoming, depth)
+        self.execute(code_off, incoming, depth)
     }
 
     /// Decodes and executes one method activation.
     fn execute(
         &mut self,
-        method_idx: u32,
         code_off: u32,
         incoming: Vec<u64>,
         depth: u32,
@@ -374,7 +394,7 @@ impl<'a> Vm<'a> {
                 Instruction::Plain { opcode } => match *opcode {
                     0x00 => {}
                     0x0e => return Ok(0),
-                    opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                    other => return Err(DalvikError::UnsupportedOpcode(other)),
                 },
                 Instruction::Register { opcode, register } => {
                     let r = *register as usize;
@@ -398,7 +418,7 @@ impl<'a> Vm<'a> {
                         0x0f => return Ok((value as u32 as i32 as i64) as u64),
                         0x10 => return Ok(value),
                         0x11 => return Ok(value),
-                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                        other => return Err(DalvikError::UnsupportedOpcode(other)),
                     }
                 }
                 Instruction::Registers { opcode, registers } => {
@@ -418,7 +438,6 @@ impl<'a> Vm<'a> {
                             _ => {}
                         }
                     } else {
-                        let c = registers[2] as usize;
                         let av = *regs.get(a).ok_or(DalvikError::BadCode)?;
                         let bv = *regs.get(b).ok_or(DalvikError::BadCode)?;
                         match *opcode {
@@ -451,6 +470,8 @@ impl<'a> Vm<'a> {
                                 }
                             }
                             0x90..=0xaf => {
+                                // 23x: the third register operand is C.
+                                let c = *registers.get(2).ok_or(DalvikError::BadCode)? as usize;
                                 let cv = *regs.get(c).ok_or(DalvikError::BadCode)?;
                                 let result = binary_op(*opcode, bv, cv)?;
                                 regs[a] = result;
@@ -460,7 +481,7 @@ impl<'a> Vm<'a> {
                                     }
                                 }
                             }
-                            opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                            other => return Err(DalvikError::UnsupportedOpcode(other)),
                         }
                     }
                 }
@@ -496,7 +517,7 @@ impl<'a> Vm<'a> {
                             let bv = *regs.get(b).ok_or(DalvikError::BadCode)?;
                             regs[a] = int_literal_op(*opcode, bv, *literal)?;
                         }
-                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                        other => return Err(DalvikError::UnsupportedOpcode(other)),
                     }
                 }
                 Instruction::Indexed {
@@ -517,7 +538,7 @@ impl<'a> Vm<'a> {
                             {
                                 handle
                             } else {
-                                let handle = self.allocate(NO_TYPE);
+                                let handle = self.allocate_string(*index);
                                 if let Some(slot) = self.string_handles.get_mut(string_index) {
                                     *slot = Some(handle);
                                 }
@@ -576,7 +597,7 @@ impl<'a> Vm<'a> {
                             // objects and no checked-cast hierarchy yet.
                             return Err(DalvikError::UnsupportedOpcode(*opcode));
                         }
-                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                        other => return Err(DalvikError::UnsupportedOpcode(other)),
                     }
                 }
                 Instruction::Branch {
@@ -613,7 +634,7 @@ impl<'a> Vm<'a> {
                                 _ => false,
                             }
                         }
-                        opcode => return Err(DalvikError::UnsupportedOpcode(opcode)),
+                        other => return Err(DalvikError::UnsupportedOpcode(other)),
                     };
                     if taken {
                         next_pc = *target;
@@ -694,26 +715,6 @@ impl<'a> Vm<'a> {
             dex::string(self.data, method.name_idx).map_err(|_| DalvikError::BadDex)?;
         let params = self.param_types(method_idx)?;
         let member = self.method_member(method_idx);
-        if member.is_none() {
-            // The one external method whose Java semantics are defined as an
-            // empty body. Anything else is a refusal, never a pretend call.
-            if class_descriptor == b"Ljava/lang/Object;"
-                && method_name == b"<init>"
-                && params.is_empty()
-            {
-                if arg_registers.is_empty() {
-                    return Err(DalvikError::BadArguments);
-                }
-                let receiver = *caller_regs
-                    .get(arg_registers[0] as usize)
-                    .ok_or(DalvikError::BadCode)?;
-                if receiver == 0 {
-                    return Err(DalvikError::NullReference);
-                }
-                return Ok(0);
-            }
-            return Err(DalvikError::ExternalCall(method_idx));
-        }
 
         let mut cursor = 0usize;
         let receiver = if static_call {
@@ -742,7 +743,84 @@ impl<'a> Vm<'a> {
         if cursor != arg_registers.len() {
             return Err(DalvikError::BadArguments);
         }
+        if member.is_none() {
+            return self.invoke_external(
+                method_idx,
+                class_descriptor,
+                method_name,
+                &params,
+                receiver,
+                &args,
+                static_call,
+            );
+        }
         self.invoke_with_values(method_idx, receiver, &args, depth)
+    }
+
+    /// The kernel's small native method bridge. Only methods whose effect the
+    /// kernel can really perform are served; everything else is refused.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_external(
+        &self,
+        method_idx: u32,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        receiver: Option<u64>,
+        args: &[u64],
+        static_call: bool,
+    ) -> Result<u64, DalvikError> {
+        // java.lang.Object.<init>()V has an empty Java-defined body.
+        if class_descriptor == b"Ljava/lang/Object;"
+            && method_name == b"<init>"
+            && params.is_empty()
+        {
+            if static_call || args.len() != 0 {
+                return Err(DalvikError::BadArguments);
+            }
+            if receiver.unwrap_or(0) == 0 {
+                return Err(DalvikError::NullReference);
+            }
+            return Ok(0);
+        }
+        // Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I writes the
+        // message to the kernel serial log and returns the message byte count.
+        if static_call
+            && class_descriptor == b"Landroid/util/Log;"
+            && method_name == b"d"
+            && params.len() == 2
+            && args.len() == 2
+        {
+            let tag = self
+                .string_bytes(args[0])
+                .ok_or(DalvikError::BadArguments)?;
+            let message = self
+                .string_bytes(args[1])
+                .ok_or(DalvikError::BadArguments)?;
+            let tag = core::str::from_utf8(tag).unwrap_or("<non-utf8>");
+            let message = core::str::from_utf8(message).unwrap_or("<non-utf8>");
+            crate::serial_println!("  android.util.Log.d: {}: {}", tag, message);
+            return Ok(message.len() as u64);
+        }
+        // Ljava/lang/String;->length()I answers the UTF-16 code-unit count. In
+        // MUTF-8 each code unit is one non-continuation byte.
+        if !static_call
+            && class_descriptor == b"Ljava/lang/String;"
+            && method_name == b"length"
+            && params.is_empty()
+            && args.is_empty()
+        {
+            let handle = receiver.ok_or(DalvikError::BadArguments)?;
+            let bytes = self
+                .string_bytes(handle)
+                .ok_or(DalvikError::BadArguments)?;
+            let units = bytes
+                .iter()
+                .filter(|byte| (**byte & 0xC0) != 0x80)
+                .count();
+            return Ok(units as u64);
+        }
+        Err(DalvikError::ExternalCall(method_idx))
     }
 }
 

@@ -1030,6 +1030,14 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     let dex_ok = experimental::dex_demo::run();
     assert!(dex_ok, "DEX parsing proof failed -- either the valid file didn't parse, or a corrupted one wasn't rejected");
 
+    // ---- experimental: APK + Dalvik execution proof ----
+    // NOT an Android runtime. Opens the real ZIP/APK fixture, inflates its
+    // DEFLATE entries with CRC-32 verification, parses the compiled manifest,
+    // and executes the DEX inside (plus the third-party d8 fixture) through
+    // the Dalvik core. Negative controls expect typed refusals on every boot.
+    let apk_ok = experimental::apk_demo::run();
+    assert!(apk_ok, "APK/Dalvik proof failed -- see the apk-demo line above for the failing leg");
+
     // ---- experimental: address-space teardown proof ----
     // NOT NPS-002/NPS-003 conformance -- see crate::experimental's doc
     // comment. Every other demo mem::forgets its address spaces --
