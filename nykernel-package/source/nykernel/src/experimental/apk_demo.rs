@@ -25,6 +25,7 @@ static ARRAY_DEX: &[u8] = include_bytes!("../../userprog/classes_arrays.dex");
 static FLOW_DEX: &[u8] = include_bytes!("../../userprog/classes_flow.dex");
 static THROW_DEX: &[u8] = include_bytes!("../../userprog/classes_throw.dex");
 static SUPER_DEX: &[u8] = include_bytes!("../../userprog/classes_super.dex");
+static INTERFACE_DEX: &[u8] = include_bytes!("../../userprog/classes_interface.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -571,6 +572,40 @@ fn run_super() -> bool {
     ok
 }
 
+fn run_interface() -> bool {
+    let mut vm = match Vm::new(INTERFACE_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_interface.dex: {:?}", error);
+            return false;
+        }
+    };
+    let class = b"Lnyrqis/apk/InterfaceFlow;";
+    let default_greet = vm.invoke_static(class, b"defaultGreet", &[]);
+    let override_greet = vm.invoke_static(class, b"overrideGreet", &[]);
+    let sub_default_extra = vm.invoke_static(class, b"subDefaultExtra", &[]);
+    let inherited_default = vm.invoke_static(class, b"inheritedInterfaceDefault", &[]);
+    let superclass_default = vm.invoke_static(class, b"inheritedFromSuperclassInterface", &[]);
+    let abstract_call = vm.invoke_static(class, b"abstractCall", &[]);
+    let ok = default_greet == Ok(7)
+        && override_greet == Ok(20)
+        && sub_default_extra == Ok(9)
+        && inherited_default == Ok(7)
+        && superclass_default == Ok(7)
+        && abstract_call == Err(DalvikError::MethodHasNoCode);
+    serial_println!(
+        "  experimental apk-demo: Dalvik interfaces -- default greet {} (expect 7), class override {} (expect 20), sub-interface default {} (expect 9), inherited interface default {} (expect 7), superclass interface default {} (expect 7), abstract declaration {} (expect MethodHasNoCode) -- {}",
+        verdict(default_greet == Ok(7)),
+        verdict(override_greet == Ok(20)),
+        verdict(sub_default_extra == Ok(9)),
+        verdict(inherited_default == Ok(7)),
+        verdict(superclass_default == Ok(7)),
+        verdict(abstract_call == Err(DalvikError::MethodHasNoCode)),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
@@ -579,6 +614,7 @@ pub fn run() -> bool {
     let flow_ok = run_flow();
     let throw_ok = run_throw();
     let super_ok = run_super();
+    let interface_ok = run_interface();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
@@ -589,11 +625,12 @@ pub fn run() -> bool {
         && flow_ok
         && throw_ok
         && super_ok
+        && interface_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -601,6 +638,7 @@ pub fn run() -> bool {
         verdict(flow_ok),
         verdict(throw_ok),
         verdict(super_ok),
+        verdict(interface_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),

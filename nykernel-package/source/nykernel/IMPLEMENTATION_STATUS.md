@@ -9871,3 +9871,22 @@ on every boot: `Derived.value()` = `Base.value()` + 2 = 22,
 skips a class that does not declare the method (`skip` -> 33 + 1 = 34), and
 `invoke-super` on a null receiver returns `NullReference`. Interface default
 methods, JNI and the Android framework remain unsupported.
+
+### Dalvik interface default methods (2026-12-21)
+
+The Dalvik core now dispatches `invoke-virtual`/`invoke-interface` to an
+interface default method when no class or superclass in the receiver's chain
+declares the method. The search walks the receiver's `interfaces_off` list and
+each interface's super-interfaces, then the interfaces of each superclass in
+the chain. A class override still wins over an interface default. Abstract
+interface declarations have no code item and are skipped for default lookup;
+calling one with no implementation returns `MethodHasNoCode`.
+
+`userprog/classes_interface.dex` (built by `tools/make_interface_fixture.py`)
+proves on every boot: default `Greeter.greet()` on `Impl` returns 7, class
+override `ImplOverride.greet()` returns 20, sub-interface default
+`SubGreeter.extra()` returns 9, `Greeter.greet()` on `ImplSub` (which
+implements `SubGreeter` only) returns 7 through the super-interface, and
+`Greeter.greet()` on `Child` returns 7 through its superclass `Parent`'s
+interface list. Calling the unimplemented abstract declaration returns
+`MethodHasNoCode`. JNI and the Android framework remain unsupported.

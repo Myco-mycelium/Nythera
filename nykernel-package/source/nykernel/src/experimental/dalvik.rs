@@ -18,7 +18,10 @@
 //!   object, boolean, byte, char, short); array bounds, null arrays, negative
 //!   or oversized lengths and non-array descriptors are typed errors;
 //! - resolve `invoke-virtual` and `invoke-interface` against the receiver's
-//!   actual class and its superclass chain, so an override is called;
+//!   actual class and its superclass chain, so an override is called; when
+//!   no class or superclass declares the method, fall back to a default
+//!   method with code declared by an implemented interface (or one of its
+//!   super-interfaces or a superclass's interface);
 //! - resolve `invoke-super` against the superclass chain of the class that
 //!   declares the executing method, so an override reaches its parent
 //!   implementation even when the receiver is a subclass;
@@ -39,9 +42,9 @@
 //!   Every other external call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
-//! garbage collection, interface default methods, or the ART compiler/runtime.
-//! Those missing pieces return errors or do not exist here; no app is claimed
-//! to run on this core alone.
+//! garbage collection, or the ART compiler/runtime. Those missing pieces
+//! return errors or do not exist here; no app is claimed to run on this core
+//! alone.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1059,6 +1062,80 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// Finds a default method with code declared by an interface that
+    /// `class_def` implements, directly or through a superclass or a
+    /// super-interface. Abstract interface declarations are skipped: they
+    /// have no code to run.
+    fn find_interface_default(
+        &self,
+        class_def: u32,
+        name_idx: u32,
+        proto_idx: u32,
+    ) -> Option<u32> {
+        let mut current = Some(class_def);
+        for _ in 0..64 {
+            let owner = current?;
+            let item = dex::class_def(self.data, owner).ok()?;
+            if let Some(found) =
+                self.find_in_interfaces(item.interfaces_off, name_idx, proto_idx, 0)
+            {
+                return Some(found);
+            }
+            current = item
+                .superclass_idx
+                .and_then(|super_idx| self.class_def_index_for_type(super_idx));
+        }
+        None
+    }
+
+    /// Searches one `interfaces_off` list and each listed interface's own
+    /// super-interfaces for a matching method that carries a code item.
+    fn find_in_interfaces(
+        &self,
+        interfaces_off: u32,
+        name_idx: u32,
+        proto_idx: u32,
+        depth: u32,
+    ) -> Option<u32> {
+        if interfaces_off == 0 || depth > 32 {
+            return None;
+        }
+        let interfaces = dex::type_list(self.data, interfaces_off).ok()?;
+        for interface_idx in interfaces {
+            let iface_def = match self.class_def_index_for_type(interface_idx) {
+                Some(index) => index,
+                None => continue,
+            };
+            if let Ok(Some(members)) = dex::class_data(self.data, iface_def) {
+                for member in members
+                    .direct_methods
+                    .iter()
+                    .chain(members.virtual_methods.iter())
+                {
+                    if member.code_off.is_none() {
+                        continue;
+                    }
+                    if let Ok(candidate) = dex::method_id(self.data, member.index) {
+                        if candidate.name_idx == name_idx && candidate.proto_idx == proto_idx {
+                            return Some(member.index);
+                        }
+                    }
+                }
+            }
+            if let Ok(item) = dex::class_def(self.data, iface_def) {
+                if let Some(found) = self.find_in_interfaces(
+                    item.interfaces_off,
+                    name_idx,
+                    proto_idx,
+                    depth + 1,
+                ) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
     /// Returns the superclass of `class_def` when this file defines it.
     fn super_class_def(&self, class_def: u32) -> Option<u32> {
         let def = dex::class_def(self.data, class_def).ok()?;
@@ -1121,14 +1198,22 @@ impl<'a> Vm<'a> {
 
         // `invoke-virtual` and `invoke-interface` call the receiver's own
         // implementation of the named method, not necessarily the method id's
-        // declaring class. String and array handles have no class_def and fall
-        // through to the external bridge below.
+        // declaring class. A class or superclass declaration wins; when none
+        // exists, an implemented interface's default method runs. String and
+        // array handles have no class_def and fall through to the external
+        // bridge below.
         let mut target_method = method_idx;
         if matches!(opcode, 0x6e | 0x72 | 0x74 | 0x78) {
             if let Some(receiver_handle) = receiver {
                 if let Ok(object) = self.object(receiver_handle) {
                     if object.class_def != NO_TYPE {
                         if let Some(dispatched) = self.find_virtual_method(
+                            object.class_def,
+                            method.name_idx,
+                            method.proto_idx,
+                        ) {
+                            target_method = dispatched;
+                        } else if let Some(dispatched) = self.find_interface_default(
                             object.class_def,
                             method.name_idx,
                             method.proto_idx,
