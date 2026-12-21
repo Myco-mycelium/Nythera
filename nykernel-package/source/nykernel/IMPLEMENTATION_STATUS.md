@@ -9853,3 +9853,21 @@ caught by its caller (17), a wrong typed catch and an uncaught throw both
 propagate as `Thrown`, and uncaught `throw null` returns `NullReference`.
 `invoke-super` parent selection inside an override, interface default methods,
 JNI and the Android framework remain unsupported.
+
+### Dalvik invoke-super (2026-12-21)
+
+The Dalvik core now resolves `invoke-super` (both the 35c and range forms)
+against the superclass chain of the class that declares the executing method,
+not against the receiver's class. An override calls its parent's
+implementation even when the receiver is a further subclass, and an
+`invoke-super` inside a parent method still starts at that parent's own
+superclass. A null receiver is a typed `NullReference`.
+
+`userprog/classes_super.dex` (built by `tools/make_super_fixture.py`) proves
+on every boot: `Derived.value()` = `Base.value()` + 2 = 22,
+`Base.value()` = 20, `GrandBase.value()` = 10, `Base.callGrand()` called on a
+`Derived` object resolves to `GrandBase.value()` (10), a virtual call inside
+`Base.dispatch()` still picks the `Derived` override (22), `invoke-super`
+skips a class that does not declare the method (`skip` -> 33 + 1 = 34), and
+`invoke-super` on a null receiver returns `NullReference`. Interface default
+methods, JNI and the Android framework remain unsupported.

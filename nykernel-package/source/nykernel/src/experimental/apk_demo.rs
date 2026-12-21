@@ -24,6 +24,7 @@ static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
 static ARRAY_DEX: &[u8] = include_bytes!("../../userprog/classes_arrays.dex");
 static FLOW_DEX: &[u8] = include_bytes!("../../userprog/classes_flow.dex");
 static THROW_DEX: &[u8] = include_bytes!("../../userprog/classes_throw.dex");
+static SUPER_DEX: &[u8] = include_bytes!("../../userprog/classes_super.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -533,6 +534,43 @@ fn run_throw() -> bool {
     ok
 }
 
+fn run_super() -> bool {
+    let mut vm = match Vm::new(SUPER_DEX) {
+        Ok(vm) => vm,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_super.dex: {:?}", error);
+            return false;
+        }
+    };
+    let class = b"Lnyrqis/apk/SuperFlow;";
+    let derived_value = vm.invoke_static(class, b"derivedValue", &[]);
+    let base_value = vm.invoke_static(class, b"baseValue", &[]);
+    let grand_value = vm.invoke_static(class, b"grandValue", &[]);
+    let call_grand_on_derived = vm.invoke_static(class, b"callGrandOnDerived", &[]);
+    let dispatch_through_base = vm.invoke_static(class, b"dispatchThroughBase", &[]);
+    let skip_chain = vm.invoke_static(class, b"skipChain", &[]);
+    let super_null = vm.invoke_static(class, b"superNull", &[]);
+    let ok = derived_value == Ok(22)
+        && base_value == Ok(20)
+        && grand_value == Ok(10)
+        && call_grand_on_derived == Ok(10)
+        && dispatch_through_base == Ok(22)
+        && skip_chain == Ok(34)
+        && super_null == Err(DalvikError::NullReference);
+    serial_println!(
+        "  experimental apk-demo: Dalvik invoke-super -- Derived.value {} (expect 22), Base.value {} (expect 20), GrandBase.value {} (expect 10), Base.callGrand on Derived {} (expect 10), Base.dispatch on Derived {} (expect 22), skip through chain {} (expect 34), super on null {} (expect NullReference) -- {}",
+        verdict(derived_value == Ok(22)),
+        verdict(base_value == Ok(20)),
+        verdict(grand_value == Ok(10)),
+        verdict(call_grand_on_derived == Ok(10)),
+        verdict(dispatch_through_base == Ok(22)),
+        verdict(skip_chain == Ok(34)),
+        verdict(super_null == Err(DalvikError::NullReference)),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
@@ -540,6 +578,7 @@ pub fn run() -> bool {
     let arrays_ok = run_arrays();
     let flow_ok = run_flow();
     let throw_ok = run_throw();
+    let super_ok = run_super();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
@@ -549,17 +588,19 @@ pub fn run() -> bool {
         && arrays_ok
         && flow_ok
         && throw_ok
+        && super_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
         verdict(arrays_ok),
         verdict(flow_ok),
         verdict(throw_ok),
+        verdict(super_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),

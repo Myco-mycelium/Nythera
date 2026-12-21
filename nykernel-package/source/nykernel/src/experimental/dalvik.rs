@@ -19,6 +19,9 @@
 //!   or oversized lengths and non-array descriptors are typed errors;
 //! - resolve `invoke-virtual` and `invoke-interface` against the receiver's
 //!   actual class and its superclass chain, so an override is called;
+//! - resolve `invoke-super` against the superclass chain of the class that
+//!   declares the executing method, so an override reaches its parent
+//!   implementation even when the receiver is a subclass;
 //! - run `packed-switch` and `sparse-switch` over their decoded payloads,
 //!   with the default path taken when the key is outside the table;
 //! - execute `throw` of a real object and transfer to the matching handler in
@@ -36,10 +39,9 @@
 //!   Every other external call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
-//! garbage collection, interface default methods, `invoke-super` parent
-//! selection inside an override, or the ART compiler/runtime. Those missing
-//! pieces return errors or do not exist here; no app is claimed to run on this
-//! core alone.
+//! garbage collection, interface default methods, or the ART compiler/runtime.
+//! Those missing pieces return errors or do not exist here; no app is claimed
+//! to run on this core alone.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -413,12 +415,13 @@ impl<'a> Vm<'a> {
         if word != incoming.len() {
             return Err(DalvikError::BadArguments);
         }
-        self.execute(code_off, incoming, depth)
+        self.execute(class_def, code_off, incoming, depth)
     }
 
-    /// Decodes and executes one method activation.
+    /// Decodes and executes one method activation declared by `owner_class`.
     fn execute(
         &mut self,
+        owner_class: u32,
         code_off: u32,
         incoming: Vec<u64>,
         depth: u32,
@@ -798,6 +801,7 @@ impl<'a> Vm<'a> {
                         registers,
                         &regs,
                         is_static,
+                        owner_class,
                         depth + 1,
                     )?;
                     self.pending_result = Some(result);
@@ -1055,7 +1059,15 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// Returns the superclass of `class_def` when this file defines it.
+    fn super_class_def(&self, class_def: u32) -> Option<u32> {
+        let def = dex::class_def(self.data, class_def).ok()?;
+        def.superclass_idx
+            .and_then(|super_idx| self.class_def_index_for_type(super_idx))
+    }
+
     /// Resolves an `invoke-*` instruction's register list into typed arguments.
+    #[allow(clippy::too_many_arguments)]
     fn invoke_from_registers(
         &mut self,
         method_idx: u32,
@@ -1063,6 +1075,7 @@ impl<'a> Vm<'a> {
         arg_registers: &[u16],
         caller_regs: &[u64],
         static_call: bool,
+        caller_class: u32,
         depth: u32,
     ) -> Result<u64, DalvikError> {
         if depth > MAX_DEPTH {
@@ -1102,6 +1115,9 @@ impl<'a> Vm<'a> {
         if cursor != arg_registers.len() {
             return Err(DalvikError::BadArguments);
         }
+        if !static_call && receiver == Some(0) {
+            return Err(DalvikError::NullReference);
+        }
 
         // `invoke-virtual` and `invoke-interface` call the receiver's own
         // implementation of the named method, not necessarily the method id's
@@ -1120,6 +1136,19 @@ impl<'a> Vm<'a> {
                             target_method = dispatched;
                         }
                     }
+                }
+            }
+        } else if opcode == 0x6f || opcode == 0x75 {
+            // `invoke-super` starts at the superclass of the class that
+            // declares the executing method, not at the receiver's class. A
+            // parent override in that chain wins over a grandparent one.
+            if let Some(super_def) = self.super_class_def(caller_class) {
+                if let Some(dispatched) = self.find_virtual_method(
+                    super_def,
+                    method.name_idx,
+                    method.proto_idx,
+                ) {
+                    target_method = dispatched;
                 }
             }
         }
