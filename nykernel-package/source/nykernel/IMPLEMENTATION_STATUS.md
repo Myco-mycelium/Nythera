@@ -10124,3 +10124,19 @@ out-of-bounds length, int[] to String[], and Object[] holding a non-String
 each catch the right exception; and copying a String[] lets `String.length()`
 return 1. Other System methods, ART, JNI and the Android framework remain
 unsupported.
+
+### Dalvik String search bridge (2026-12-22)
+
+The String bridge now serves `startsWith(String)`, `endsWith(String)`,
+`indexOf(I)`, `lastIndexOf(I)` and `contains(CharSequence)`. Prefix/suffix/
+contains use real MUTF-8 byte windows; index search decodes UTF-16 code units
+and handles both BMP code units and supplementary code-point surrogate pairs.
+Null prefix/suffix/needle raises catchable `NullPointerException`; an absent
+index returns -1.
+
+`userprog/classes_strsearch.dex` (built by `tools/make_strsearch_fixture.py`)
+proves on every boot: `"hello".startsWith("he")` is 1 and startsWith("lo") is
+0; `endsWith("lo")` is 1 and endsWith("he") is 0; `indexOf('l')` is 2,
+`lastIndexOf('l')` is 3, missing `'z'` is -1, `"A\u00e9".indexOf(0x00E9)` is 1;
+`contains("ell")` is 1 and contains("xyz") is 0. Other String methods, ART,
+JNI and the Android framework remain unsupported.

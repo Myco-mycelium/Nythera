@@ -1954,6 +1954,61 @@ impl<'a> Vm<'a> {
                     joined.extend_from_slice(&other);
                     return Ok(self.allocate_owned_string(joined));
                 }
+                (b"startsWith", 1, 1) => {
+                    if args[0] == 0 {
+                        return Err(DalvikError::NullReference);
+                    }
+                    let prefix = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    return Ok(if bytes.len() >= prefix.len()
+                        && &bytes[..prefix.len()] == prefix
+                    {
+                        1
+                    } else {
+                        0
+                    });
+                }
+                (b"endsWith", 1, 1) => {
+                    if args[0] == 0 {
+                        return Err(DalvikError::NullReference);
+                    }
+                    let suffix = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    return Ok(if bytes.len() >= suffix.len()
+                        && &bytes[bytes.len() - suffix.len()..] == suffix
+                    {
+                        1
+                    } else {
+                        0
+                    });
+                }
+                (b"indexOf", 1, 1) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let index = find_code_point(&units, args[0] as u32 as i32, false);
+                    return Ok(index as u32 as u64);
+                }
+                (b"lastIndexOf", 1, 1) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let index = find_code_point(&units, args[0] as u32 as i32, true);
+                    return Ok(index as u32 as u64);
+                }
+                (b"contains", 1, 1) => {
+                    if args[0] == 0 {
+                        return Err(DalvikError::NullReference);
+                    }
+                    let needle = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    return Ok(if needle.is_empty()
+                        || bytes.windows(needle.len()).any(|window| window == needle)
+                    {
+                        1
+                    } else {
+                        0
+                    });
+                }
                 (b"toString", 0, 0) => return Ok(handle),
                 (b"isEmpty", 0, 0) => {
                     return Ok(if bytes.is_empty() { 1 } else { 0 });
@@ -2016,6 +2071,50 @@ fn mutf8_utf16_units(bytes: &[u8]) -> Vec<u16> {
         }
     }
     units
+}
+
+/// Finds a Unicode code point in UTF-16 code units, returning -1 if absent.
+fn find_code_point(units: &[u16], code_point: i32, from_end: bool) -> i32 {
+    if code_point < 0 || code_point > 0x10FFFF {
+        return -1;
+    }
+    if code_point <= 0xFFFF {
+        let target = code_point as u16;
+        if from_end {
+            for index in (0..units.len()).rev() {
+                if units[index] == target {
+                    return index as i32;
+                }
+            }
+        } else {
+            for (index, unit) in units.iter().enumerate() {
+                if *unit == target {
+                    return index as i32;
+                }
+            }
+        }
+        return -1;
+    }
+    let value = (code_point - 0x10000) as u32;
+    let high = (0xD800 + (value >> 10)) as u16;
+    let low = (0xDC00 + (value & 0x3FF)) as u16;
+    if units.len() < 2 {
+        return -1;
+    }
+    if from_end {
+        for index in (0..units.len() - 1).rev() {
+            if units[index] == high && units[index + 1] == low {
+                return index as i32;
+            }
+        }
+    } else {
+        for index in 0..units.len() - 1 {
+            if units[index] == high && units[index + 1] == low {
+                return index as i32;
+            }
+        }
+    }
+    -1
 }
 
 /// Appends the decimal text of `value` to `buffer`.
