@@ -10018,3 +10018,24 @@ proves on every boot: `"A\u00e9".charAt(1)` returns 233, `"ABC".hashCode()`
 returns 64578, equal strings return 1, a different string and null return 0,
 and `charAt(5)` on `"A"` is caught as `StringIndexOutOfBoundsException`. Most
 String methods, JNI, ART and the Android framework remain unsupported.
+
+### Feature audit (2026-12-22)
+
+Audited the current Android/Dalvik increment set for repeatability and gates:
+
+- Every `tools/make_*_fixture.py` script rewrites its committed fixtures
+  byte-identically (all pinned sizes and SHA-256 hashes match, and the
+  generated `userprog` tree stays clean).
+- The host self-test passes every item: archive entries/CRC, DEFLATE vectors,
+  DEX from APK, Dalvik arrays, flow, throw, invoke-super, interfaces, type
+  checks, array covariance, move-exception, monitors, String bridge, launch,
+  third-party d8 DEX, container refusals and manifest refusals.
+- Shadow check, lint ratchet and the status transcript check pass.
+- The QEMU boot test reaches `BootPhase::Ready` with `EXIT=0` and prints the
+  same self-test result.
+- README feature text and fixture path lists now name the covariance,
+  move-exception, monitor, String bridge and launch fixtures and tools.
+
+Remaining limits are unchanged: bounded Dalvik core only, no ART, JNI,
+Binder, Android framework, Win32/Win64, .NET graphics layer or console game
+image execution.
