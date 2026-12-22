@@ -120,6 +120,8 @@ pub enum DalvikError {
     ArrayStore,
     /// `monitor-exit` ran on an object whose monitor is not held.
     MonitorUnderflow,
+    /// `String.charAt` used an index outside the string.
+    StringIndexOutOfBounds,
 }
 
 #[derive(Debug)]
@@ -1611,6 +1613,37 @@ impl<'a> Vm<'a> {
                 .count();
             return Ok(units as u64);
         }
+        // String methods read the real MUTF-8 bytes of the DEX string table.
+        if !static_call && class_descriptor == b"Ljava/lang/String;" {
+            let handle = receiver.ok_or(DalvikError::BadArguments)?;
+            let bytes = self
+                .string_bytes(handle)
+                .ok_or(DalvikError::BadArguments)?;
+            match (method_name, params.len(), args.len()) {
+                (b"charAt", 1, 1) => {
+                    let index = args[0] as u32 as i32;
+                    let units = mutf8_utf16_units(bytes);
+                    if index < 0 || index as usize >= units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    return Ok(units[index as usize] as u64);
+                }
+                (b"equals", 1, 1) => {
+                    return Ok(match self.string_bytes(args[0]) {
+                        Some(other) if other == bytes => 1,
+                        _ => 0,
+                    });
+                }
+                (b"hashCode", 0, 0) => {
+                    let mut hash: i32 = 0;
+                    for unit in mutf8_utf16_units(bytes) {
+                        hash = hash.wrapping_mul(31).wrapping_add(unit as i32);
+                    }
+                    return Ok(hash as u32 as u64);
+                }
+                _ => {}
+            }
+        }
         Err(DalvikError::ExternalCall(method_idx))
     }
 }
@@ -1630,8 +1663,41 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::MonitorUnderflow => {
                 Some(b"Ljava/lang/IllegalMonitorStateException;")
             }
+            DalvikError::StringIndexOutOfBounds => {
+                Some(b"Ljava/lang/StringIndexOutOfBoundsException;")
+            }
             _ => None,
     }
+}
+
+/// Decodes MUTF-8 bytes into UTF-16 code units, one per encoded value.
+fn mutf8_utf16_units(bytes: &[u8]) -> Vec<u16> {
+    let mut units = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let first = bytes[index];
+        if first & 0x80 == 0 {
+            units.push(first as u16);
+            index += 1;
+        } else if first & 0xE0 == 0xC0 && index + 1 < bytes.len() {
+            let second = bytes[index + 1];
+            units.push(((first & 0x1F) as u16) << 6 | (second & 0x3F) as u16);
+            index += 2;
+        } else if first & 0xF0 == 0xE0 && index + 2 < bytes.len() {
+            let second = bytes[index + 1];
+            let third = bytes[index + 2];
+            units.push(
+                ((first & 0x0F) as u16) << 12
+                    | ((second & 0x3F) as u16) << 6
+                    | (third & 0x3F) as u16,
+            );
+            index += 3;
+        } else {
+            units.push(0xFFFD);
+            index += 1;
+        }
+    }
+    units
 }
 
 fn float_cmp(a: f32, b: f32, nan_is_less: bool) -> i64 {

@@ -10003,3 +10003,18 @@ returns 2, exit without enter and an extra exit after two enters both catch
 `IllegalMonitorStateException` (instance-of returns 1), and null enter/exit
 catch `NullPointerException` (instance-of returns 1). Threads, JNI, ART and
 the Android framework remain unsupported.
+
+### Dalvik String bridge (2026-12-22)
+
+The external-method bridge now serves three real `java.lang.String` methods
+from the DEX MUTF-8 string table: `charAt(I)C` decodes MUTF-8 into UTF-16 code
+units and raises catchable `StringIndexOutOfBoundsException` on a bad index,
+`equals(Object)Z` compares the real string bytes (null and non-strings return
+false), and `hashCode()I` computes the Java 31-multiplier hash over UTF-16 code
+units. `length()I` was already served.
+
+`userprog/classes_stringops.dex` (built by `tools/make_stringops_fixture.py`)
+proves on every boot: `"A\u00e9".charAt(1)` returns 233, `"ABC".hashCode()`
+returns 64578, equal strings return 1, a different string and null return 0,
+and `charAt(5)` on `"A"` is caught as `StringIndexOutOfBoundsException`. Most
+String methods, JNI, ART and the Android framework remain unsupported.

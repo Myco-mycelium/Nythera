@@ -31,6 +31,7 @@ static TYPE_DEX: &[u8] = include_bytes!("../../userprog/classes_type.dex");
 static COV_DEX: &[u8] = include_bytes!("../../userprog/classes_cov.dex");
 static MOVEEXC_DEX: &[u8] = include_bytes!("../../userprog/classes_moveexc.dex");
 static MONITOR_DEX: &[u8] = include_bytes!("../../userprog/classes_monitor.dex");
+static STRINGOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_stringops.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -675,6 +676,40 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_stringops() -> bool {
+    let mut vm = match Vm::new(STRINGOPS_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_stringops.dex: {:?}", error);
+            return false;
+        }
+    };
+    let ops = b"Lnyrqis/apk/StringOps;";
+    let char_at = vm.invoke_static(ops, b"charAtTest", &[]);
+    let hash = vm.invoke_static(ops, b"hashTest", &[]);
+    let same = vm.invoke_static(ops, b"equalsSame", &[]);
+    let other = vm.invoke_static(ops, b"equalsOther", &[]);
+    let null_equals = vm.invoke_static(ops, b"equalsNull", &[]);
+    let char_bad = vm.invoke_static(ops, b"charAtBad", &[]);
+    let ok = char_at == Ok(233)
+        && hash == Ok(64578)
+        && same == Ok(1)
+        && other == Ok(0)
+        && null_equals == Ok(0)
+        && char_bad == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik String bridge -- charAt non-ASCII {} (expect 233), hashCode {} (expect 64578), equals same {} (expect 1), equals other {} (expect 0), equals null {} (expect 0), charAt out of range catch {} (expect 1) -- {}",
+        verdict(char_at == Ok(233)),
+        verdict(hash == Ok(64578)),
+        verdict(same == Ok(1)),
+        verdict(other == Ok(0)),
+        verdict(null_equals == Ok(0)),
+        verdict(char_bad == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_monitor() -> bool {
     let mut vm = match Vm::new(MONITOR_DEX) {
         Ok(value) => value,
@@ -883,6 +918,7 @@ pub fn run() -> bool {
     let cov_ok = run_cov();
     let moveexc_ok = run_moveexc();
     let monitor_ok = run_monitor();
+    let stringops_ok = run_stringops();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -899,12 +935,13 @@ pub fn run() -> bool {
         && cov_ok
         && moveexc_ok
         && monitor_ok
+        && stringops_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -917,6 +954,7 @@ pub fn run() -> bool {
         verdict(cov_ok),
         verdict(moveexc_ok),
         verdict(monitor_ok),
+        verdict(stringops_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
