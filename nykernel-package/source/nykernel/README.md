@@ -278,8 +278,10 @@ The shell reads these keys:
 
 * `1..5` switch the platform identity (see below) and repaint the chrome.
 * `F2` opens the file console. Its commands are `save NAME TEXT`,
-  `read NAME`, `list` and `delete NAME`; `Esc` closes the console and the
-  saved files stay in memory until power off.
+  `read NAME`, `list`, `delete NAME`, `help`, `time`, `date`, `uptime`,
+  `mem`, `identity`, `mode` and `clear`; hold `Shift` for capital letters.
+  `Esc` closes the console and the saved files stay in memory until power
+  off.
 * `Ctrl+Alt+Del` reboots the machine through the PCI reset register, with the
   8042 keyboard-controller reset as a fallback.
 * `Ctrl+Alt+P` asks ACPI for soft off (S5). It halts with a serial message when

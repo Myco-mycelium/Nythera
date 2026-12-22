@@ -19,9 +19,9 @@
 #                 screenshot has no leftover arrow pixels. It sends
 #                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
 #                 requires each shell request line plus QEMU exit. It also
-#                 opens the live shell's file console (F2) and types a
-#                 save/read/list/delete sequence into the in-memory
-#                 filesystem, requiring each memfs serial line.
+#                 opens the live shell's file console (F2) and types the
+#                 status commands and a save/read/list/delete sequence into
+#                 the in-memory filesystem, requiring each memfs serial line.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -1132,11 +1132,18 @@ memfs_console_check() {
 
     # Send one console command: each character as a key, then Enter. A short
     # pause between keys lets the IRQ deliver each make/break pair in order.
+    # Capitals go through Shift so the console's own Shift handling is tested.
     send_console_line() {
         local text="$1" ch key pos
         for ((pos = 0; pos < ${#text}; pos++)); do
             ch="${text:pos:1}"
-            if [[ "$ch" == " " ]]; then key="spc"; else key="$ch"; fi
+            if [[ "$ch" == " " ]]; then
+                key="spc"
+            elif [[ "$ch" == [A-Z] ]]; then
+                key="shift-${ch,,}"
+            else
+                key="$ch"
+            fi
             printf 'sendkey %s\n' "$key" >&3
             sleep 0.08
         done
@@ -1160,12 +1167,44 @@ memfs_console_check() {
         failure="sendkey f2 did not open the file console"
     fi
     if [[ -z "$failure" ]]; then
-        send_console_line "save notes hello world"
+        send_console_line "help"
+        wait_serial "memfs: help -- listed commands" || failure="help did not list the console commands"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "time"
+        wait_serial "memfs: time -- " || failure="time did not report the live clock"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "date"
+        wait_serial "memfs: date -- " || failure="date did not report the live calendar date"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "uptime"
+        wait_serial "memfs: uptime -- " || failure="uptime did not report the timer"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "memfs: mem -- heap " || failure="mem did not report live system counters"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "identity"
+        wait_serial "memfs: identity -- " || failure="identity did not report the live session identity"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mode"
+        wait_serial "memfs: mode -- " || failure="mode did not report the live device mode"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "clear"
+        wait_serial "memfs: console output cleared" || failure="clear did not clear the console output"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save notes Hello world"
         wait_serial "memfs: saved notes (11 bytes)" || failure="save did not store notes (11 bytes)"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "read notes"
-        wait_serial "memfs: read notes (11 bytes): hello world" || failure="read did not return the saved text"
+        wait_serial "memfs: read notes (11 bytes): Hello world" || failure="read did not return the saved text"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "list"
@@ -1185,7 +1224,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: save, read, list and delete in the in-memory filesystem all reached the live shell"
+    ok "the filesystem check: live status commands (help, time, date, uptime, mem, identity, mode, clear) and save, read, list and delete reached the live shell"
 }
 
 # The power keys are part of the --boot gate: Ctrl+Alt+Del must reset the VM

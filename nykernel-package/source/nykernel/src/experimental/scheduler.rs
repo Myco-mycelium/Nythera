@@ -743,6 +743,27 @@ pub fn state_of(id: usize) -> Option<LifecycleState> {
     unsafe { (&*(&raw const TASKS)).get(id).map(|t| t.state) }
 }
 
+/// Live task counts for the shell's monitor: (total, live, blocked,
+/// terminated). Reads the scheduler's own table, so the displayed numbers
+/// are the machine's state rather than a fixed mock row.
+pub fn lifecycle_summary() -> (usize, usize, usize, usize) {
+    let tasks = unsafe { &*(&raw const TASKS) };
+    let mut live = 0usize;
+    let mut blocked = 0usize;
+    let mut terminated = 0usize;
+    for task in tasks.iter() {
+        match task.state {
+            Blocked => {
+                blocked += 1;
+                live += 1;
+            }
+            Terminated => terminated += 1,
+            _ => live += 1,
+        }
+    }
+    (tasks.len(), live, blocked, terminated)
+}
+
 /// NPS-002 §5.5/§5.6: the current task requests termination. Walks its
 /// own lifecycle through BOTH terminating edges via the same enforcer
 /// (RUNNING → TERMINATING, then TERMINATING → TERMINATED), then

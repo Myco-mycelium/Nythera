@@ -85,6 +85,13 @@ fn push_key_ring(byte: u8) {
     KEY_HEAD.store(next, Ordering::Release);
 }
 
+/// Drops every scancode queued so far. The live shell calls this once at
+/// start so boot-time proof injections cannot act as session keys.
+pub fn clear_ring() {
+    let head = KEY_HEAD.load(Ordering::Acquire);
+    KEY_TAIL.store(head, Ordering::Release);
+}
+
 /// Pops the oldest raw scancode byte the IRQ queued, or `None` when empty.
 pub fn pop_scancode() -> Option<u8> {
     let tail = KEY_TAIL.load(Ordering::Relaxed);
