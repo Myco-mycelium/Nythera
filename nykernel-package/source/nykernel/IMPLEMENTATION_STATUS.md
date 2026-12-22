@@ -9944,3 +9944,26 @@ activity class absent from another DEX (`ClassNotFound`).
 This is the first Android launch path, not a full Android runtime: there is no
 ART, framework, JNI, Binder, or actual activity lifecycle beyond the two
 called methods.
+
+### Dalvik array covariance and ArrayStoreException (2026-12-22)
+
+Array type tests now follow Java reference-array covariance. `instance-of` and
+`check-cast` accept a reference array as an array of a supertype when its
+element type is assignable to the target element type: equal element
+descriptors, target element `java.lang.Object` for reference elements, and
+class/interface assignability through the defined class hierarchy. Nested
+arrays apply the rule recursively, so `Dog[][]` is an `Animal[][]` and
+`int[][]` is an `Object[]`, while `int[]` is not an `Object[]` and primitive
+element types match only when equal. `aput-object` now checks a non-null stored
+reference against the array's element type and raises a catchable
+`ArrayStoreException` (mapped to `Ljava/lang/ArrayStoreException;`) on a
+mismatch; null is always stored.
+
+`userprog/classes_cov.dex` (built by `tools/make_cov_fixture.py`) proves on
+every boot: a `Dog[]` cast as `Animal[]` storing a `Cat` catches
+`ArrayStoreException` and returns 11, the same array storing a `Dog` returns 5,
+the covariance `instance-of` checks sum to 4 (`Dog[]` as `Animal[]`, `Object`,
+`int[]` as `Object[]` refused, `Dog[][]` as `Animal[][]`, `int[][]` as
+`Object[]`), and a `Dog[]` cast as `Cat[]` catches `ClassCastException` and
+returns 12. External class hierarchies, JNI, ART and the Android framework
+remain unsupported.

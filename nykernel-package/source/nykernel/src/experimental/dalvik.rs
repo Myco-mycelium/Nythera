@@ -37,10 +37,14 @@
 //! - execute `const-class`, `check-cast`, and `instance-of`: a class literal
 //!   is a real heap handle that is an instance of `java.lang.Class`, and a
 //!   type test walks the class's superclass chain and implemented interfaces.
-//!   Arrays match their exact descriptor and `java.lang.Object`; strings match
+//!   Arrays match their exact descriptor, `java.lang.Object`, and covariant
+//!   reference array types (element assignability through the same class and
+//!   interface rules, recursively for nested arrays); strings match
 //!   `java.lang.String` and `java.lang.Object`. A failed `check-cast` raises
 //!   `ClassCastException` (caught like any other runtime fault); null passes
-//!   any cast and is never an instance.
+//!   any cast and is never an instance. `aput-object` checks the stored
+//!   reference against the array's element type and raises a catchable
+//!   `ArrayStoreException` on a mismatch; null is always stored.
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
@@ -111,6 +115,9 @@ pub enum DalvikError {
     Thrown(u64),
     /// `check-cast` found an object that is not assignable to the target type.
     ClassCast,
+    /// `aput-object` tried to store a value not assignable to the array's
+    /// element type.
+    ArrayStore,
 }
 
 #[derive(Debug)]
@@ -619,6 +626,22 @@ impl<'a> Vm<'a> {
                                     0x51 => (av as i16 as i64) as u64,
                                     _ => av,
                                 };
+                                if *opcode == 0x4d && av != 0 {
+                                    let array_type = self
+                                        .object(bv)?
+                                        .array_type
+                                        .ok_or(DalvikError::NotAnArray)?;
+                                    let descriptor = dex::type_descriptor(self.data, array_type)
+                                        .map_err(|_| DalvikError::BadDex)?;
+                                    let element =
+                                        descriptor.get(1..).ok_or(DalvikError::BadArrayType)?;
+                                    if !(element.starts_with(b"L") || element.starts_with(b"[")) {
+                                        return Err(DalvikError::BadCode);
+                                    }
+                                    if !self.value_is_descriptor_instance(av, element)? {
+                                        return Err(DalvikError::ArrayStore);
+                                    }
+                                }
                                 let array = self.array_mut(bv)?;
                                 if index < 0 || index as usize >= array.len() {
                                     return Err(DalvikError::ArrayIndexOutOfBounds);
@@ -1138,10 +1161,15 @@ impl<'a> Vm<'a> {
     /// `target_idx`. Zero (null) is never an instance. A value outside the
     /// heap is a bad code reference, not an instance.
     fn value_is_instance(&self, handle: u64, target_idx: u32) -> Result<bool, DalvikError> {
+        let target = dex::type_descriptor(self.data, target_idx).map_err(|_| DalvikError::BadDex)?;
+        self.value_is_descriptor_instance(handle, target)
+    }
+
+    /// True when the heap value `handle` is an instance of `target`.
+    fn value_is_descriptor_instance(&self, handle: u64, target: &[u8]) -> Result<bool, DalvikError> {
         if handle == 0 {
             return Ok(false);
         }
-        let target = dex::type_descriptor(self.data, target_idx).map_err(|_| DalvikError::BadDex)?;
         let object = self
             .heap
             .get(handle as usize - 1)
@@ -1157,7 +1185,12 @@ impl<'a> Vm<'a> {
                 return Ok(false);
             }
             let source = dex::type_descriptor(self.data, array_type).map_err(|_| DalvikError::BadDex)?;
-            return Ok(source == target);
+            if source == target {
+                return Ok(true);
+            }
+            let source_element = source.get(1..).ok_or(DalvikError::BadArrayType)?;
+            let target_element = target.get(1..).ok_or(DalvikError::BadArrayType)?;
+            return self.array_element_assignable(source_element, target_element);
         }
         if object.string_index.is_some() {
             return Ok(target == b"Ljava/lang/String;" || target == b"Ljava/lang/Object;");
@@ -1169,6 +1202,47 @@ impl<'a> Vm<'a> {
             return Ok(true);
         }
         Ok(self.class_chain_matches(object.class_def, target))
+    }
+
+    /// True when an array whose element type is `source` is assignable to an
+    /// array whose element type is `target`: equal types, target
+    /// `java.lang.Object`, covariant reference arrays, and class/interface
+    /// element assignability through the defined class hierarchy. Primitive
+    /// element types match only when equal.
+    fn array_element_assignable(
+        &self,
+        mut source: &[u8],
+        mut target: &[u8],
+    ) -> Result<bool, DalvikError> {
+        loop {
+            if source == target {
+                return Ok(true);
+            }
+            let source_is_reference = source.starts_with(b"L") || source.starts_with(b"[");
+            if target == b"Ljava/lang/Object;" {
+                return Ok(source_is_reference);
+            }
+            let source_is_array = source.starts_with(b"[");
+            let target_is_array = target.starts_with(b"[");
+            if target_is_array {
+                if !source_is_array {
+                    return Ok(false);
+                }
+                source = source.get(1..).ok_or(DalvikError::BadArrayType)?;
+                target = target.get(1..).ok_or(DalvikError::BadArrayType)?;
+                continue;
+            }
+            if source_is_array {
+                return Ok(false);
+            }
+            if !source.starts_with(b"L") || !target.starts_with(b"L") {
+                return Ok(false);
+            }
+            if let Some(class_def) = self.class_def_index_for_descriptor(source) {
+                return Ok(self.class_chain_matches(class_def, target));
+            }
+            return Ok(false);
+        }
     }
 
     fn object_mut(&mut self, handle: u64) -> Result<&mut Object, DalvikError> {
@@ -1475,6 +1549,7 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
         DalvikError::NullReference => Some(b"Ljava/lang/NullPointerException;"),
                     DalvikError::NegativeArrayLength => Some(b"Ljava/lang/NegativeArraySizeException;"),
             DalvikError::ClassCast => Some(b"Ljava/lang/ClassCastException;"),
+            DalvikError::ArrayStore => Some(b"Ljava/lang/ArrayStoreException;"),
             _ => None,
     }
 }

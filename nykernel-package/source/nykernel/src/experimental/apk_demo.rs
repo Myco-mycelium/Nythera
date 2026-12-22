@@ -28,6 +28,7 @@ static THROW_DEX: &[u8] = include_bytes!("../../userprog/classes_throw.dex");
 static SUPER_DEX: &[u8] = include_bytes!("../../userprog/classes_super.dex");
 static INTERFACE_DEX: &[u8] = include_bytes!("../../userprog/classes_interface.dex");
 static TYPE_DEX: &[u8] = include_bytes!("../../userprog/classes_type.dex");
+static COV_DEX: &[u8] = include_bytes!("../../userprog/classes_cov.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -672,6 +673,34 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_cov() -> bool {
+    let mut vm = match Vm::new(COV_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_cov.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/CovFlow;";
+    let store = vm.invoke_static(flow, b"covStore", &[]);
+    let store_ok = vm.invoke_static(flow, b"covStoreOk", &[]);
+    let types = vm.invoke_static(flow, b"covType", &[]);
+    let cast_bad = vm.invoke_static(flow, b"covCastBad", &[]);
+    let ok = store == Ok(11)
+        && store_ok == Ok(5)
+        && types == Ok(4)
+        && cast_bad == Ok(12);
+    serial_println!(
+        "  experimental apk-demo: Dalvik array covariance -- Dog[] cast Animal[] storing Cat {} (expect 11), storing Dog {} (expect 5), covariance instanceof sum {} (expect 4), Dog[] cast Cat[] {} (expect 12) -- {}",
+        verdict(store == Ok(11)),
+        verdict(store_ok == Ok(5)),
+        verdict(types == Ok(4)),
+        verdict(cast_bad == Ok(12)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_launch() -> bool {
     let launch = match Archive::new(LAUNCH_APK) {
         Ok(archive) => archive,
@@ -787,6 +816,7 @@ pub fn run() -> bool {
     let super_ok = run_super();
     let interface_ok = run_interface();
     let type_ok = run_type();
+    let cov_ok = run_cov();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -800,12 +830,13 @@ pub fn run() -> bool {
         && super_ok
         && interface_ok
         && type_ok
+        && cov_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -815,6 +846,7 @@ pub fn run() -> bool {
         verdict(super_ok),
         verdict(interface_ok),
         verdict(type_ok),
+        verdict(cov_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
