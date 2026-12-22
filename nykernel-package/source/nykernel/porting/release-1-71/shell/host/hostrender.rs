@@ -1,5 +1,7 @@
 // Host driver: renders the shell (the SAME ui.rs the kernel runs) at W x H, prints "<hash> <class> <cols> <rows> <tiles>" and optionally writes a PPM.
 #![allow(dead_code)]
+// ui.rs uses alloc::vec::Vec even in this std build.
+extern crate alloc;
 #[path = "../src/font_data.rs"] mod font_data;
 #[path = "../src/ui.rs"] mod ui;
 use std::io::Write;
