@@ -34,6 +34,7 @@ static MONITOR_DEX: &[u8] = include_bytes!("../../userprog/classes_monitor.dex")
 static STRINGOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_stringops.dex");
 static BUILDER_DEX: &[u8] = include_bytes!("../../userprog/classes_builder.dex");
 static INTEGER_DEX: &[u8] = include_bytes!("../../userprog/classes_integer.dex");
+static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -678,6 +679,39 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_math() -> bool {
+    let mut vm = match Vm::new(MATH_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_math.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MathFlow;";
+    let abs_neg = vm.invoke_static(flow, b"absNeg", &[]);
+    let abs_min = vm.invoke_static(flow, b"absMin", &[]);
+    let min = vm.invoke_static(flow, b"minTest", &[]);
+    let max = vm.invoke_static(flow, b"maxTest", &[]);
+    let abs_long = vm.invoke_static(flow, b"absLongTest", &[]);
+    let min_expected = (-3i64) as u64;
+    let min_int_expected = (i32::MIN as i64) as u64;
+    let ok = abs_neg == Ok(42)
+        && abs_min == Ok(min_int_expected)
+        && min == Ok(min_expected)
+        && max == Ok(min_expected)
+        && abs_long == Ok(1234);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Math bridge -- abs(-42) {} (expect 42), abs(MIN_VALUE) {} (expect MIN_VALUE), min(7,-3) {} (expect -3), max(-7,-3) {} (expect -3), abs(-1234L) {} (expect 1234) -- {}",
+        verdict(abs_neg == Ok(42)),
+        verdict(abs_min == Ok(min_int_expected)),
+        verdict(min == Ok(min_expected)),
+        verdict(max == Ok(min_expected)),
+        verdict(abs_long == Ok(1234)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -994,6 +1028,7 @@ pub fn run() -> bool {
     let stringops_ok = run_stringops();
     let builder_ok = run_builder();
     let integer_ok = run_integer();
+    let math_ok = run_math();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -1013,12 +1048,13 @@ pub fn run() -> bool {
         && stringops_ok
         && builder_ok
         && integer_ok
+        && math_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1034,6 +1070,7 @@ pub fn run() -> bool {
         verdict(stringops_ok),
         verdict(builder_ok),
         verdict(integer_ok),
+        verdict(math_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),

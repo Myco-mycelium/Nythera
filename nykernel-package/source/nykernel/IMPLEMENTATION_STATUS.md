@@ -10088,3 +10088,21 @@ proves on every boot: `parseInt("123")` returns 123, `parseInt("-42")` returns
 `NumberFormatException`, and `"999999999999"` catches `NumberFormatException`.
 Other Integer methods, other wrapper classes, ART, JNI and the Android
 framework remain unsupported.
+
+### Dalvik Math bridge and wide invoke arity (2026-12-22)
+
+The external-method bridge now serves `java.lang.Math.abs(I)`,
+`java.lang.Math.abs(J)`, `java.lang.Math.min(II)` and `java.lang.Math.max(II)`
+with real integer and long arithmetic. `abs(Integer.MIN_VALUE)` wraps to
+`Integer.MIN_VALUE`, matching Java.
+
+`userprog/classes_math.dex` (built by `tools/make_math_fixture.py`) proves on
+every boot: `abs(-42)` is 42, `abs(MIN_VALUE)` is `MIN_VALUE`, `min(7,-3)` and
+`max(-7,-3)` are -3, and `abs(-1234L)` is 1234.
+
+This increment also fixed the DEX invoke arity check: an `invoke-*` register
+list counts argument WORDS, so a `long` or `double` parameter takes two
+registers. The decoder previously counted one per parameter and refused valid
+wide invokes; the interpreter already read them as register pairs. Other Math
+methods, other wrapper classes, ART, JNI and the Android framework remain
+unsupported.

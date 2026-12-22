@@ -1684,6 +1684,42 @@ impl<'a> Vm<'a> {
                 .count();
             return Ok(units as u64);
         }
+        // java.lang.Math integer/long helpers.
+        if static_call && class_descriptor == b"Ljava/lang/Math;" {
+            if method_name == b"abs" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"I" {
+                    let value = args[0] as u32 as i32;
+                    return Ok(value.wrapping_abs() as u32 as u64);
+                }
+                if param == b"J" {
+                    let value = args[0] as i64;
+                    return Ok(value.wrapping_abs() as u64);
+                }
+            }
+            if (method_name == b"min" || method_name == b"max")
+                && params.len() == 2
+                && args.len() == 2
+            {
+                let param0 = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                let param1 = dex::type_descriptor(self.data, params[1])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param0 == b"I" && param1 == b"I" {
+                    let a = args[0] as u32 as i32;
+                    let b = args[1] as u32 as i32;
+                    let result = if method_name == b"min" {
+                        if a < b { a } else { b }
+                    } else if a > b {
+                        a
+                    } else {
+                        b
+                    };
+                    return Ok(result as u32 as u64);
+                }
+            }
+        }
         // java.lang.Integer parseInt/toString read and build real text.
         if static_call && class_descriptor == b"Ljava/lang/Integer;" {
             if method_name == b"parseInt" && params.len() == 1 && args.len() == 1 {

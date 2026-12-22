@@ -576,9 +576,10 @@ pub enum DexError {
     /// handler in the middle of a multi-unit instruction executes half of it.
     CatchAddressNotAligned,
     /// An `invoke-*` whose encoded register count does not fit the CALLEE's
-    /// prototype: one register per parameter, plus the receiver unless the
-    /// invoke is static. The target is resolved through `method_ids`, so this
-    /// is a claim the file's own tables answer rather than a shape guess.
+    /// prototype: one register word per parameter (two for `long`/`double`),
+    /// plus the receiver unless the invoke is static. The target is resolved
+    /// through `method_ids`, so this is a claim the file's own tables answer
+    /// rather than a shape guess.
     InvokeArityMismatch,
     /// A payload pseudo-opcode at an odd code-unit address. `packed-switch`,
     /// `sparse-switch` and `fill-array-data` payloads are 4-byte aligned by the
@@ -2576,8 +2577,9 @@ fn opcode_index_space(opcode: u8) -> IndexSpace {
 ///   multi-unit instruction's operands is the classic hand-written-decoder
 ///   error, and it is invisible to a check that only bounds the target.
 /// - **Invokes match their callee.** An `invoke-*`'s encoded register count is
-///   compared with the target method's prototype: one register per parameter,
-///   plus the receiver unless the invoke is static. The target is resolved
+///   compared with the target method's prototype: one register word per
+///   parameter (two for `long`/`double`), plus the receiver unless the invoke
+///   is static. The target is resolved
 ///   through `method_ids`, so an arity claim is answered by the file's own
 ///   tables. `filled-new-array` carries a count of elements, not arguments, and
 ///   is not held to this rule.
@@ -3407,7 +3409,11 @@ fn register_range(first: u16, count: usize) -> Result<Vec<u16>, DexError> {
 fn invoke_register_count(data: &[u8], method: u32, opcode: u8) -> Result<u32, DexError> {
     let resolved = method_id(data, method)?;
     let proto = proto_id(data, resolved.proto_idx)?;
-    let mut expected = type_list(data, proto.parameters_off)?.len() as u32;
+    let mut expected = 0u32;
+    for type_idx in type_list(data, proto.parameters_off)? {
+        let descriptor = type_descriptor(data, type_idx)?;
+        expected += if descriptor == b"J" || descriptor == b"D" { 2 } else { 1 };
+    }
     if !matches!(opcode, 0x71 | 0x77) {
         expected += 1;
     }
