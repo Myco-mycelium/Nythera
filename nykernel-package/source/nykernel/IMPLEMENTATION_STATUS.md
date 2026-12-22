@@ -10106,3 +10106,21 @@ registers. The decoder previously counted one per parameter and refused valid
 wide invokes; the interpreter already read them as register pairs. Other Math
 methods, other wrapper classes, ART, JNI and the Android framework remain
 unsupported.
+
+### Dalvik System.arraycopy bridge (2026-12-22)
+
+The external-method bridge now serves `java.lang.System.arraycopy` over real
+heap arrays. It copies the source slice through a temporary buffer so
+overlapping ranges are safe. Null source or destination raises catchable
+`NullPointerException`; negative positions/length or ranges past an array
+raise catchable `ArrayIndexOutOfBoundsException`. Primitive arrays copy only
+to the same primitive component type, reference arrays copy per element with
+assignability checks, and a primitive-to-reference copy or a bad element raises
+catchable `ArrayStoreException`.
+
+`userprog/classes_system.dex` (built by `tools/make_system_fixture.py`) proves
+on every boot: overlapping int copy results in index 2 equal to 4; null source,
+out-of-bounds length, int[] to String[], and Object[] holding a non-String
+each catch the right exception; and copying a String[] lets `String.length()`
+return 1. Other System methods, ART, JNI and the Android framework remain
+unsupported.

@@ -1634,6 +1634,93 @@ impl<'a> Vm<'a> {
         args: &[u64],
         static_call: bool,
     ) -> Result<u64, DalvikError> {
+        // java.lang.System.arraycopy copies real array slots with Java's
+        // null, bounds, overlap and element-type rules.
+        if static_call
+            && class_descriptor == b"Ljava/lang/System;"
+            && method_name == b"arraycopy"
+            && params.len() == 5
+            && args.len() == 5
+        {
+            let descriptors = [
+                b"Ljava/lang/Object;".as_slice(),
+                b"I",
+                b"Ljava/lang/Object;",
+                b"I",
+                b"I",
+            ];
+            for (index, param) in params.iter().enumerate() {
+                let descriptor = dex::type_descriptor(self.data, *param)
+                    .map_err(|_| DalvikError::BadDex)?;
+                if descriptor != descriptors[index] {
+                    return Err(DalvikError::ExternalCall(method_idx));
+                }
+            }
+            if args[0] == 0 || args[2] == 0 {
+                return Err(DalvikError::NullReference);
+            }
+            let src_pos = args[1] as u32 as i32;
+            let dst_pos = args[3] as u32 as i32;
+            let length = args[4] as u32 as i32;
+            if src_pos < 0 || dst_pos < 0 || length < 0 {
+                return Err(DalvikError::ArrayIndexOutOfBounds);
+            }
+            let (values, src_is_ref) = {
+                let src = self.object(args[0])?;
+                let src_type = src.array_type.ok_or(DalvikError::ArrayStore)?;
+                let src_array = src.array.as_ref().ok_or(DalvikError::ArrayStore)?;
+                let src_end = (src_pos as usize)
+                    .checked_add(length as usize)
+                    .ok_or(DalvikError::ArrayIndexOutOfBounds)?;
+                if src_end > src_array.len() {
+                    return Err(DalvikError::ArrayIndexOutOfBounds);
+                }
+                let descriptor = dex::type_descriptor(self.data, src_type)
+                    .map_err(|_| DalvikError::BadDex)?;
+                let element = descriptor.get(1..).ok_or(DalvikError::BadArrayType)?;
+                let is_ref = element.starts_with(b"L") || element.starts_with(b"[");
+                (src_array[src_pos as usize..src_end].to_vec(), is_ref)
+            };
+            let dst_object = self.object(args[2])?;
+            let dst_type = dst_object.array_type.ok_or(DalvikError::ArrayStore)?;
+            let dst_len = dst_object
+                .array
+                .as_ref()
+                .ok_or(DalvikError::ArrayStore)?
+                .len();
+            let dst_end = (dst_pos as usize)
+                .checked_add(length as usize)
+                .ok_or(DalvikError::ArrayIndexOutOfBounds)?;
+            if dst_end > dst_len {
+                return Err(DalvikError::ArrayIndexOutOfBounds);
+            }
+            let src_desc = dex::type_descriptor(
+                self.data,
+                self.object(args[0])?.array_type.ok_or(DalvikError::ArrayStore)?,
+            )
+            .map_err(|_| DalvikError::BadDex)?;
+            let dst_desc = dex::type_descriptor(self.data, dst_type)
+                .map_err(|_| DalvikError::BadDex)?;
+            let src_element = src_desc.get(1..).ok_or(DalvikError::BadArrayType)?;
+            let dst_element = dst_desc.get(1..).ok_or(DalvikError::BadArrayType)?;
+            let dst_is_ref = dst_element.starts_with(b"L") || dst_element.starts_with(b"[");
+            if dst_is_ref {
+                if !src_is_ref {
+                    return Err(DalvikError::ArrayStore);
+                }
+                for value in &values {
+                    if *value != 0 && !self.value_is_descriptor_instance(*value, dst_element)? {
+                        return Err(DalvikError::ArrayStore);
+                    }
+                }
+            } else if src_element != dst_element {
+                return Err(DalvikError::ArrayStore);
+            }
+            let dst_mut = self.object_mut(args[2])?;
+            let dst_array = dst_mut.array.as_mut().ok_or(DalvikError::ArrayStore)?;
+            dst_array[dst_pos as usize..dst_end].copy_from_slice(&values);
+            return Ok(0);
+        }
         // java.lang.Object.<init>()V has an empty Java-defined body.
         if class_descriptor == b"Ljava/lang/Object;"
             && method_name == b"<init>"

@@ -35,6 +35,7 @@ static STRINGOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_stringops.d
 static BUILDER_DEX: &[u8] = include_bytes!("../../userprog/classes_builder.dex");
 static INTEGER_DEX: &[u8] = include_bytes!("../../userprog/classes_integer.dex");
 static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
+static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -679,6 +680,40 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_system() -> bool {
+    let mut vm = match Vm::new(SYSTEM_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_system.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/SystemFlow;";
+    let overlap = vm.invoke_static(flow, b"overlapTest", &[]);
+    let null = vm.invoke_static(flow, b"nullTest", &[]);
+    let bounds = vm.invoke_static(flow, b"boundsTest", &[]);
+    let type_mismatch = vm.invoke_static(flow, b"typeMismatchTest", &[]);
+    let element_mismatch = vm.invoke_static(flow, b"elementMismatchTest", &[]);
+    let ref_copy = vm.invoke_static(flow, b"refCopyTest", &[]);
+    let ok = overlap == Ok(4)
+        && null == Ok(1)
+        && bounds == Ok(1)
+        && type_mismatch == Ok(1)
+        && element_mismatch == Ok(1)
+        && ref_copy == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik arraycopy -- overlap {} (expect 4), null source catch {} (expect 1), bounds catch {} (expect 1), primitive/reference mismatch catch {} (expect 1), element mismatch catch {} (expect 1), reference copy {} (expect 1) -- {}",
+        verdict(overlap == Ok(4)),
+        verdict(null == Ok(1)),
+        verdict(bounds == Ok(1)),
+        verdict(type_mismatch == Ok(1)),
+        verdict(element_mismatch == Ok(1)),
+        verdict(ref_copy == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_math() -> bool {
     let mut vm = match Vm::new(MATH_DEX) {
         Ok(value) => value,
@@ -1029,6 +1064,7 @@ pub fn run() -> bool {
     let builder_ok = run_builder();
     let integer_ok = run_integer();
     let math_ok = run_math();
+    let system_ok = run_system();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -1049,12 +1085,13 @@ pub fn run() -> bool {
         && builder_ok
         && integer_ok
         && math_ok
+        && system_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1071,6 +1108,7 @@ pub fn run() -> bool {
         verdict(builder_ok),
         verdict(integer_ok),
         verdict(math_ok),
+        verdict(system_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
