@@ -131,9 +131,9 @@ it does not) -- and names the broken assumption instead of leaving a 127 or a
 hang. All three boot gates run it first (`--quiet`), so a missing requirement
 fails at the top with a sentence rather than in the middle with a 127. A
 missing `grub-mkrescue` is the one case it reports instead of failing: the
-disc gates fall back to `grub-mkimage`, so the environment stays READY and a
-`blocked gates` line names the four gates that build their own test ISO and
-cannot run on that host.
+disc and test-image gates fall back to `grub-mkimage` + `xorriso`, so the
+environment stays READY; only when `xorriso` is also missing does a
+`blocked gates` line name the gates that cannot build their own test ISO.
 
 `build.sh` runs two style gates on every build, so all four boot gates inherit
 them. Both skip cleanly when clippy is absent (install it with `rustup

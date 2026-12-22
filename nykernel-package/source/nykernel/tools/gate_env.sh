@@ -22,9 +22,10 @@
 #     versions that can do multiboot2 + the device modes.
 #   * grub-mkrescue is a Unix shell wrapper over grub-mkimage + xorriso with no
 #     Windows build, so a Git Bash/MSYS2 host has the module tree but not the
-#     wrapper. The disc gates fall back to grub-mkimage (that is how dist/ was
-#     built); the gates that assemble their own throwaway ISO cannot, and are
-#     named on a "blocked gates" line instead of failing the whole run.
+#     wrapper. The disc and test-image gates fall back to grub-mkimage +
+#     xorriso (that is how dist/ was built); only a host missing xorriso too has
+#     that fallback blocked, and those gates are named on a "blocked gates"
+#     line instead of failing the whole run.
 #
 # Exit: 0 if the gates can run here, 1 if a hard requirement is missing.
 # Warnings never fail the run, and a gate that cannot run is named on a
@@ -71,18 +72,22 @@ need cargo "the kernel cannot build without it"
 need rustc
 need python3 "tools/check_svc84_ledger.py and tools/lint_ratchet.py need it"
 need qemu-system-x86_64 "all three boot gates need it"
-# grub-mkrescue assembles the throwaway test ISOs four gates boot. It is a
-# separate Linux package (grub-pc-bin) and has no Windows build, so its absence
-# is a normal host shape, not a broken environment: the disc gates do not use
-# it -- make_live_iso.sh falls back to grub-mkimage, which is how dist/ was
-# produced here. What it costs is the four gates that build their own ISO, and
-# they are named once, on the blocked-gates line below.
+# grub-mkrescue assembles the discs and the throwaway test ISOs the boot gates
+# use. It is a separate Linux package (grub-pc-bin) and has no Windows build, so
+# its absence is a normal host shape, not a broken environment: make_live_iso.sh
+# and the gates that assemble their own ISO fall back to grub-mkimage + xorriso,
+# which is how dist/ was produced here. Only when xorriso is missing too are the
+# gates that build their own ISO named, once, on the blocked-gates line below.
 BLOCKED_GATES=""
 if command -v grub-mkrescue >/dev/null 2>&1; then
     ok "grub-mkrescue: $(grub-mkrescue --version 2>&1 | head -1)"
 elif command -v grub-mkimage >/dev/null 2>&1; then
-    BLOCKED_GATES="cursor_test.sh device_mode_test.sh svc84_proof_test.sh qemu_boot_test.sh"
-    warn "grub-mkrescue is not on PATH (grub-mkimage is: make_live_iso.sh still writes both discs); the gates that assemble their own test ISO are listed as blocked below"
+    if command -v xorriso >/dev/null 2>&1; then
+        ok "grub-mkimage + xorriso: $(grub-mkimage --version 2>&1 | head -1) (the disc and test-image gates fall back to this pair)"
+    else
+        BLOCKED_GATES="cursor_test.sh device_mode_test.sh svc84_proof_test.sh qemu_boot_test.sh usb_mouse_test.sh"
+        warn "grub-mkimage is on PATH but xorriso is not: the gates that assemble their own test ISO are listed as blocked below"
+    fi
 else
     bad "neither grub-mkrescue nor grub-mkimage is on PATH: no ISO can be assembled here, neither the discs nor a test image"
 fi
