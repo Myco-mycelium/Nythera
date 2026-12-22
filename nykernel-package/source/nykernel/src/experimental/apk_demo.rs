@@ -32,6 +32,7 @@ static COV_DEX: &[u8] = include_bytes!("../../userprog/classes_cov.dex");
 static MOVEEXC_DEX: &[u8] = include_bytes!("../../userprog/classes_moveexc.dex");
 static MONITOR_DEX: &[u8] = include_bytes!("../../userprog/classes_monitor.dex");
 static STRINGOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_stringops.dex");
+static BUILDER_DEX: &[u8] = include_bytes!("../../userprog/classes_builder.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -676,6 +677,34 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_builder() -> bool {
+    let mut vm = match Vm::new(BUILDER_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_builder.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/BuilderFlow;";
+    let build = vm.invoke_static(flow, b"buildTest", &[]);
+    let append_char = vm.invoke_static(flow, b"appendCharTest", &[]);
+    let length = vm.invoke_static(flow, b"lengthTest", &[]);
+    let type_test = vm.invoke_static(flow, b"typeTest", &[]);
+    let ok = build == Ok(1)
+        && append_char == Ok(233)
+        && length == Ok(3)
+        && type_test == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik StringBuilder -- append text+int+toString {} (expect 1), append char+charAt {} (expect 233), length {} (expect 3), instanceof CharSequence {} (expect 1) -- {}",
+        verdict(build == Ok(1)),
+        verdict(append_char == Ok(233)),
+        verdict(length == Ok(3)),
+        verdict(type_test == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_stringops() -> bool {
     let mut vm = match Vm::new(STRINGOPS_DEX) {
         Ok(value) => value,
@@ -931,6 +960,7 @@ pub fn run() -> bool {
     let moveexc_ok = run_moveexc();
     let monitor_ok = run_monitor();
     let stringops_ok = run_stringops();
+    let builder_ok = run_builder();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -948,12 +978,13 @@ pub fn run() -> bool {
         && moveexc_ok
         && monitor_ok
         && stringops_ok
+        && builder_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -967,6 +998,7 @@ pub fn run() -> bool {
         verdict(moveexc_ok),
         verdict(monitor_ok),
         verdict(stringops_ok),
+        verdict(builder_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),

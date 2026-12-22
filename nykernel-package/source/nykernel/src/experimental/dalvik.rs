@@ -134,6 +134,10 @@ struct Object {
     string_index: Option<u32>,
     /// Set for a string built at runtime (substring, concat): its MUTF-8 bytes.
     owned_string: Option<Vec<u8>>,
+    /// Set for a synthetic `java.lang.StringBuilder` handle: its byte buffer.
+    builder_text: Option<Vec<u8>>,
+    /// Set for a synthetic external-class handle (not defined in the DEX).
+    external_class: Option<&'static [u8]>,
     /// Set only for an array handle: one slot per element.
     array: Option<Vec<u64>>,
     /// Set only for an array handle: its array type index in `type_ids`.
@@ -272,6 +276,8 @@ impl<'a> Vm<'a> {
             fields: vec![0; self.field_count as usize],
             string_index: None,
             owned_string: None,
+            builder_text: None,
+            external_class: None,
             array: None,
             array_type: None,
             class_object: None,
@@ -287,6 +293,25 @@ impl<'a> Vm<'a> {
             fields: Vec::new(),
             string_index: Some(string_index),
             owned_string: None,
+            builder_text: None,
+            external_class: None,
+            array: None,
+            array_type: None,
+            class_object: None,
+            exception_descriptor: None,
+            monitor_depth: 0,
+        });
+        self.heap.len() as u64
+    }
+
+    fn allocate_string_builder(&mut self) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            owned_string: None,
+            builder_text: Some(Vec::new()),
+            external_class: Some(b"Ljava/lang/StringBuilder;"),
             array: None,
             array_type: None,
             class_object: None,
@@ -302,6 +327,8 @@ impl<'a> Vm<'a> {
             fields: Vec::new(),
             string_index: None,
             owned_string: Some(bytes),
+            builder_text: None,
+            external_class: None,
             array: None,
             array_type: None,
             class_object: None,
@@ -321,6 +348,8 @@ impl<'a> Vm<'a> {
             fields: Vec::new(),
             string_index: None,
             owned_string: None,
+            builder_text: None,
+            external_class: None,
             array: Some(data),
             array_type: Some(array_type),
             class_object: None,
@@ -336,6 +365,8 @@ impl<'a> Vm<'a> {
             fields: Vec::new(),
             string_index: None,
             owned_string: None,
+            builder_text: None,
+            external_class: None,
             array: None,
             array_type: None,
             class_object: Some(type_index),
@@ -824,11 +855,16 @@ impl<'a> Vm<'a> {
                             regs[a] = handle;
                         }
                         0x22 if *space == IndexSpace::Type => {
-                            let class_def = self
-                                .class_def_index_for_type(*index)
-                                .ok_or(DalvikError::ClassNotFound(*index))?;
-                            self.ensure_class_initialized(class_def)?;
-                            regs[a] = self.allocate(class_def);
+                            let descriptor = dex::type_descriptor(self.data, *index)
+                                .map_err(|_| DalvikError::BadDex)?;
+                            if let Some(class_def) = self.class_def_index_for_type(*index) {
+                                self.ensure_class_initialized(class_def)?;
+                                regs[a] = self.allocate(class_def);
+                            } else if descriptor == b"Ljava/lang/StringBuilder;" {
+                                regs[a] = self.allocate_string_builder();
+                            } else {
+                                return Err(DalvikError::ClassNotFound(*index));
+                            }
                         }
                         0x23 if *space == IndexSpace::Type => {
                             // new-array vA, vB, type@CCCC
@@ -1191,6 +1227,8 @@ impl<'a> Vm<'a> {
                     fields: Vec::new(),
                     string_index: None,
                     owned_string: None,
+                    builder_text: None,
+                    external_class: None,
                     array: None,
                     array_type: None,
                     class_object: None,
@@ -1292,6 +1330,12 @@ impl<'a> Vm<'a> {
             let source_element = source.get(1..).ok_or(DalvikError::BadArrayType)?;
             let target_element = target.get(1..).ok_or(DalvikError::BadArrayType)?;
             return self.array_element_assignable(source_element, target_element);
+        }
+        if let Some(descriptor) = object.external_class {
+            return Ok(target == descriptor
+                || target == b"Ljava/lang/Object;"
+                || (descriptor == b"Ljava/lang/StringBuilder;"
+                    && target == b"Ljava/lang/CharSequence;"));
         }
         if object.string_index.is_some() || object.owned_string.is_some() {
             return Ok(target == b"Ljava/lang/String;" || target == b"Ljava/lang/Object;");
@@ -1638,6 +1682,65 @@ impl<'a> Vm<'a> {
                 .count();
             return Ok(units as u64);
         }
+        // java.lang.StringBuilder is a synthetic external class with a real
+        // mutable byte buffer on its heap handle.
+        if !static_call && class_descriptor == b"Ljava/lang/StringBuilder;" {
+            let handle = receiver.ok_or(DalvikError::BadArguments)?;
+            match (method_name, params.len(), args.len()) {
+                (b"<init>", 0, 0) => {
+                    let object = self.object_mut(handle)?;
+                    let buffer = object.builder_text.as_mut().ok_or(DalvikError::BadArguments)?;
+                    buffer.clear();
+                    return Ok(0);
+                }
+                (b"append", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let bytes = match param {
+                        b"Ljava/lang/String;" => self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec(),
+                        b"I" => {
+                            let mut decimal = Vec::new();
+                            append_i32_decimal(&mut decimal, args[0] as u32 as i32);
+                            decimal
+                        }
+                        b"C" => mutf8_from_units(&[args[0] as u16]),
+                        _ => return Err(DalvikError::BadArguments),
+                    };
+                    let object = self.object_mut(handle)?;
+                    object
+                        .builder_text
+                        .as_mut()
+                        .ok_or(DalvikError::BadArguments)?
+                        .extend_from_slice(&bytes);
+                    return Ok(handle);
+                }
+                (b"toString", 0, 0) => {
+                    let bytes = self
+                        .object(handle)?
+                        .builder_text
+                        .as_ref()
+                        .ok_or(DalvikError::BadArguments)?
+                        .clone();
+                    return Ok(self.allocate_owned_string(bytes));
+                }
+                (b"length", 0, 0) => {
+                    let bytes = self
+                        .object(handle)?
+                        .builder_text
+                        .as_ref()
+                        .ok_or(DalvikError::BadArguments)?;
+                    let units = bytes
+                        .iter()
+                        .filter(|byte| (**byte & 0xC0) != 0x80)
+                        .count();
+                    return Ok(units as u64);
+                }
+                _ => {}
+            }
+        }
         // String methods read the real MUTF-8 bytes of the DEX string table or
         // of a runtime-built string handle.
         if !static_call && class_descriptor == b"Ljava/lang/String;" {
@@ -1760,6 +1863,29 @@ fn mutf8_utf16_units(bytes: &[u8]) -> Vec<u16> {
         }
     }
     units
+}
+
+/// Appends the decimal text of `value` to `buffer`.
+fn append_i32_decimal(buffer: &mut Vec<u8>, value: i32) {
+    let mut number = value as i64;
+    if number < 0 {
+        buffer.push(b'-');
+        number = -number;
+    }
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    loop {
+        digits[count] = b'0' + (number % 10) as u8;
+        count += 1;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        buffer.push(digits[count]);
+    }
 }
 
 /// Encodes UTF-16 code units as MUTF-8 bytes (NUL is the two-byte form).

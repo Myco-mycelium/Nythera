@@ -10057,3 +10057,19 @@ now also proves on every boot: `"hello".substring(1,4)` equals `"ell"`,
 and `"hello".substring(4,1)` catches `StringIndexOutOfBoundsException`.
 Most other String methods, ART, JNI and the Android framework remain
 unsupported.
+
+### Dalvik StringBuilder bridge (2026-12-22)
+
+`new-instance Ljava/lang/StringBuilder;` now allocates a synthetic external
+object with a real mutable MUTF-8 byte buffer on its heap handle (other
+undefined classes remain `ClassNotFound`). The bridge serves `<init>()V`,
+`append(String)`, `append(I)`, `append(C)`, `length()` (UTF-16 code units)
+and `toString()` (returns a new runtime-built string handle). A builder is
+assignable to `StringBuilder`, `CharSequence` and `Object` for type checks.
+
+`userprog/classes_builder.dex` (built by `tools/make_builder_fixture.py`)
+proves on every boot: append `"n="`, append int `42`, `toString().equals("n=42")`
+returns 1; append char 233, `toString().charAt(0)` returns 233; append `"abc"`
+then builder `length()` returns 3; and `new StringBuilder instanceof
+CharSequence` returns 1. Other StringBuilder methods, external class loading,
+ART, JNI and the Android framework remain unsupported.
