@@ -19,9 +19,11 @@
 #                 screenshot has no leftover arrow pixels. It sends
 #                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
 #                 requires each shell request line plus QEMU exit. It also
-#                 opens the live shell's file console (F2) and types the
-#                 status commands and a save/read/list/delete sequence into
-#                 the in-memory filesystem, requiring each memfs serial line.
+#                 opens the live shell's file console (F2), types the
+#                 status commands and a save/read/list/delete sequence for
+#                 notes.txt in the in-memory filesystem, requiring each memfs
+#                 serial line, then closes the console and requires the panel
+#                 refresh line.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -1132,18 +1134,20 @@ memfs_console_check() {
 
     # Send one console command: each character as a key, then Enter. A short
     # pause between keys lets the IRQ deliver each make/break pair in order.
-    # Capitals go through Shift so the console's own Shift handling is tested.
+    # Capitals and the underscore go through Shift so the console's own Shift
+    # handling is tested, and the dot and hyphen use QEMU's key names.
     send_console_line() {
         local text="$1" ch key pos
         for ((pos = 0; pos < ${#text}; pos++)); do
             ch="${text:pos:1}"
-            if [[ "$ch" == " " ]]; then
-                key="spc"
-            elif [[ "$ch" == [A-Z] ]]; then
-                key="shift-${ch,,}"
-            else
-                key="$ch"
-            fi
+            case "$ch" in
+                " ") key="spc" ;;
+                [A-Z]) key="shift-${ch,,}" ;;
+                ".") key="dot" ;;
+                "-") key="minus" ;;
+                "_") key="shift-minus" ;;
+                *) key="$ch" ;;
+            esac
             printf 'sendkey %s\n' "$key" >&3
             sleep 0.08
         done
@@ -1199,24 +1203,28 @@ memfs_console_check() {
         wait_serial "memfs: console output cleared" || failure="clear did not clear the console output"
     fi
     if [[ -z "$failure" ]]; then
-        send_console_line "save notes Hello world"
-        wait_serial "memfs: saved notes (11 bytes)" || failure="save did not store notes (11 bytes)"
+        send_console_line "save notes.txt Hello_world-1"
+        wait_serial "memfs: saved notes.txt (13 bytes)" || failure="save did not store notes.txt (13 bytes)"
     fi
     if [[ -z "$failure" ]]; then
-        send_console_line "read notes"
-        wait_serial "memfs: read notes (11 bytes): Hello world" || failure="read did not return the saved text"
+        send_console_line "read notes.txt"
+        wait_serial "memfs: read notes.txt (13 bytes): Hello_world-1" || failure="read did not return the saved text"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "list"
-        wait_serial "memfs: list -- 1 file(s), 11 bytes, names: notes" || failure="list did not name notes with its size"
+        wait_serial "memfs: list -- 1 file(s), 13 bytes, names: notes.txt" || failure="list did not name notes.txt with its size"
     fi
     if [[ -z "$failure" ]]; then
-        send_console_line "delete notes"
-        wait_serial "memfs: deleted notes" || failure="delete did not remove notes"
+        send_console_line "delete notes.txt"
+        wait_serial "memfs: deleted notes.txt" || failure="delete did not remove notes.txt"
     fi
     if [[ -z "$failure" ]]; then
-        send_console_line "read notes"
-        wait_serial "memfs: read notes failed: not found" || failure="read after delete did not report not found"
+        send_console_line "read notes.txt"
+        wait_serial "memfs: read notes.txt failed: not found" || failure="read after delete did not report not found"
+    fi
+    if [[ -z "$failure" ]]; then
+        printf 'sendkey esc\n' >&3
+        wait_serial "shell: panels refreshed" || failure="closing the console did not refresh the shell panels"
     fi
 
     cleanup_memfs
@@ -1224,7 +1232,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: live status commands (help, time, date, uptime, mem, identity, mode, clear) and save, read, list and delete reached the live shell"
+    ok "the filesystem check: live status commands (help, time, date, uptime, mem, identity, mode, clear), save/read/list/delete of notes.txt, and the panel refresh on console close reached the live shell"
 }
 
 # The power keys are part of the --boot gate: Ctrl+Alt+Del must reset the VM

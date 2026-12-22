@@ -247,6 +247,9 @@ const CONSOLE_MAX_OUTPUT_LINES: usize = 6;
 /// without a whole-chrome repaint.
 struct Console {
     open: bool,
+    /// Set when a command changes the in-memory files, so closing the
+    /// console repaints the panels it covered with fresh kernel state.
+    files_changed: bool,
     input: Vec<u8>,
     output: Vec<u8>,
     rect: (u32, u32, u32, u32),
@@ -257,6 +260,7 @@ impl Console {
     fn new() -> Self {
         Console {
             open: false,
+            files_changed: false,
             input: Vec::new(),
             output: Vec::new(),
             rect: (0, 0, 0, 0),
@@ -265,9 +269,9 @@ impl Console {
     }
 }
 
-/// Scancode set 1 make code -> the typed byte. Letters, digits, space and
-/// the colon are the characters the shell's 5x7 font can draw; Shift turns
-/// letters into capitals.
+/// Scancode set 1 make code -> the typed byte. Letters, digits, space, dot,
+/// hyphen and the colon are the characters the shell's 5x7 font can draw;
+/// Shift turns letters into capitals and the hyphen into an underscore.
 fn scancode_char(code: u8, shift: bool) -> Option<u8> {
     let ch = match code {
         0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r', 0x14 => b't',
@@ -280,9 +284,13 @@ fn scancode_char(code: u8, shift: bool) -> Option<u8> {
         0x07 => b'6', 0x08 => b'7', 0x09 => b'8', 0x0a => b'9', 0x0b => b'0',
         0x39 => b' ',
         0x27 => b':',
+        0x0c => b'-',
+        0x34 => b'.',
         _ => return None,
     };
-    if shift && ch.is_ascii_lowercase() {
+    if shift && ch == b'-' {
+        Some(b'_')
+    } else if shift && ch.is_ascii_lowercase() {
         Some(ch.to_ascii_uppercase())
     } else {
         Some(ch)
@@ -414,7 +422,10 @@ fn run_console_command(console: &mut Console) {
             crate::serial_println!("memfs: save failed: file name is empty");
         } else {
             match crate::memfs::write(name, data) {
-                Ok(count) => report(console, &format!("saved {} ({} bytes)", name_str, count)),
+                Ok(count) => {
+                    console.files_changed = true;
+                    report(console, &format!("saved {} ({} bytes)", name_str, count));
+                }
                 Err(err) => report(
                     console,
                     &format!("save {} failed: {}", name_str, err.as_str()),
@@ -450,7 +461,10 @@ fn run_console_command(console: &mut Console) {
             crate::serial_println!("memfs: delete failed: file name is empty");
         } else {
             match crate::memfs::remove(name) {
-                Ok(()) => report(console, &format!("deleted {}", name_str)),
+                Ok(()) => {
+                    console.files_changed = true;
+                    report(console, &format!("deleted {}", name_str));
+                }
                 Err(err) => report(
                     console,
                     &format!("delete {} failed: {}", name_str, err.as_str()),
@@ -599,6 +613,7 @@ fn console_open(console: &mut Console, fb: &mut Framebuffer, mode: crate::device
         }
     }
     console.open = true;
+    console.files_changed = false;
     console.input.clear();
     console.output.clear();
     let ready = format!(
@@ -614,23 +629,46 @@ fn console_open(console: &mut Console, fb: &mut Framebuffer, mode: crate::device
     );
 }
 
+/// Repaints the whole shell from current kernel state, so panels that were
+/// covered by the console (Notes, Recent Files, Monitor, Terminal) show the
+/// files as they are now. The device mode did not change, so this uses the
+/// identity application path instead of a full posture switch.
+fn refresh_panels(fb: &mut Framebuffer) {
+    let mode = crate::device_mode::current();
+    let skin = crate::platform_mode::apply(crate::platform_mode::current(), mode, fb);
+    crate::cursor::forget_arrow();
+    crate::serial_println!(
+        "shell: panels refreshed (surface hash {:#010x}, read-back {})",
+        skin.hash,
+        if skin.verified { "verified" } else { "MISMATCH" }
+    );
+}
+
 fn console_close(console: &mut Console, fb: &mut Framebuffer) {
     if !console.open {
         return;
     }
-    let (x, y, w, h) = console.rect;
-    let was = crate::cursor::suspend_arrow(fb);
-    let mut idx = 0usize;
-    for row in 0..h {
-        for col in 0..w {
-            if let Some(&px) = console.saved.get(idx) {
-                fb.put(x.saturating_add(col), y.saturating_add(row), px);
+    if console.files_changed {
+        // The saved pixels carry the panels from before the file changes;
+        // repaint from kernel state instead of restoring them.
+        console.open = false;
+        refresh_panels(fb);
+    } else {
+        let (x, y, w, h) = console.rect;
+        let was = crate::cursor::suspend_arrow(fb);
+        let mut idx = 0usize;
+        for row in 0..h {
+            for col in 0..w {
+                if let Some(&px) = console.saved.get(idx) {
+                    fb.put(x.saturating_add(col), y.saturating_add(row), px);
+                }
+                idx = idx.saturating_add(1);
             }
-            idx = idx.saturating_add(1);
         }
+        crate::cursor::resume_arrow(fb, was);
+        console.open = false;
     }
-    crate::cursor::resume_arrow(fb, was);
-    console.open = false;
+    console.files_changed = false;
     console.input.clear();
     console.output.clear();
     console.saved.clear();

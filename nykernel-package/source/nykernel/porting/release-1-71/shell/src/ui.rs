@@ -1866,6 +1866,9 @@ fn glyph5x7(ch: u8) -> [u8; 7] {
         b' ' => GLYPHS[26],
         b'0'..=b'9' => GLYPHS[27 + (ch - b'0') as usize],
         b':' => GLYPHS[37],
+        b'.' => GLYPHS[38],
+        b'-' => GLYPHS[39],
+        b'_' => GLYPHS[40],
         _ => GLYPHS[26],
     }
 }
