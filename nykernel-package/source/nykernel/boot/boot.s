@@ -99,7 +99,11 @@ p2_table:
     .skip IDENTITY_PD_COUNT * 4096   # one page directory per 1GiB span
 .align 16
 stack_bottom:
-    .skip 65536   # 64KiB early boot stack -- generous for pre-Rust setup
+    # 1MiB: the debug kernel's Dalvik interpreter needs ~6.6KiB of stack per
+    # nested call, so the boot self-test's recursion to MAX_DEPTH=64 needs
+    # ~420KiB. That overflowed the old 64KiB boot stack; 1MiB leaves room
+    # for the rest of early boot.
+    .skip 1048576
 stack_top:
 
 # Saved by the 32-bit entry so 64-bit code can pass them to Rust.
