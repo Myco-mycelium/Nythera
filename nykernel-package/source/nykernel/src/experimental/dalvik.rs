@@ -1834,6 +1834,53 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        // java.lang.String static factories build real runtime strings.
+        if static_call && class_descriptor == b"Ljava/lang/String;" {
+            if method_name == b"valueOf" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                match param {
+                    b"I" => {
+                        let mut decimal = Vec::new();
+                        append_i32_decimal(&mut decimal, args[0] as u32 as i32);
+                        return Ok(self.allocate_owned_string(decimal));
+                    }
+                    b"J" => {
+                        let mut decimal = Vec::new();
+                        append_i64_decimal(&mut decimal, args[0] as i64);
+                        return Ok(self.allocate_owned_string(decimal));
+                    }
+                    b"C" => {
+                        let text = mutf8_from_units(&[args[0] as u16]);
+                        return Ok(self.allocate_owned_string(text));
+                    }
+                    b"Z" => {
+                        let text = if args[0] as u32 != 0 {
+                            b"true".to_vec()
+                        } else {
+                            b"false".to_vec()
+                        };
+                        return Ok(self.allocate_owned_string(text));
+                    }
+                    b"Ljava/lang/Object;" | b"Ljava/lang/String;" => {
+                        if args[0] == 0 {
+                            return Ok(self.allocate_owned_string(b"null".to_vec()));
+                        }
+                        if self.string_bytes(args[0]).is_some() {
+                            return Ok(args[0]);
+                        }
+                        let builder_text = self
+                            .object(args[0])
+                            .ok()
+                            .and_then(|object| object.builder_text.clone());
+                        if let Some(text) = builder_text {
+                            return Ok(self.allocate_owned_string(text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // java.lang.StringBuilder is a synthetic external class with a real
         // mutable byte buffer on its heap handle.
         if !static_call && class_descriptor == b"Ljava/lang/StringBuilder;" {
@@ -2009,6 +2056,57 @@ impl<'a> Vm<'a> {
                         0
                     });
                 }
+                (b"trim", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let mut start = 0usize;
+                    let mut end = units.len();
+                    while start < end && units[start] <= 0x20 {
+                        start += 1;
+                    }
+                    while end > start && units[end - 1] <= 0x20 {
+                        end -= 1;
+                    }
+                    let text = mutf8_from_units(&units[start..end]);
+                    return Ok(self.allocate_owned_string(text));
+                }
+                (b"replace", 2, 2) => {
+                    let param0 = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param0 == b"C" {
+                        let old = args[0] as u16;
+                        let new = args[1] as u16;
+                        if old == new {
+                            return Ok(handle);
+                        }
+                        let units: Vec<u16> = mutf8_utf16_units(&bytes)
+                            .into_iter()
+                            .map(|unit| if unit == old { new } else { unit })
+                            .collect();
+                        let text = mutf8_from_units(&units);
+                        return Ok(self.allocate_owned_string(text));
+                    }
+                    if param0 == b"Ljava/lang/CharSequence;"
+                        || param0 == b"Ljava/lang/String;"
+                    {
+                        if args[0] == 0 || args[1] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let old_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let new_bytes = self
+                            .string_bytes(args[1])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let old_units = mutf8_utf16_units(&old_bytes);
+                        let new_units = mutf8_utf16_units(&new_bytes);
+                        let units = mutf8_utf16_units(&bytes);
+                        let replaced = replace_units(&units, &old_units, &new_units);
+                        let text = mutf8_from_units(&replaced);
+                        return Ok(self.allocate_owned_string(text));
+                    }
+                }
                 (b"toString", 0, 0) => return Ok(handle),
                 (b"isEmpty", 0, 0) => {
                     return Ok(if bytes.is_empty() { 1 } else { 0 });
@@ -2119,10 +2217,14 @@ fn find_code_point(units: &[u16], code_point: i32, from_end: bool) -> i32 {
 
 /// Appends the decimal text of `value` to `buffer`.
 fn append_i32_decimal(buffer: &mut Vec<u8>, value: i32) {
-    let mut number = value as i64;
-    if number < 0 {
+    append_i64_decimal(buffer, value as i64);
+}
+
+/// Appends the decimal text of a 64-bit `value` to `buffer`.
+fn append_i64_decimal(buffer: &mut Vec<u8>, value: i64) {
+    let mut number = value.unsigned_abs();
+    if value < 0 {
         buffer.push(b'-');
-        number = -number;
     }
     let mut digits = [0u8; 20];
     let mut count = 0usize;
@@ -2138,6 +2240,33 @@ fn append_i32_decimal(buffer: &mut Vec<u8>, value: i32) {
         count -= 1;
         buffer.push(digits[count]);
     }
+}
+
+/// Replaces every literal occurrence of `old` in UTF-16 `units` with `new`.
+/// An empty `old` inserts `new` at both ends and between every code unit.
+fn replace_units(units: &[u16], old: &[u16], new: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    if old.is_empty() {
+        out.extend_from_slice(new);
+        for &unit in units {
+            out.push(unit);
+            out.extend_from_slice(new);
+        }
+        return out;
+    }
+    let mut index = 0usize;
+    while index < units.len() {
+        if index + old.len() <= units.len()
+            && &units[index..index + old.len()] == old
+        {
+            out.extend_from_slice(new);
+            index += old.len();
+        } else {
+            out.push(units[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// Encodes UTF-16 code units as MUTF-8 bytes (NUL is the two-byte form).

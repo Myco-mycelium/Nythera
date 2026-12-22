@@ -37,6 +37,7 @@ static INTEGER_DEX: &[u8] = include_bytes!("../../userprog/classes_integer.dex")
 static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
+static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -728,6 +729,58 @@ fn run_strsearch() -> bool {
     ok
 }
 
+fn run_strconv() -> bool {
+    let mut vm = match Vm::new(STRCONV_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strconv.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StrConvFlow;";
+    let value_of_int = vm.invoke_static(flow, b"valueOfInt", &[]);
+    let value_of_long = vm.invoke_static(flow, b"valueOfLong", &[]);
+    let value_of_char = vm.invoke_static(flow, b"valueOfChar", &[]);
+    let value_of_true = vm.invoke_static(flow, b"valueOfBoolTrue", &[]);
+    let value_of_false = vm.invoke_static(flow, b"valueOfBoolFalse", &[]);
+    let value_of_string = vm.invoke_static(flow, b"valueOfString", &[]);
+    let value_of_null = vm.invoke_static(flow, b"valueOfNull", &[]);
+    let trim = vm.invoke_static(flow, b"trimTest", &[]);
+    let trim_empty = vm.invoke_static(flow, b"trimEmpty", &[]);
+    let replace_char = vm.invoke_static(flow, b"replaceChar", &[]);
+    let replace_string = vm.invoke_static(flow, b"replaceString", &[]);
+    let replace_empty = vm.invoke_static(flow, b"replaceEmpty", &[]);
+    let ok = value_of_int == Ok(1)
+        && value_of_long == Ok(1)
+        && value_of_char == Ok(1)
+        && value_of_true == Ok(1)
+        && value_of_false == Ok(1)
+        && value_of_string == Ok(1)
+        && value_of_null == Ok(1)
+        && trim == Ok(1)
+        && trim_empty == Ok(1)
+        && replace_char == Ok(1)
+        && replace_string == Ok(1)
+        && replace_empty == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik String conversion -- valueOf int/long/char/bool true/bool false/object/null {}/{}/{}/{}/{}/{}/{}, trim {}/{}, replace char/string/empty {}/{}/{} -- {}",
+        verdict(value_of_int == Ok(1)),
+        verdict(value_of_long == Ok(1)),
+        verdict(value_of_char == Ok(1)),
+        verdict(value_of_true == Ok(1)),
+        verdict(value_of_false == Ok(1)),
+        verdict(value_of_string == Ok(1)),
+        verdict(value_of_null == Ok(1)),
+        verdict(trim == Ok(1)),
+        verdict(trim_empty == Ok(1)),
+        verdict(replace_char == Ok(1)),
+        verdict(replace_string == Ok(1)),
+        verdict(replace_empty == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_system() -> bool {
     let mut vm = match Vm::new(SYSTEM_DEX) {
         Ok(value) => value,
@@ -1114,6 +1167,7 @@ pub fn run() -> bool {
     let math_ok = run_math();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
+    let strconv_ok = run_strconv();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -1136,12 +1190,13 @@ pub fn run() -> bool {
         && math_ok
         && system_ok
         && strsearch_ok
+        && strconv_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1160,6 +1215,7 @@ pub fn run() -> bool {
         verdict(math_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
+        verdict(strconv_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),

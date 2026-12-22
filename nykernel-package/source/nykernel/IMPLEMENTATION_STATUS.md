@@ -10140,3 +10140,26 @@ proves on every boot: `"hello".startsWith("he")` is 1 and startsWith("lo") is
 `lastIndexOf('l')` is 3, missing `'z'` is -1, `"A\u00e9".indexOf(0x00E9)` is 1;
 `contains("ell")` is 1 and contains("xyz") is 0. Other String methods, ART,
 JNI and the Android framework remain unsupported.
+
+### Dalvik String conversion and replace bridge (2026-12-22)
+
+The String bridge now serves the static `String.valueOf` factories for `I`
+(signed decimal), `J` (signed 64-bit decimal via wide registers), `C` (one
+UTF-16 unit encoded as MUTF-8), `Z` (`true`/`false`) and `Object` (the same
+handle for a String, copied bytes for a StringBuilder, `"null"` for null).
+Instance methods `trim()` (strips UTF-16 units at or below U+0020 from both
+ends) and `replace(char, char)` plus literal
+`replace(CharSequence, CharSequence)` (UTF-16 unit replacement, including
+the empty-target insertion rule) build real runtime strings. Null replace
+arguments raise catchable `NullPointerException`.
+
+`userprog/classes_strconv.dex` (built by `tools/make_strconv_fixture.py`)
+proves on every boot: `String.valueOf(42)` equals `"42"`,
+`String.valueOf(1234567890123L)` equals `"1234567890123"`,
+`String.valueOf('Z')` equals `"Z"`, `valueOf(true)`/`valueOf(false)` equal
+`"true"`/`"false"`, `valueOf((Object)"keep")` equals `"keep"`,
+`valueOf((Object)null)` equals `"null"`, `"  hi \t".trim()` equals `"hi"`,
+`"   ".trim().isEmpty()` is 1, `"banana".replace('a','o')` equals
+`"bonono"`, `"a-b-c".replace("-","::")` equals `"a::b::c"`, and
+`"ab".replace("","-")` equals `"-a-b-"`. Other String methods, float/double
+formatting, ART, JNI and the Android framework remain unsupported.
