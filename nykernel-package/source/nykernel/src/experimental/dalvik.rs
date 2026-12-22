@@ -134,6 +134,9 @@ struct Object {
     array_type: Option<u32>,
     /// Set only for a `const-class` handle: the type index it names.
     class_object: Option<u32>,
+    /// Set for a synthetic runtime-exception handle whose descriptor has no
+    /// class definition in this DEX file.
+    exception_descriptor: Option<&'static [u8]>,
 }
 
 /// A Dalvik execution context for one DEX file.
@@ -153,6 +156,7 @@ pub struct Vm<'a> {
     /// One cached class-literal handle per `type_ids` entry.
     class_handles: Vec<Option<u64>>,
     pending_result: Option<u64>,
+    pending_exception: Option<u64>,
 }
 
 impl<'a> Vm<'a> {
@@ -170,6 +174,7 @@ impl<'a> Vm<'a> {
             string_handles: vec![None; info.string_ids_count as usize],
             class_handles: vec![None; info.type_ids_count as usize],
             pending_result: None,
+            pending_exception: None,
         })
     }
 
@@ -261,6 +266,7 @@ impl<'a> Vm<'a> {
             array: None,
             array_type: None,
             class_object: None,
+            exception_descriptor: None,
         });
         self.heap.len() as u64
     }
@@ -273,6 +279,7 @@ impl<'a> Vm<'a> {
             array: None,
             array_type: None,
             class_object: None,
+            exception_descriptor: None,
         });
         self.heap.len() as u64
     }
@@ -289,6 +296,7 @@ impl<'a> Vm<'a> {
             array: Some(data),
             array_type: Some(array_type),
             class_object: None,
+            exception_descriptor: None,
         });
         self.heap.len() as u64
     }
@@ -301,6 +309,7 @@ impl<'a> Vm<'a> {
             array: None,
             array_type: None,
             class_object: Some(type_index),
+            exception_descriptor: None,
         });
         self.heap.len() as u64
     }
@@ -504,6 +513,7 @@ impl<'a> Vm<'a> {
         let mut instruction_index = 0usize;
         let mut steps = 0u32;
         self.pending_result = None;
+        self.pending_exception = None;
 
         while instruction_index < code.instructions.len() {
             steps += 1;
@@ -542,6 +552,13 @@ impl<'a> Vm<'a> {
                             let result = self.pending_result.take().ok_or(DalvikError::BadCode)?;
                             regs[r] = result;
                         }
+                        0x0d => {
+                            let exception = self
+                                .pending_exception
+                                .take()
+                                .ok_or(DalvikError::BadCode)?;
+                            regs[r] = exception;
+                        }
                         0x0f => return Ok(Some((value as u32 as i32 as i64) as u64)),
                         0x10 => return Ok(Some(value)),
                         0x11 => return Ok(Some(value)),
@@ -552,8 +569,8 @@ impl<'a> Vm<'a> {
                             if value == 0 {
                                 return Err(DalvikError::NullReference);
                             }
-                            let class_def = self.object(value)?.class_def;
-                            if class_def == NO_TYPE {
+                            let object = self.object(value)?;
+                            if object.class_def == NO_TYPE && object.exception_descriptor.is_none() {
                                 return Err(DalvikError::BadCode);
                             }
                             return Err(DalvikError::Thrown(value));
@@ -1045,6 +1062,7 @@ impl<'a> Vm<'a> {
                 Err(error) => {
                     if let Some(target) = self.catch_target(&code, pc, &error) {
                         self.pending_result = None;
+                        self.pending_exception = self.exception_handle_for(&error);
                         next_pc = target;
                     } else {
                         return Err(error);
@@ -1077,28 +1095,59 @@ impl<'a> Vm<'a> {
             pc >= item.start_addr
                 && pc < item.start_addr.saturating_add(item.insn_count as u32)
         })?;
-        let thrown_class = match error {
+        let (thrown_class, thrown_descriptor) = match error {
             DalvikError::Thrown(handle) => {
-                let class_def = self.object(*handle).ok()?.class_def;
-                if class_def == NO_TYPE {
+                let object = self.object(*handle).ok()?;
+                if object.class_def != NO_TYPE {
+                    (Some(object.class_def), None)
+                } else if let Some(descriptor) = object.exception_descriptor {
+                    (None, Some(descriptor))
+                } else {
                     return None;
                 }
-                Some(class_def)
             }
-            _ => None,
+            _ => (None, None),
         };
         for catch in &covered.handler.catches {
             let descriptor = dex::type_descriptor(self.data, catch.type_idx).ok()?;
-            let matched = match (thrown_class, runtime_exception_descriptor(error)) {
-                (Some(class_def), _) => self.class_chain_matches(class_def, descriptor),
-                (None, Some(runtime)) => runtime == descriptor,
-                (None, None) => false,
+            let matched = match thrown_class {
+                Some(class_def) => self.class_chain_matches(class_def, descriptor),
+                None => {
+                    let exception = thrown_descriptor.or_else(|| runtime_exception_descriptor(error));
+                    exception == Some(descriptor)
+                }
             };
             if matched {
                 return Some(catch.addr);
             }
         }
         covered.handler.catch_all
+    }
+
+    /// Returns the heap handle a catch handler sees through `move-exception`:
+    /// the thrown object itself, or a fresh exception object for a runtime
+    /// fault. A runtime exception uses its class definition when the DEX
+    /// defines that class, otherwise a synthetic handle carries the descriptor.
+    fn exception_handle_for(&mut self, error: &DalvikError) -> Option<u64> {
+        match error {
+            DalvikError::Thrown(handle) => Some(*handle),
+            other => {
+                let descriptor = runtime_exception_descriptor(other)?;
+                if let Some(class_def) = self.class_def_index_for_descriptor(descriptor) {
+                    return Some(self.allocate(class_def));
+                }
+                self.heap.push(Object {
+                    class_def: NO_TYPE,
+                    fields: Vec::new(),
+                    string_index: None,
+                    array: None,
+                    array_type: None,
+                    class_object: None,
+                    exception_descriptor: Some(descriptor),
+                });
+                Some(self.heap.len() as u64)
+            }
+        }
     }
 
     /// True when the descriptor of `class_def`, one of its superclasses
@@ -1194,6 +1243,9 @@ impl<'a> Vm<'a> {
         }
         if object.string_index.is_some() {
             return Ok(target == b"Ljava/lang/String;" || target == b"Ljava/lang/Object;");
+        }
+        if let Some(descriptor) = object.exception_descriptor {
+            return Ok(target == descriptor || target == b"Ljava/lang/Object;");
         }
         if object.class_def == NO_TYPE {
             return Err(DalvikError::BadCode);

@@ -9967,3 +9967,23 @@ the covariance `instance-of` checks sum to 4 (`Dog[]` as `Animal[]`, `Object`,
 `Object[]`), and a `Dog[]` cast as `Cat[]` catches `ClassCastException` and
 returns 12. External class hierarchies, JNI, ART and the Android framework
 remain unsupported.
+
+### Dalvik move-exception (2026-12-22)
+
+Catch handlers can now use `move-exception` (`0d`) to copy the caught exception
+into a register. When a thrown object is caught, the handler receives that same
+heap object, so its class, methods, and type checks still work. When a runtime
+fault is caught, the VM creates an exception handle: it allocates an instance
+of that exception class when the DEX defines it, and otherwise creates a
+synthetic handle that carries the runtime descriptor so `instance-of` and
+`check-cast` still see the right type. `throw` accepts such a synthetic handle
+if the handler rethrows it. A `move-exception` with no pending exception is
+`BadCode`.
+
+`userprog/classes_moveexc.dex` (built by `tools/make_moveexc_fixture.py`)
+proves on every boot: a thrown `SubException` caught and moved calls its
+virtual `tag()` and returns 21, the moved value is `instance-of AppException`
+(1), 10/0 caught as `ArithmeticException` and moved is `instance-of
+ArithmeticException` (1), and `move-exception` with no exception returns
+`BadCode`. External class hierarchies, JNI, ART and the Android framework
+remain unsupported.

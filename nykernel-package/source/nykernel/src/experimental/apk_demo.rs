@@ -29,6 +29,7 @@ static SUPER_DEX: &[u8] = include_bytes!("../../userprog/classes_super.dex");
 static INTERFACE_DEX: &[u8] = include_bytes!("../../userprog/classes_interface.dex");
 static TYPE_DEX: &[u8] = include_bytes!("../../userprog/classes_type.dex");
 static COV_DEX: &[u8] = include_bytes!("../../userprog/classes_cov.dex");
+static MOVEEXC_DEX: &[u8] = include_bytes!("../../userprog/classes_moveexc.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -673,6 +674,34 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_moveexc() -> bool {
+    let mut vm = match Vm::new(MOVEEXC_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_moveexc.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MoveFlow;";
+    let thrown_move = vm.invoke_static(flow, b"thrownMove", &[]);
+    let thrown_instance = vm.invoke_static(flow, b"thrownInstance", &[]);
+    let runtime_move = vm.invoke_static(flow, b"runtimeMove", &[]);
+    let bad_move = vm.invoke_static(flow, b"badMove", &[]);
+    let ok = thrown_move == Ok(21)
+        && thrown_instance == Ok(1)
+        && runtime_move == Ok(1)
+        && bad_move == Err(DalvikError::BadCode);
+    serial_println!(
+        "  experimental apk-demo: Dalvik move-exception -- thrown object moved and virtual tag {} (expect 21), thrown object instanceof AppException {} (expect 1), runtime fault moved and instanceof ArithmeticException {} (expect 1), move-exception with no exception {} (expect BadCode) -- {}",
+        verdict(thrown_move == Ok(21)),
+        verdict(thrown_instance == Ok(1)),
+        verdict(runtime_move == Ok(1)),
+        verdict(bad_move == Err(DalvikError::BadCode)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_cov() -> bool {
     let mut vm = match Vm::new(COV_DEX) {
         Ok(value) => value,
@@ -817,6 +846,7 @@ pub fn run() -> bool {
     let interface_ok = run_interface();
     let type_ok = run_type();
     let cov_ok = run_cov();
+    let moveexc_ok = run_moveexc();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -831,12 +861,13 @@ pub fn run() -> bool {
         && interface_ok
         && type_ok
         && cov_ok
+        && moveexc_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -847,6 +878,7 @@ pub fn run() -> bool {
         verdict(interface_ok),
         verdict(type_ok),
         verdict(cov_ok),
+        verdict(moveexc_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
