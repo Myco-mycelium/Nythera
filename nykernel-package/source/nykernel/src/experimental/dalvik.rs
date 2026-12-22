@@ -118,6 +118,8 @@ pub enum DalvikError {
     /// `aput-object` tried to store a value not assignable to the array's
     /// element type.
     ArrayStore,
+    /// `monitor-exit` ran on an object whose monitor is not held.
+    MonitorUnderflow,
 }
 
 #[derive(Debug)]
@@ -137,6 +139,8 @@ struct Object {
     /// Set for a synthetic runtime-exception handle whose descriptor has no
     /// class definition in this DEX file.
     exception_descriptor: Option<&'static [u8]>,
+    /// Nesting depth of the object's intrinsic monitor; zero means unlocked.
+    monitor_depth: u32,
 }
 
 /// A Dalvik execution context for one DEX file.
@@ -267,6 +271,7 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            monitor_depth: 0,
         });
         self.heap.len() as u64
     }
@@ -280,6 +285,7 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            monitor_depth: 0,
         });
         self.heap.len() as u64
     }
@@ -297,6 +303,7 @@ impl<'a> Vm<'a> {
             array_type: Some(array_type),
             class_object: None,
             exception_descriptor: None,
+            monitor_depth: 0,
         });
         self.heap.len() as u64
     }
@@ -310,6 +317,7 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: Some(type_index),
             exception_descriptor: None,
+            monitor_depth: 0,
         });
         self.heap.len() as u64
     }
@@ -558,6 +566,22 @@ impl<'a> Vm<'a> {
                                 .take()
                                 .ok_or(DalvikError::BadCode)?;
                             regs[r] = exception;
+                        }
+                        0x1d => {
+                            // monitor-enter vAA: reentrant on the same object.
+                            let object = self.object_mut(value)?;
+                            object.monitor_depth = object
+                                .monitor_depth
+                                .checked_add(1)
+                                .ok_or(DalvikError::BadCode)?;
+                        }
+                        0x1e => {
+                            // monitor-exit vAA: must match an earlier enter.
+                            let object = self.object_mut(value)?;
+                            if object.monitor_depth == 0 {
+                                return Err(DalvikError::MonitorUnderflow);
+                            }
+                            object.monitor_depth -= 1;
                         }
                         0x0f => return Ok(Some((value as u32 as i32 as i64) as u64)),
                         0x10 => return Ok(Some(value)),
@@ -1144,6 +1168,7 @@ impl<'a> Vm<'a> {
                     array_type: None,
                     class_object: None,
                     exception_descriptor: Some(descriptor),
+                    monitor_depth: 0,
                 });
                 Some(self.heap.len() as u64)
             }
@@ -1602,6 +1627,9 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
                     DalvikError::NegativeArrayLength => Some(b"Ljava/lang/NegativeArraySizeException;"),
             DalvikError::ClassCast => Some(b"Ljava/lang/ClassCastException;"),
             DalvikError::ArrayStore => Some(b"Ljava/lang/ArrayStoreException;"),
+            DalvikError::MonitorUnderflow => {
+                Some(b"Ljava/lang/IllegalMonitorStateException;")
+            }
             _ => None,
     }
 }

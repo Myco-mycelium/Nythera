@@ -30,6 +30,7 @@ static INTERFACE_DEX: &[u8] = include_bytes!("../../userprog/classes_interface.d
 static TYPE_DEX: &[u8] = include_bytes!("../../userprog/classes_type.dex");
 static COV_DEX: &[u8] = include_bytes!("../../userprog/classes_cov.dex");
 static MOVEEXC_DEX: &[u8] = include_bytes!("../../userprog/classes_moveexc.dex");
+static MONITOR_DEX: &[u8] = include_bytes!("../../userprog/classes_monitor.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -674,6 +675,40 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_monitor() -> bool {
+    let mut vm = match Vm::new(MONITOR_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_monitor.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MonitorFlow;";
+    let ok_result = vm.invoke_static(flow, b"monitorOk", &[]);
+    let reentrant = vm.invoke_static(flow, b"monitorReentrant", &[]);
+    let unlocked = vm.invoke_static(flow, b"monitorUnlocked", &[]);
+    let partial = vm.invoke_static(flow, b"monitorPartialExit", &[]);
+    let null_enter = vm.invoke_static(flow, b"monitorNullEnter", &[]);
+    let null_exit = vm.invoke_static(flow, b"monitorNullExit", &[]);
+    let ok = ok_result == Ok(1)
+        && reentrant == Ok(2)
+        && unlocked == Ok(1)
+        && partial == Ok(1)
+        && null_enter == Ok(1)
+        && null_exit == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik monitors -- enter/exit {} (expect 1), reentrant {} (expect 2), exit without enter {} (expect 1), extra exit after two enters {} (expect 1), null enter {} (expect 1), null exit {} (expect 1) -- {}",
+        verdict(ok_result == Ok(1)),
+        verdict(reentrant == Ok(2)),
+        verdict(unlocked == Ok(1)),
+        verdict(partial == Ok(1)),
+        verdict(null_enter == Ok(1)),
+        verdict(null_exit == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_moveexc() -> bool {
     let mut vm = match Vm::new(MOVEEXC_DEX) {
         Ok(value) => value,
@@ -847,6 +882,7 @@ pub fn run() -> bool {
     let type_ok = run_type();
     let cov_ok = run_cov();
     let moveexc_ok = run_moveexc();
+    let monitor_ok = run_monitor();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -862,12 +898,13 @@ pub fn run() -> bool {
         && type_ok
         && cov_ok
         && moveexc_ok
+        && monitor_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -879,6 +916,7 @@ pub fn run() -> bool {
         verdict(type_ok),
         verdict(cov_ok),
         verdict(moveexc_ok),
+        verdict(monitor_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),

@@ -9987,3 +9987,19 @@ virtual `tag()` and returns 21, the moved value is `instance-of AppException`
 ArithmeticException` (1), and `move-exception` with no exception returns
 `BadCode`. External class hierarchies, JNI, ART and the Android framework
 remain unsupported.
+
+### Dalvik monitors (2026-12-22)
+
+`monitor-enter` (`1d`) and `monitor-exit` (`1e`) now operate on a real
+per-object monitor depth. Enter increments the depth (reentrant on the same
+object). Exit decrements it and raises `MonitorUnderflow`, mapped to
+`Ljava/lang/IllegalMonitorStateException;`, when the depth is already zero.
+Both raise `NullPointerException` on a null reference. This is single-thread
+lock state only: threads and blocking waits are not implemented.
+
+`userprog/classes_monitor.dex` (built by `tools/make_monitor_fixture.py`)
+proves on every boot: enter/exit returns 1, reentrant enter/enter/exit/exit
+returns 2, exit without enter and an extra exit after two enters both catch
+`IllegalMonitorStateException` (instance-of returns 1), and null enter/exit
+catch `NullPointerException` (instance-of returns 1). Threads, JNI, ART and
+the Android framework remain unsupported.
