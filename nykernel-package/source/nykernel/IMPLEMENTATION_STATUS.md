@@ -10073,3 +10073,18 @@ returns 1; append char 233, `toString().charAt(0)` returns 233; append `"abc"`
 then builder `length()` returns 3; and `new StringBuilder instanceof
 CharSequence` returns 1. Other StringBuilder methods, external class loading,
 ART, JNI and the Android framework remain unsupported.
+
+### Dalvik Integer bridge (2026-12-22)
+
+The external-method bridge now serves `java.lang.Integer.parseInt(String)` and
+`java.lang.Integer.toString(I)`. `parseInt` parses real signed decimal text with
+i32 range checks; bad text or overflow raises catchable
+`NumberFormatException`. `toString` formats the int and returns a runtime-built
+string handle that works with the existing String methods.
+
+`userprog/classes_integer.dex` (built by `tools/make_integer_fixture.py`)
+proves on every boot: `parseInt("123")` returns 123, `parseInt("-42")` returns
+-42, `toString(-42).equals("-42")` returns 1, `"12x"` catches
+`NumberFormatException`, and `"999999999999"` catches `NumberFormatException`.
+Other Integer methods, other wrapper classes, ART, JNI and the Android
+framework remain unsupported.

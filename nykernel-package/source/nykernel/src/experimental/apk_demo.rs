@@ -33,6 +33,7 @@ static MOVEEXC_DEX: &[u8] = include_bytes!("../../userprog/classes_moveexc.dex")
 static MONITOR_DEX: &[u8] = include_bytes!("../../userprog/classes_monitor.dex");
 static STRINGOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_stringops.dex");
 static BUILDER_DEX: &[u8] = include_bytes!("../../userprog/classes_builder.dex");
+static INTEGER_DEX: &[u8] = include_bytes!("../../userprog/classes_integer.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -677,6 +678,37 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_integer() -> bool {
+    let mut vm = match Vm::new(INTEGER_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_integer.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/IntegerFlow;";
+    let parse = vm.invoke_static(flow, b"parseTest", &[]);
+    let parse_neg = vm.invoke_static(flow, b"parseNegTest", &[]);
+    let to_string = vm.invoke_static(flow, b"toStringTest", &[]);
+    let bad = vm.invoke_static(flow, b"badParse", &[]);
+    let overflow = vm.invoke_static(flow, b"overflowParse", &[]);
+    let ok = parse == Ok(123)
+        && parse_neg == Ok((-42i64) as u64)
+        && to_string == Ok(1)
+        && bad == Ok(1)
+        && overflow == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Integer bridge -- parseInt 123 {} (expect 123), parseInt -42 {} (expect -42), toString -42 equals {} (expect 1), parse bad text catch {} (expect 1), parse overflow catch {} (expect 1) -- {}",
+        verdict(parse == Ok(123)),
+        verdict(parse_neg == Ok((-42i64) as u64)),
+        verdict(to_string == Ok(1)),
+        verdict(bad == Ok(1)),
+        verdict(overflow == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_builder() -> bool {
     let mut vm = match Vm::new(BUILDER_DEX) {
         Ok(value) => value,
@@ -961,6 +993,7 @@ pub fn run() -> bool {
     let monitor_ok = run_monitor();
     let stringops_ok = run_stringops();
     let builder_ok = run_builder();
+    let integer_ok = run_integer();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -979,12 +1012,13 @@ pub fn run() -> bool {
         && monitor_ok
         && stringops_ok
         && builder_ok
+        && integer_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -999,6 +1033,7 @@ pub fn run() -> bool {
         verdict(monitor_ok),
         verdict(stringops_ok),
         verdict(builder_ok),
+        verdict(integer_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),

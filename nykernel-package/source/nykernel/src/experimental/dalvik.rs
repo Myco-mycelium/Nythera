@@ -122,6 +122,8 @@ pub enum DalvikError {
     MonitorUnderflow,
     /// `String.charAt` used an index outside the string.
     StringIndexOutOfBounds,
+    /// `Integer.parseInt` received text that is not a valid int.
+    NumberFormat,
 }
 
 #[derive(Debug)]
@@ -1682,6 +1684,33 @@ impl<'a> Vm<'a> {
                 .count();
             return Ok(units as u64);
         }
+        // java.lang.Integer parseInt/toString read and build real text.
+        if static_call && class_descriptor == b"Ljava/lang/Integer;" {
+            if method_name == b"parseInt" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"Ljava/lang/String;" {
+                    let bytes = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    let text = core::str::from_utf8(bytes)
+                        .map_err(|_| DalvikError::NumberFormat)?;
+                    let value = text
+                        .parse::<i32>()
+                        .map_err(|_| DalvikError::NumberFormat)?;
+                    return Ok(value as u32 as u64);
+                }
+            }
+            if method_name == b"toString" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"I" {
+                    let mut decimal = Vec::new();
+                    append_i32_decimal(&mut decimal, args[0] as u32 as i32);
+                    return Ok(self.allocate_owned_string(decimal));
+                }
+            }
+        }
         // java.lang.StringBuilder is a synthetic external class with a real
         // mutable byte buffer on its heap handle.
         if !static_call && class_descriptor == b"Ljava/lang/StringBuilder;" {
@@ -1831,6 +1860,7 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::StringIndexOutOfBounds => {
                 Some(b"Ljava/lang/StringIndexOutOfBoundsException;")
             }
+            DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
     }
 }
