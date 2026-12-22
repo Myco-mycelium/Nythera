@@ -19,6 +19,7 @@ use crate::experimental::dex;
 use crate::serial_println;
 
 static APK: &[u8] = include_bytes!("../../userprog/hello.apk");
+static LAUNCH_APK: &[u8] = include_bytes!("../../userprog/launch.apk");
 static APK_DEX: &[u8] = include_bytes!("../../userprog/classes_apk.dex");
 static D8_DEX: &[u8] = include_bytes!("../../userprog/classes_d8.dex");
 static ARRAY_DEX: &[u8] = include_bytes!("../../userprog/classes_arrays.dex");
@@ -671,6 +672,111 @@ fn run_type() -> bool {
     ok
 }
 
+fn run_launch() -> bool {
+    let launch = match Archive::new(LAUNCH_APK) {
+        Ok(archive) => archive,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to open launch.apk: {:?}", error);
+            return false;
+        }
+    };
+    let manifest_bytes = match launch.extract(b"AndroidManifest.xml") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to extract launch manifest: {:?}", error);
+            return false;
+        }
+    };
+    let manifest = match apk::parse_manifest(&manifest_bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to parse launch manifest: {:?}", error);
+            return false;
+        }
+    };
+    let package_ok = manifest.element == b"manifest" && manifest.package == b"dev.nyrqis.hello";
+    let activity = manifest.launchable_activity();
+    let activity_ok =
+        activity.as_deref() == Some(b"dev.nyrqis.hello.MainActivity".as_slice());
+    let hello_manifest = match Archive::new(APK).and_then(|a| a.extract(b"AndroidManifest.xml")) {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    let hello_no_launcher = matches!(apk::parse_manifest(&hello_manifest), Ok(m) if m.launchable_activity().is_none());
+    let broken_category = match find_bytes(&manifest_bytes, b"android.intent.category.LAUNCHER") {
+        Some(at) => {
+            let mut file = manifest_bytes.clone();
+            file[at] = b'X';
+            matches!(apk::parse_manifest(&file), Ok(m) if m.launchable_activity().is_none())
+        }
+        None => false,
+    };
+    let truncated_xml = apk::parse_manifest(
+        manifest_bytes
+            .get(..manifest_bytes.len().saturating_sub(12))
+            .unwrap_or(&[]),
+    )
+    .err()
+        == Some(ApkError::BadManifest);
+    let dex_bytes = match launch.extract(b"classes.dex") {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to extract launch classes.dex: {:?}", error);
+            return false;
+        }
+    };
+    let mut vm = match Vm::new(&dex_bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load launch DEX: {:?}", error);
+            return false;
+        }
+    };
+    let descriptor = apk::class_descriptor(b"dev.nyrqis.hello.MainActivity");
+    let object = match vm.new_instance(&descriptor) {
+        Ok(object) => object,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED new_instance MainActivity: {:?}", error);
+            return false;
+        }
+    };
+    let ctor = vm.invoke_instance(object, b"<init>", &[]);
+    let created = vm.invoke_instance(object, b"onCreate", &[]);
+    let hello_dex = match Archive::new(APK).and_then(|a| a.extract(b"classes.dex")) {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    let mut hello_vm = match Vm::new(&hello_dex) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let missing_activity = matches!(
+        hello_vm.new_instance(&descriptor),
+        Err(DalvikError::ClassNotFound(_))
+    );
+    let ok = package_ok
+        && activity_ok
+        && ctor == Ok(0)
+        && created == Ok(77)
+        && hello_no_launcher
+        && broken_category
+        && truncated_xml
+        && missing_activity;
+    serial_println!(
+        "  experimental apk-demo: Dalvik launch -- manifest tree package {} (expect dev.nyrqis.hello), launchable activity {} (expect dev.nyrqis.hello.MainActivity), <init> {} (expect 0), onCreate {} (expect 77), manifest without launcher {} (expect none), broken LAUNCHER category {} (expect none), truncated element tree {} (expect BadManifest), activity absent from other DEX {} (expect ClassNotFound) -- {}",
+        verdict(package_ok),
+        verdict(activity_ok),
+        verdict(ctor == Ok(0)),
+        verdict(created == Ok(77)),
+        verdict(hello_no_launcher),
+        verdict(broken_category),
+        verdict(truncated_xml),
+        verdict(missing_activity),
+        verdict(ok)
+    );
+    ok
+}
+
 pub fn run() -> bool {
     let container_ok = run_container();
     let inflate_ok = run_inflate_vectors();
@@ -681,6 +787,7 @@ pub fn run() -> bool {
     let super_ok = run_super();
     let interface_ok = run_interface();
     let type_ok = run_type();
+    let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
     let manifest_refusals_ok = run_manifest_refusals();
@@ -693,11 +800,12 @@ pub fn run() -> bool {
         && super_ok
         && interface_ok
         && type_ok
+        && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -707,6 +815,7 @@ pub fn run() -> bool {
         verdict(super_ok),
         verdict(interface_ok),
         verdict(type_ok),
+        verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
         verdict(manifest_refusals_ok),

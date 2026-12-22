@@ -6,8 +6,10 @@
 //! central directory, locates each entry's local header, decompresses stored
 //! and DEFLATE entries, and checks the declared size and CRC-32 of every
 //! extracted entry. `parse_manifest` reads the compiled binary-XML chunk
-//! format far enough to answer the manifest's root element and `package`
-//! attribute through the file's own UTF-8/UTF-16 string pool.
+//! format into an element tree with typed attributes through the file's own
+//! UTF-8/UTF-16 string pool, and answers the root element, `package`, and the
+//! first launchable activity (an `<activity>` with a MAIN/LAUNCHER
+//! `<intent-filter>`, with relative names expanded by `package`).
 //!
 //! What this is NOT: an Android runtime. There is no ART, no framework, no
 //! APK signature verification, no ZIP64, no encryption, and no multi-disk
@@ -32,6 +34,7 @@ const METHOD_DEFLATE: u16 = 8;
 const CHUNK_XML: u16 = 0x0003;
 const CHUNK_STRING_POOL: u16 = 0x0001;
 const CHUNK_START_ELEMENT: u16 = 0x0102;
+const CHUNK_END_ELEMENT: u16 = 0x0103;
 
 const TYPE_STRING: u8 = 0x03;
 
@@ -750,64 +753,134 @@ fn read_utf8_length(data: &[u8], at: usize) -> Result<(usize, usize), ApkError> 
     }
 }
 
-/// The root element of a compiled manifest and its `package` attribute.
+/// One typed attribute of a compiled manifest element.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManifestValue {
+    String(Vec<u8>),
+    Integer(i64),
+    Boolean(bool),
+    /// Any other AXML data type, kept as its type byte and raw data word.
+    Other(u8, u32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManifestAttribute {
+    /// Namespace URI, or `None` when the attribute has no namespace.
+    pub namespace: Option<Vec<u8>>,
+    pub name: Vec<u8>,
+    pub value: ManifestValue,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManifestElement {
+    pub name: Vec<u8>,
+    pub attributes: Vec<ManifestAttribute>,
+    pub children: Vec<ManifestElement>,
+}
+
+impl ManifestElement {
+    fn string_attribute(&self, namespace: Option<&[u8]>, name: &[u8]) -> Option<&[u8]> {
+        for attribute in &self.attributes {
+            if attribute.name == name && attribute.namespace.as_deref() == namespace {
+                if let ManifestValue::String(value) = &attribute.value {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The root element of a compiled manifest, its `package` attribute and the
+/// element tree parsed from the binary XML document.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub element: Vec<u8>,
     pub package: Vec<u8>,
+    pub root: ManifestElement,
 }
 
-/// Parses a compiled (binary) `AndroidManifest.xml` for its root element and
-/// `package` attribute. Other attributes and the full manifest semantics are
-/// not interpreted.
-pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ApkError> {
-    if u16_at(data, 0) != Some(CHUNK_XML) {
-        return Err(ApkError::BadManifest);
-    }
-    let root_header = u16_at(data, 2).ok_or(ApkError::BadManifest)? as usize;
-    let root_size = u32_at(data, 4).ok_or(ApkError::BadManifest)? as usize;
-    if root_header < 8 || root_size < root_header || root_size > data.len() {
-        return Err(ApkError::BadManifest);
-    }
-    let root = data.get(..root_size).ok_or(ApkError::BadManifest)?;
-
-    let mut pool: Option<StringPool> = None;
-    let mut element_chunk: Option<&[u8]> = None;
-    let mut at = root_header;
-    while at + 8 <= root.len() {
-        let chunk_type = u16_at(root, at).ok_or(ApkError::BadManifest)?;
-        let header_size = u16_at(root, at + 2).ok_or(ApkError::BadManifest)? as usize;
-        let chunk_size = u32_at(root, at + 4).ok_or(ApkError::BadManifest)? as usize;
-        if header_size < 8 || chunk_size < header_size {
-            return Err(ApkError::BadManifest);
-        }
-        let end = at.checked_add(chunk_size).ok_or(ApkError::BadManifest)?;
-        let chunk = root.get(at..end).ok_or(ApkError::BadManifest)?;
-        if chunk_type == CHUNK_STRING_POOL && pool.is_none() {
-            pool = Some(StringPool::new(chunk)?);
-        } else if chunk_type == CHUNK_START_ELEMENT
-            && pool.is_some()
-            && element_chunk.is_none()
+impl Manifest {
+    /// Returns the fully qualified class name of the first `<activity>` under
+    /// `<application>` whose `<intent-filter>` has both a MAIN `<action>` and
+    /// a LAUNCHER `<category>`. A name starting with `.` is prefixed with the
+    /// package; a name with no `.` also gets a package prefix.
+    pub fn launchable_activity(&self) -> Option<Vec<u8>> {
+        let android = b"http://schemas.android.com/apk/res/android";
+        let action_name = b"android.intent.action.MAIN";
+        let category_name = b"android.intent.category.LAUNCHER";
+        let application = self
+            .root
+            .children
+            .iter()
+            .find(|child| child.name == b"application")?;
+        for activity in application
+            .children
+            .iter()
+            .filter(|child| child.name == b"activity")
         {
-            element_chunk = Some(chunk);
+            let is_launcher = activity.children.iter().any(|filter| {
+                filter.name == b"intent-filter"
+                    && filter.children.iter().any(|action| {
+                        action.name == b"action"
+                            && action.string_attribute(Some(android), b"name")
+                                == Some(action_name.as_slice())
+                    })
+                    && filter.children.iter().any(|category| {
+                        category.name == b"category"
+                            && category.string_attribute(Some(android), b"name")
+                                == Some(category_name.as_slice())
+                    })
+            });
+            if !is_launcher {
+                continue;
+            }
+            if let Some(name) = activity.string_attribute(Some(android), b"name") {
+                return Some(expand_activity_name(&self.package, name));
+            }
         }
-        at = end;
+        None
     }
-    if at != root.len() {
+}
+
+fn expand_activity_name(package: &[u8], name: &[u8]) -> Vec<u8> {
+    if name.first() == Some(&b'.') {
+        let mut out = Vec::with_capacity(package.len() + name.len());
+        out.extend_from_slice(package);
+        out.extend_from_slice(name);
+        out
+    } else if !name.contains(&b'.') {
+        let mut out = Vec::with_capacity(package.len() + 1 + name.len());
+        out.extend_from_slice(package);
+        out.push(b'.');
+        out.extend_from_slice(name);
+        out
+    } else {
+        name.to_vec()
+    }
+}
+
+/// Builds the DEX class descriptor (`Lname;`) for a dotted class name.
+pub fn class_descriptor(dotted_name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dotted_name.len() + 2);
+    out.push(b'L');
+    for byte in dotted_name {
+        out.push(if *byte == b'.' { b'/' } else { *byte });
+    }
+    out.push(b';');
+    out
+}
+
+fn parse_manifest_attributes(
+    pool: &StringPool,
+    chunk: &[u8],
+) -> Result<Vec<ManifestAttribute>, ApkError> {
+    if u16_at(chunk, 2).ok_or(ApkError::BadManifest)? as usize > chunk.len() {
         return Err(ApkError::BadManifest);
     }
-    let pool = pool.ok_or(ApkError::BadManifest)?;
-    let element = element_chunk.ok_or(ApkError::BadManifest)?;
-    if u16_at(element, 2).ok_or(ApkError::BadManifest)? as usize > element.len() {
-        return Err(ApkError::BadManifest);
-    }
-    let element_name = pool.string(u32_at(element, 20).ok_or(ApkError::BadManifest)?)?;
-    if element_name != b"manifest" {
-        return Err(ApkError::BadManifest);
-    }
-    let attribute_start = u16_at(element, 24).ok_or(ApkError::BadManifest)? as usize;
-    let attribute_size = u16_at(element, 26).ok_or(ApkError::BadManifest)? as usize;
-    let attribute_count = u16_at(element, 28).ok_or(ApkError::BadManifest)? as usize;
+    let attribute_start = u16_at(chunk, 24).ok_or(ApkError::BadManifest)? as usize;
+    let attribute_size = u16_at(chunk, 26).ok_or(ApkError::BadManifest)? as usize;
+    let attribute_count = u16_at(chunk, 28).ok_or(ApkError::BadManifest)? as usize;
     if attribute_size < 20 {
         return Err(ApkError::BadManifest);
     }
@@ -821,34 +894,142 @@ pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ApkError> {
                 .ok_or(ApkError::BadManifest)?,
         )
         .ok_or(ApkError::BadManifest)?;
-    if attribute_end > element.len() {
+    if attribute_end > chunk.len() {
         return Err(ApkError::BadManifest);
     }
-    let mut package: Option<Vec<u8>> = None;
+    let mut attributes = Vec::with_capacity(attribute_count);
     for index in 0..attribute_count {
         let base = attribute_base + index * attribute_size;
-        let name_index = u32_at(element, base + 4).ok_or(ApkError::BadManifest)?;
-        if pool.string(name_index)? != b"package" {
-            continue;
-        }
-        let raw_value = u32_at(element, base + 8).ok_or(ApkError::BadManifest)?;
-        let data_type = *element.get(base + 15).ok_or(ApkError::BadManifest)?;
-        let value = if data_type == TYPE_STRING {
-            pool.string(u32_at(element, base + 16).ok_or(ApkError::BadManifest)?)?
-        } else if raw_value != 0xFFFF_FFFF {
-            pool.string(raw_value)?
+        let namespace_index = u32_at(chunk, base).ok_or(ApkError::BadManifest)?;
+        let name_index = u32_at(chunk, base + 4).ok_or(ApkError::BadManifest)?;
+        let raw_value = u32_at(chunk, base + 8).ok_or(ApkError::BadManifest)?;
+        let data_type = *chunk.get(base + 15).ok_or(ApkError::BadManifest)?;
+        let data = u32_at(chunk, base + 16).ok_or(ApkError::BadManifest)?;
+        let namespace = if namespace_index == 0xFFFF_FFFF {
+            None
         } else {
-            return Err(ApkError::ManifestMissingPackage);
+            Some(pool.string(namespace_index)?)
         };
-        package = Some(value);
+        let name = pool.string(name_index)?;
+        let value = if data_type == TYPE_STRING {
+            ManifestValue::String(pool.string(data)?)
+        } else if raw_value != 0xFFFF_FFFF {
+            ManifestValue::String(pool.string(raw_value)?)
+        } else {
+            match data_type {
+                0x10 => ManifestValue::Integer(data as i32 as i64),
+                0x11 => ManifestValue::Integer(data as i64),
+                0x12 => ManifestValue::Boolean(data != 0),
+                other => ManifestValue::Other(other, data),
+            }
+        };
+        attributes.push(ManifestAttribute {
+            namespace,
+            name,
+            value,
+        });
     }
-    let package = package.ok_or(ApkError::ManifestMissingPackage)?;
+    Ok(attributes)
+}
+
+fn parse_manifest_element(
+    pool: &StringPool,
+    chunks: &[&[u8]],
+    at: &mut usize,
+    depth: u32,
+) -> Result<ManifestElement, ApkError> {
+    if depth > 64 {
+        return Err(ApkError::BadManifest);
+    }
+    let chunk = *chunks.get(*at).ok_or(ApkError::BadManifest)?;
+    *at += 1;
+    if u16_at(chunk, 0) != Some(CHUNK_START_ELEMENT) {
+        return Err(ApkError::BadManifest);
+    }
+    let name = pool.string(u32_at(chunk, 20).ok_or(ApkError::BadManifest)?)?;
+    let attributes = parse_manifest_attributes(pool, chunk)?;
+    let mut children = Vec::new();
+    loop {
+        let next = *chunks.get(*at).ok_or(ApkError::BadManifest)?;
+        match u16_at(next, 0).ok_or(ApkError::BadManifest)? {
+            CHUNK_START_ELEMENT => {
+                children.push(parse_manifest_element(pool, chunks, at, depth + 1)?);
+            }
+            CHUNK_END_ELEMENT => {
+                let end_name = pool.string(u32_at(next, 20).ok_or(ApkError::BadManifest)?)?;
+                *at += 1;
+                if end_name != name {
+                    return Err(ApkError::BadManifest);
+                }
+                return Ok(ManifestElement {
+                    name,
+                    attributes,
+                    children,
+                });
+            }
+            _ => return Err(ApkError::BadManifest),
+        }
+    }
+}
+
+/// Parses a compiled (binary) `AndroidManifest.xml` into its root element tree
+/// and answers the root element and `package` attribute.
+pub fn parse_manifest(data: &[u8]) -> Result<Manifest, ApkError> {
+    if u16_at(data, 0) != Some(CHUNK_XML) {
+        return Err(ApkError::BadManifest);
+    }
+    let root_header = u16_at(data, 2).ok_or(ApkError::BadManifest)? as usize;
+    let root_size = u32_at(data, 4).ok_or(ApkError::BadManifest)? as usize;
+    if root_header < 8 || root_size < root_header || root_size > data.len() {
+        return Err(ApkError::BadManifest);
+    }
+    let root = data.get(..root_size).ok_or(ApkError::BadManifest)?;
+
+    let mut pool: Option<StringPool> = None;
+    let mut element_chunks: Vec<&[u8]> = Vec::new();
+    let mut at = root_header;
+    while at + 8 <= root.len() {
+        let chunk_type = u16_at(root, at).ok_or(ApkError::BadManifest)?;
+        let header_size = u16_at(root, at + 2).ok_or(ApkError::BadManifest)? as usize;
+        let chunk_size = u32_at(root, at + 4).ok_or(ApkError::BadManifest)? as usize;
+        if header_size < 8 || chunk_size < header_size {
+            return Err(ApkError::BadManifest);
+        }
+        let end = at.checked_add(chunk_size).ok_or(ApkError::BadManifest)?;
+        let chunk = root.get(at..end).ok_or(ApkError::BadManifest)?;
+        if chunk_type == CHUNK_STRING_POOL && pool.is_none() {
+            pool = Some(StringPool::new(chunk)?);
+        } else if chunk_type == CHUNK_START_ELEMENT || chunk_type == CHUNK_END_ELEMENT {
+            if pool.is_none() {
+                return Err(ApkError::BadManifest);
+            }
+            element_chunks.push(chunk);
+        }
+        at = end;
+    }
+    if at != root.len() {
+        return Err(ApkError::BadManifest);
+    }
+    let pool = pool.ok_or(ApkError::BadManifest)?;
+    if element_chunks.is_empty() {
+        return Err(ApkError::BadManifest);
+    }
+    let mut cursor = 0usize;
+    let root_element = parse_manifest_element(&pool, &element_chunks, &mut cursor, 0)?;
+    if cursor != element_chunks.len() || root_element.name != b"manifest" {
+        return Err(ApkError::BadManifest);
+    }
+    let package = root_element
+        .string_attribute(None, b"package")
+        .map(|value| value.to_vec())
+        .ok_or(ApkError::ManifestMissingPackage)?;
     if package.is_empty() {
         return Err(ApkError::ManifestMissingPackage);
     }
     Ok(Manifest {
-        element: element_name,
+        element: root_element.name.clone(),
         package,
+        root: root_element,
     })
 }
 

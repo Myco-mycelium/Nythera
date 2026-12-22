@@ -9914,3 +9914,33 @@ handles for `Dog` compare equal, `"hi"` is an instance of `String` but not
 `Animal`, and `int[]` is an instance of `[I` and `Object` but not `[J`.
 Array covariance, external class hierarchies, JNI and the Android framework
 remain unsupported.
+
+### Dalvik manifest launch path (2026-12-21)
+
+The APK reader now parses a compiled `AndroidManifest.xml` into a real element
+tree: `parse_manifest` decodes every start/end element chunk into
+`ManifestElement` nodes with typed `ManifestAttribute` values (string, signed
+integer, boolean, or other) through the document's own string pool, checks
+nested element balance, and still answers the root element and `package`.
+`Manifest::launchable_activity` walks the `<application>` children, finds an
+`<activity>` whose `<intent-filter>` contains both an
+`android.intent.action.MAIN` `<action>` and an
+`android.intent.category.LAUNCHER` `<category>`, expands a relative name
+(starting with `.` or with no `.`) with the manifest package, and
+`apk::class_descriptor` turns that dotted name into the DEX class descriptor
+(`L...;`, with `.` mapped to `/`).
+
+`userprog/classes_launch.dex` (built by `tools/make_launch_fixture.py`) holds
+`Ldev/nyrqis/hello/MainActivity;` with `<init>()V` (calls `Object.<init>`)
+and `onCreate()I` (returns 77). `userprog/launch.apk` (same script) is a real
+ZIP/APK whose manifest declares that activity as the MAIN/LAUNCHER entry and
+whose `classes.dex` is the DEX above. The boot proof extracts the manifest,
+confirms the package and the launchable activity, extracts `classes.dex`,
+creates an instance, calls `<init>`, calls `onCreate` and expects 77. It also
+refuses a manifest without a launcher activity, a manifest whose LAUNCHER
+category is corrupted, a truncated element tree (`BadManifest`), and an
+activity class absent from another DEX (`ClassNotFound`).
+
+This is the first Android launch path, not a full Android runtime: there is no
+ART, framework, JNI, Binder, or actual activity lifecycle beyond the two
+called methods.
