@@ -10163,3 +10163,22 @@ proves on every boot: `String.valueOf(42)` equals `"42"`,
 `"bonono"`, `"a-b-c".replace("-","::")` equals `"a::b::c"`, and
 `"ab".replace("","-")` equals `"-a-b-"`. Other String methods, float/double
 formatting, ART, JNI and the Android framework remain unsupported.
+
+### Dalvik String substring find bridge (2026-12-22)
+
+The String bridge now serves `indexOf(String)`, `indexOf(String, int)`,
+`lastIndexOf(String)` and `lastIndexOf(String, int)`. Matches run over real
+UTF-16 code units, so non-ASCII MUTF-8 text and surrogate pairs compare by
+their code units. `fromIndex` follows Java clamping: a negative `indexOf`
+position starts at 0, a position past the end starts at the string length,
+an empty needle matches at the clamped position, and a negative
+`lastIndexOf` position returns -1. A null needle raises catchable
+`NullPointerException`.
+
+`userprog/classes_strfind.dex` (built by `tools/make_strfind_fixture.py`)
+proves on every boot: `"hello world".indexOf("o w")` is 4, a missing needle
+is -1, `"banana".indexOf("an", 2)` is 3, fromIndex -5 is 1,
+`"abc".indexOf("", 10)` is 3, `"banana".lastIndexOf("an")` is 3,
+lastIndexOf("an", 2) is 1, a missing needle is -1, lastIndexOf("", 1) is 1,
+and `"A\u00e9B".indexOf("\u00e9B")` is 1. Other String methods, ART, JNI and the
+Android framework remain unsupported.

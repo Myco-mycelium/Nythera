@@ -2032,14 +2032,104 @@ impl<'a> Vm<'a> {
                     });
                 }
                 (b"indexOf", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let units = mutf8_utf16_units(&bytes);
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        return Ok(match find_units(&units, &needle, 0) {
+                            Some(index) => index as u64,
+                            None => (-1i64) as u64,
+                        });
+                    }
                     let units = mutf8_utf16_units(&bytes);
                     let index = find_code_point(&units, args[0] as u32 as i32, false);
                     return Ok(index as u32 as u64);
                 }
+                (b"indexOf", 2, 2) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let units = mutf8_utf16_units(&bytes);
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        let from = args[1] as u32 as i32;
+                        let start = if from < 0 {
+                            0usize
+                        } else if from as usize > units.len() {
+                            units.len()
+                        } else {
+                            from as usize
+                        };
+                        return Ok(match find_units(&units, &needle, start) {
+                            Some(index) => index as u64,
+                            None => (-1i64) as u64,
+                        });
+                    }
+                }
                 (b"lastIndexOf", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let units = mutf8_utf16_units(&bytes);
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        let start = units.len();
+                        return Ok(match find_units_rev(&units, &needle, start) {
+                            Some(index) => index as u64,
+                            None => (-1i64) as u64,
+                        });
+                    }
                     let units = mutf8_utf16_units(&bytes);
                     let index = find_code_point(&units, args[0] as u32 as i32, true);
                     return Ok(index as u32 as u64);
+                }
+                (b"lastIndexOf", 2, 2) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let units = mutf8_utf16_units(&bytes);
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        let from = args[1] as u32 as i32;
+                        if from < 0 {
+                            return Ok((-1i64) as u64);
+                        }
+                        let start = if from as usize > units.len() {
+                            units.len()
+                        } else {
+                            from as usize
+                        };
+                        return Ok(match find_units_rev(&units, &needle, start) {
+                            Some(index) => index as u64,
+                            None => (-1i64) as u64,
+                        });
+                    }
                 }
                 (b"contains", 1, 1) => {
                     if args[0] == 0 {
@@ -2239,6 +2329,58 @@ fn append_i64_decimal(buffer: &mut Vec<u8>, value: i64) {
     while count > 0 {
         count -= 1;
         buffer.push(digits[count]);
+    }
+}
+
+/// Finds the first literal occurrence of `needle` in UTF-16 `units` at or
+/// after code-unit position `from`. An empty needle matches at `from` when
+/// `from <= units.len()`.
+fn find_units(units: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+    if from > units.len() {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(from);
+    }
+    if needle.len() > units.len() {
+        return None;
+    }
+    let last = units.len() - needle.len();
+    let mut index = from;
+    while index <= last {
+        if &units[index..index + needle.len()] == needle {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Finds the last literal occurrence of `needle` in UTF-16 `units` whose
+/// start index is at or before `max_start`.
+fn find_units_rev(units: &[u16], needle: &[u16], max_start: usize) -> Option<usize> {
+    if max_start > units.len() {
+        return None;
+    }
+    if needle.is_empty() {
+        return Some(max_start);
+    }
+    if needle.len() > units.len() {
+        return None;
+    }
+    let mut index = if max_start + needle.len() > units.len() {
+        units.len() - needle.len()
+    } else {
+        max_start
+    };
+    loop {
+        if &units[index..index + needle.len()] == needle {
+            return Some(index);
+        }
+        if index == 0 {
+            return None;
+        }
+        index -= 1;
     }
 }
 

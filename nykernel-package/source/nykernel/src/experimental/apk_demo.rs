@@ -38,6 +38,7 @@ static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
+static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -781,6 +782,53 @@ fn run_strconv() -> bool {
     ok
 }
 
+fn run_strfind() -> bool {
+    let mut vm = match Vm::new(STRFIND_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strfind.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StrFindFlow;";
+    let index_string = vm.invoke_static(flow, b"indexString", &[]);
+    let index_missing = vm.invoke_static(flow, b"indexMissing", &[]);
+    let index_from = vm.invoke_static(flow, b"indexFrom", &[]);
+    let index_from_neg = vm.invoke_static(flow, b"indexFromNeg", &[]);
+    let index_empty_end = vm.invoke_static(flow, b"indexEmptyEnd", &[]);
+    let last_string = vm.invoke_static(flow, b"lastString", &[]);
+    let last_from = vm.invoke_static(flow, b"lastFrom", &[]);
+    let last_missing = vm.invoke_static(flow, b"lastMissing", &[]);
+    let last_empty = vm.invoke_static(flow, b"lastEmpty", &[]);
+    let index_unicode = vm.invoke_static(flow, b"indexUnicode", &[]);
+    let minus_one = (-1i64) as u64;
+    let ok = index_string == Ok(4)
+        && index_missing == Ok(minus_one)
+        && index_from == Ok(3)
+        && index_from_neg == Ok(1)
+        && index_empty_end == Ok(3)
+        && last_string == Ok(3)
+        && last_from == Ok(1)
+        && last_missing == Ok(minus_one)
+        && last_empty == Ok(1)
+        && index_unicode == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik String find -- indexOf string {} (expect 4), missing {} (expect -1), fromIndex {} (expect 3), negative fromIndex {} (expect 1), empty at end {} (expect 3), lastIndexOf {} (expect 3), lastIndex fromIndex {} (expect 1), lastIndex missing {} (expect -1), lastIndex empty {} (expect 1), non-ASCII needle {} (expect 1) -- {}",
+        verdict(index_string == Ok(4)),
+        verdict(index_missing == Ok(minus_one)),
+        verdict(index_from == Ok(3)),
+        verdict(index_from_neg == Ok(1)),
+        verdict(index_empty_end == Ok(3)),
+        verdict(last_string == Ok(3)),
+        verdict(last_from == Ok(1)),
+        verdict(last_missing == Ok(minus_one)),
+        verdict(last_empty == Ok(1)),
+        verdict(index_unicode == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_system() -> bool {
     let mut vm = match Vm::new(SYSTEM_DEX) {
         Ok(value) => value,
@@ -1168,6 +1216,7 @@ pub fn run() -> bool {
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
+    let strfind_ok = run_strfind();
     let launch_ok = run_launch();
     let third_party_ok = run_third_party_dex();
     let refusals_ok = run_container_refusals();
@@ -1191,12 +1240,13 @@ pub fn run() -> bool {
         && system_ok
         && strsearch_ok
         && strconv_ok
+        && strfind_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1216,6 +1266,7 @@ pub fn run() -> bool {
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),
+        verdict(strfind_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
