@@ -11,6 +11,11 @@ Proves the java.lang.String bridge reads real MUTF-8 string bytes:
         equalsNull()I    "same".equals(null) -> 0
         charAtBad()I     "A".charAt(5); catch StringIndexOutOfBoundsException
                          and test instanceof -> 1
+        substringTest()I "hello".substring(1, 4).equals("ell") -> 1
+        substringOpenTest()I "hello".substring(2).equals("llo") -> 1
+        concatTest()I    "ab".concat("cd").equals("abcd") -> 1
+        substringBad()I  "hello".substring(4, 1); catch
+                         StringIndexOutOfBoundsException -> 1
 """
 
 import hashlib
@@ -23,8 +28,8 @@ import make_dex_fixture as dexfix
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "userprog" / "classes_stringops.dex"
 
-EXPECTED_SHA256 = "347599b9ba2d5e1aa7e27f24cee3298a1dd066f986b22106d31f33e2beb8d4ec"
-EXPECTED_SIZE = 1120
+EXPECTED_SHA256 = "ef076b1b585317bc619b22422b36cd81ef78aff9934d7d099012eb3737190171"
+EXPECTED_SIZE = 1712
 
 OBJECT = b"Ljava/lang/Object;"
 STRING = b"Ljava/lang/String;"
@@ -133,12 +138,30 @@ def build_dex() -> bytes:
         b"charAt",
         b"equals",
         b"hashCode",
+        b"substring",
+        b"concat",
+        b"toString",
+        b"isEmpty",
         b"charAtTest",
         b"hashTest",
         b"equalsSame",
         b"equalsOther",
         b"equalsNull",
         b"charAtBad",
+        b"substringTest",
+        b"substringOpenTest",
+        b"concatTest",
+        b"substringBad",
+        b"L",
+        b"LI",
+        b"LII",
+        b"LL",
+        b"hello",
+        b"ell",
+        b"llo",
+        b"ab",
+        b"cd",
+        b"abcd", b"",
         b"CI",
         b"ZL",
         b"C",
@@ -162,6 +185,11 @@ def build_dex() -> bytes:
     protos = [
         (b"C", (b"I",)),
         (b"Z", (OBJECT,)),
+        (b"Z", ()),
+        (STRING, (b"I",)),
+        (STRING, (b"I", b"I")),
+        (STRING, (STRING,)),
+        (STRING, ()),
         (b"I", ()),
         (b"V", ()),
     ]
@@ -177,16 +205,25 @@ def build_dex() -> bytes:
         (OPS, b"equalsOther", (b"I", ())),
         (OPS, b"equalsNull", (b"I", ())),
         (OPS, b"charAtBad", (b"I", ())),
+        (OPS, b"substringTest", (b"I", ())),
+        (OPS, b"substringOpenTest", (b"I", ())),
+        (OPS, b"concatTest", (b"I", ())),
+        (OPS, b"substringBad", (b"I", ())),
         (STRING, b"charAt", (b"C", (b"I",))),
         (STRING, b"equals", (b"Z", (OBJECT,))),
         (STRING, b"hashCode", (b"I", ())),
+        (STRING, b"substring", (STRING, (b"I",))),
+        (STRING, b"substring", (STRING, (b"I", b"I"))),
+        (STRING, b"concat", (STRING, (STRING,))),
+        (STRING, b"toString", (STRING, ())),
+        (STRING, b"isEmpty", (b"Z", ())),
     ]
     method_defs.sort(key=lambda m: (T[m[0]], S[m[1]], proto_index[m[2]]))
-    M = {(cls, name): i for i, (cls, name, _proto) in enumerate(method_defs)}
+    M = {(cls, name, proto): i for i, (cls, name, proto) in enumerate(method_defs)}
 
     def init_builder():
         return (
-            invoke(0x70, [0], M[(OBJECT, b"<init>")]) + return_void(),
+            invoke(0x70, [0], M[(OBJECT, b"<init>", (b"V", ()))]) + return_void(),
             1,
             1,
             1,
@@ -196,13 +233,13 @@ def build_dex() -> bytes:
     def units_char_at():
         units = const_string(0, S[text_a])
         units += c4(1, 1)
-        units += invoke(0x6E, [0, 1], M[(STRING, b"charAt")])
+        units += invoke(0x6E, [0, 1], M[(STRING, b"charAt", (b"C", (b"I",)))])
         units += move_result(2) + ret(2)
         return units, 3, 0, 2, ()
 
     def units_hash():
         units = const_string(0, S[b"ABC"])
-        units += invoke(0x6E, [0], M[(STRING, b"hashCode")])
+        units += invoke(0x6E, [0], M[(STRING, b"hashCode", (b"I", ()))])
         units += move_result(1) + ret(1)
         return units, 2, 0, 1, ()
 
@@ -214,20 +251,69 @@ def build_dex() -> bytes:
             units += const_string(1, S[b"diff"])
         else:
             units += c4(1, 0)
-        units += invoke(0x6E, [0, 1], M[(STRING, b"equals")])
+        units += invoke(0x6E, [0, 1], M[(STRING, b"equals", (b"Z", (OBJECT,)))])
         units += move_result(2) + ret(2)
         return units, 3, 0, 2, ()
 
     def units_char_bad():
         units = const_string(0, S[b"A"])
         units += c4(1, 5)
-        units += invoke(0x6E, [0, 1], M[(STRING, b"charAt")])
+        units += invoke(0x6E, [0, 1], M[(STRING, b"charAt", (b"C", (b"I",)))])
         units += move_result(2) + ret(2)
         handler = len(units)
         units += move_exception(3)
         units += instance_of(2, 3, T[SIOOBE])
         units += ret(2)
         return units, 4, 0, 2, [(0, handler, [(T[SIOOBE], handler)], None)]
+
+    def units_substring_range():
+        units = const_string(0, S[b"hello"])
+        units += c4(1, 1) + c4(2, 4)
+        units += invoke(
+            0x6E,
+            [0, 1, 2],
+            M[(STRING, b"substring", (STRING, (b"I", b"I")))],
+        )
+        units += move_result(3)
+        units += const_string(4, S[b"ell"])
+        units += invoke(0x6E, [3, 4], M[(STRING, b"equals", (b"Z", (OBJECT,)))])
+        units += move_result(5) + ret(5)
+        return units, 6, 0, 3, ()
+
+    def units_substring_open():
+        units = const_string(0, S[b"hello"])
+        units += c4(1, 2)
+        units += invoke(0x6E, [0, 1], M[(STRING, b"substring", (STRING, (b"I",)))])
+        units += move_result(2)
+        units += const_string(3, S[b"llo"])
+        units += invoke(0x6E, [2, 3], M[(STRING, b"equals", (b"Z", (OBJECT,)))])
+        units += move_result(4) + ret(4)
+        return units, 5, 0, 2, ()
+
+    def units_concat():
+        units = const_string(0, S[b"ab"])
+        units += const_string(1, S[b"cd"])
+        units += invoke(0x6E, [0, 1], M[(STRING, b"concat", (STRING, (STRING,)))])
+        units += move_result(2)
+        units += const_string(3, S[b"abcd"])
+        units += invoke(0x6E, [2, 3], M[(STRING, b"equals", (b"Z", (OBJECT,)))])
+        units += move_result(4) + ret(4)
+        return units, 5, 0, 2, ()
+
+    def units_substring_bad():
+        units = const_string(0, S[b"hello"])
+        units += c4(1, 4) + c4(2, 1)
+        units += invoke(
+            0x6E,
+            [0, 1, 2],
+            M[(STRING, b"substring", (STRING, (b"I", b"I")))],
+        )
+        units += move_result(3) + ret(3)
+        handler = len(units)
+        units += move_exception(4)
+        units += instance_of(3, 4, T[SIOOBE])
+        units += ret(3)
+        return units, 5, 0, 3, [(0, handler, [(T[SIOOBE], handler)], None)]
 
     builders = {
         (OPS, b"<init>"): init_builder,
@@ -237,6 +323,10 @@ def build_dex() -> bytes:
         (OPS, b"equalsOther"): lambda: units_equals("other"),
         (OPS, b"equalsNull"): lambda: units_equals("null"),
         (OPS, b"charAtBad"): units_char_bad,
+        (OPS, b"substringTest"): units_substring_range,
+        (OPS, b"substringOpenTest"): units_substring_open,
+        (OPS, b"concatTest"): units_concat,
+        (OPS, b"substringBad"): units_substring_bad,
     }
 
     header_size = 0x70

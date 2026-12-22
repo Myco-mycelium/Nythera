@@ -132,6 +132,8 @@ struct Object {
     fields: Vec<u64>,
     /// Set only for a `const-string` handle: the DEX string index it names.
     string_index: Option<u32>,
+    /// Set for a string built at runtime (substring, concat): its MUTF-8 bytes.
+    owned_string: Option<Vec<u8>>,
     /// Set only for an array handle: one slot per element.
     array: Option<Vec<u64>>,
     /// Set only for an array handle: its array type index in `type_ids`.
@@ -269,6 +271,7 @@ impl<'a> Vm<'a> {
             class_def,
             fields: vec![0; self.field_count as usize],
             string_index: None,
+            owned_string: None,
             array: None,
             array_type: None,
             class_object: None,
@@ -283,6 +286,22 @@ impl<'a> Vm<'a> {
             class_def: NO_TYPE,
             fields: Vec::new(),
             string_index: Some(string_index),
+            owned_string: None,
+            array: None,
+            array_type: None,
+            class_object: None,
+            exception_descriptor: None,
+            monitor_depth: 0,
+        });
+        self.heap.len() as u64
+    }
+
+    fn allocate_owned_string(&mut self, bytes: Vec<u8>) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            owned_string: Some(bytes),
             array: None,
             array_type: None,
             class_object: None,
@@ -301,6 +320,7 @@ impl<'a> Vm<'a> {
             class_def: NO_TYPE,
             fields: Vec::new(),
             string_index: None,
+            owned_string: None,
             array: Some(data),
             array_type: Some(array_type),
             class_object: None,
@@ -315,6 +335,7 @@ impl<'a> Vm<'a> {
             class_def: NO_TYPE,
             fields: Vec::new(),
             string_index: None,
+            owned_string: None,
             array: None,
             array_type: None,
             class_object: Some(type_index),
@@ -357,6 +378,9 @@ impl<'a> Vm<'a> {
     /// Returns the MUTF-8 bytes behind a `const-string` handle.
     pub fn string_bytes(&self, handle: u64) -> Option<&[u8]> {
         let object = self.object(handle).ok()?;
+        if let Some(bytes) = &object.owned_string {
+            return Some(bytes);
+        }
         let index = object.string_index?;
         dex::string(self.data, index).ok()
     }
@@ -1166,6 +1190,7 @@ impl<'a> Vm<'a> {
                     class_def: NO_TYPE,
                     fields: Vec::new(),
                     string_index: None,
+                    owned_string: None,
                     array: None,
                     array_type: None,
                     class_object: None,
@@ -1268,7 +1293,7 @@ impl<'a> Vm<'a> {
             let target_element = target.get(1..).ok_or(DalvikError::BadArrayType)?;
             return self.array_element_assignable(source_element, target_element);
         }
-        if object.string_index.is_some() {
+        if object.string_index.is_some() || object.owned_string.is_some() {
             return Ok(target == b"Ljava/lang/String;" || target == b"Ljava/lang/Object;");
         }
         if let Some(descriptor) = object.exception_descriptor {
@@ -1554,7 +1579,7 @@ impl<'a> Vm<'a> {
     /// kernel can really perform are served; everything else is refused.
     #[allow(clippy::too_many_arguments)]
     fn invoke_external(
-        &self,
+        &mut self,
         method_idx: u32,
         class_descriptor: &[u8],
         method_name: &[u8],
@@ -1613,16 +1638,18 @@ impl<'a> Vm<'a> {
                 .count();
             return Ok(units as u64);
         }
-        // String methods read the real MUTF-8 bytes of the DEX string table.
+        // String methods read the real MUTF-8 bytes of the DEX string table or
+        // of a runtime-built string handle.
         if !static_call && class_descriptor == b"Ljava/lang/String;" {
             let handle = receiver.ok_or(DalvikError::BadArguments)?;
             let bytes = self
                 .string_bytes(handle)
-                .ok_or(DalvikError::BadArguments)?;
+                .ok_or(DalvikError::BadArguments)?
+                .to_vec();
             match (method_name, params.len(), args.len()) {
                 (b"charAt", 1, 1) => {
                     let index = args[0] as u32 as i32;
-                    let units = mutf8_utf16_units(bytes);
+                    let units = mutf8_utf16_units(&bytes);
                     if index < 0 || index as usize >= units.len() {
                         return Err(DalvikError::StringIndexOutOfBounds);
                     }
@@ -1630,16 +1657,51 @@ impl<'a> Vm<'a> {
                 }
                 (b"equals", 1, 1) => {
                     return Ok(match self.string_bytes(args[0]) {
-                        Some(other) if other == bytes => 1,
+                        Some(other) if other == bytes.as_slice() => 1,
                         _ => 0,
                     });
                 }
                 (b"hashCode", 0, 0) => {
                     let mut hash: i32 = 0;
-                    for unit in mutf8_utf16_units(bytes) {
+                    for unit in mutf8_utf16_units(&bytes) {
                         hash = hash.wrapping_mul(31).wrapping_add(unit as i32);
                     }
                     return Ok(hash as u32 as u64);
+                }
+                (b"substring", 1, 1) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let start = args[0] as u32 as i32;
+                    if start < 0 || start as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let slice = mutf8_from_units(&units[start as usize..]);
+                    return Ok(self.allocate_owned_string(slice));
+                }
+                (b"substring", 2, 2) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let start = args[0] as u32 as i32;
+                    let end = args[1] as u32 as i32;
+                    if start < 0
+                        || end < start
+                        || end as usize > units.len()
+                    {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let slice = mutf8_from_units(&units[start as usize..end as usize]);
+                    return Ok(self.allocate_owned_string(slice));
+                }
+                (b"concat", 1, 1) => {
+                    let other = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?
+                        .to_vec();
+                    let mut joined = bytes;
+                    joined.extend_from_slice(&other);
+                    return Ok(self.allocate_owned_string(joined));
+                }
+                (b"toString", 0, 0) => return Ok(handle),
+                (b"isEmpty", 0, 0) => {
+                    return Ok(if bytes.is_empty() { 1 } else { 0 });
                 }
                 _ => {}
             }
@@ -1698,6 +1760,26 @@ fn mutf8_utf16_units(bytes: &[u8]) -> Vec<u16> {
         }
     }
     units
+}
+
+/// Encodes UTF-16 code units as MUTF-8 bytes (NUL is the two-byte form).
+fn mutf8_from_units(units: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for &unit in units {
+        if unit == 0 {
+            bytes.extend_from_slice(&[0xC0, 0x80]);
+        } else if unit < 0x80 {
+            bytes.push(unit as u8);
+        } else if unit < 0x800 {
+            bytes.push(0xC0 | (unit >> 6) as u8);
+            bytes.push(0x80 | (unit & 0x3F) as u8);
+        } else {
+            bytes.push(0xE0 | (unit >> 12) as u8);
+            bytes.push(0x80 | ((unit >> 6) & 0x3F) as u8);
+            bytes.push(0x80 | (unit & 0x3F) as u8);
+        }
+    }
+    bytes
 }
 
 fn float_cmp(a: f32, b: f32, nan_is_less: bool) -> i64 {

@@ -691,20 +691,32 @@ fn run_stringops() -> bool {
     let other = vm.invoke_static(ops, b"equalsOther", &[]);
     let null_equals = vm.invoke_static(ops, b"equalsNull", &[]);
     let char_bad = vm.invoke_static(ops, b"charAtBad", &[]);
+    let substring = vm.invoke_static(ops, b"substringTest", &[]);
+    let substring_open = vm.invoke_static(ops, b"substringOpenTest", &[]);
+    let concat = vm.invoke_static(ops, b"concatTest", &[]);
+    let substring_bad = vm.invoke_static(ops, b"substringBad", &[]);
     let ok = char_at == Ok(233)
         && hash == Ok(64578)
         && same == Ok(1)
         && other == Ok(0)
         && null_equals == Ok(0)
-        && char_bad == Ok(1);
+        && char_bad == Ok(1)
+        && substring == Ok(1)
+        && substring_open == Ok(1)
+        && concat == Ok(1)
+        && substring_bad == Ok(1);
     serial_println!(
-        "  experimental apk-demo: Dalvik String bridge -- charAt non-ASCII {} (expect 233), hashCode {} (expect 64578), equals same {} (expect 1), equals other {} (expect 0), equals null {} (expect 0), charAt out of range catch {} (expect 1) -- {}",
+        "  experimental apk-demo: Dalvik String bridge -- charAt non-ASCII {} (expect 233), hashCode {} (expect 64578), equals same {} (expect 1), equals other {} (expect 0), equals null {} (expect 0), charAt out of range catch {} (expect 1), substring range {} (expect 1), substring open end {} (expect 1), concat {} (expect 1), substring bad range catch {} (expect 1) -- {}",
         verdict(char_at == Ok(233)),
         verdict(hash == Ok(64578)),
         verdict(same == Ok(1)),
         verdict(other == Ok(0)),
         verdict(null_equals == Ok(0)),
         verdict(char_bad == Ok(1)),
+        verdict(substring == Ok(1)),
+        verdict(substring_open == Ok(1)),
+        verdict(concat == Ok(1)),
+        verdict(substring_bad == Ok(1)),
         verdict(ok)
     );
     ok

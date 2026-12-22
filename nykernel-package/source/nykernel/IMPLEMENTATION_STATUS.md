@@ -10039,3 +10039,21 @@ Audited the current Android/Dalvik increment set for repeatability and gates:
 Remaining limits are unchanged: bounded Dalvik core only, no ART, JNI,
 Binder, Android framework, Win32/Win64, .NET graphics layer or console game
 image execution.
+
+### Dalvik runtime-built strings (2026-12-22)
+
+String handles now carry either a DEX string index or owned MUTF-8 bytes for a
+string built at runtime. The bridge serves `substring(I)`, `substring(II)`
+(UTF-16 code units, re-encoded to MUTF-8, bad ranges raise catchable
+`StringIndexOutOfBoundsException`), `concat(String)` over the real byte
+buffers, `toString()` (returns the same handle), `isEmpty()`, plus the
+existing `length`, `charAt`, `equals` and `hashCode` on both string kinds.
+Runtime string handles pass `instance-of String`/`Object` and work in every
+existing string operation.
+
+`userprog/classes_stringops.dex` (updated by `tools/make_stringops_fixture.py`)
+now also proves on every boot: `"hello".substring(1,4)` equals `"ell"`,
+`"hello".substring(2)` equals `"llo"`, `"ab".concat("cd")` equals `"abcd"`,
+and `"hello".substring(4,1)` catches `StringIndexOutOfBoundsException`.
+Most other String methods, ART, JNI and the Android framework remain
+unsupported.
