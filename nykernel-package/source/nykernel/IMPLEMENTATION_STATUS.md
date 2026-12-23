@@ -10252,3 +10252,17 @@ every boot: `Log.v("Tag","hello")` returns 5, `Log.d("Tag","hi")` returns
 `NumberFormatException` returns 3 and prints the throwable class name.
 Other Log methods (`println`, `isLoggable`, `wtf`), other Android framework
 classes, ART, JNI and Binder remain unsupported.
+
+### java.lang.Boolean bridge (2026-12-23)
+
+The `java.lang.Boolean` static bridge now serves `parseBoolean(String)` and
+`toString(boolean)` with real values. `parseBoolean` matches `true` in any
+ASCII case and returns false for null or any other text. `toString` returns
+a real runtime string `true` or `false`.
+
+`userprog/classes_boolean.dex` (built by `tools/make_boolean_fixture.py`)
+proves on every boot: `parseBoolean("true")` == 1, `"TRUE"` == 1,
+`"TrUe"` == 1, `"yes"` == 0, `null` == 0, `Boolean.toString(true).length()`
+== 4, and `Boolean.toString(false).length()` == 5. Boxed `Boolean` objects
+(`valueOf`, `booleanValue`, `equals`), other wrapper classes, ART, JNI and
+the Android framework remain unsupported.

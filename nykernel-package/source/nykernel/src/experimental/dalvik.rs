@@ -45,14 +45,15 @@
 //!   any cast and is never an instance. `aput-object` checks the stored
 //!   reference against the array's element type and raises a catchable
 //!   `ArrayStoreException` on a mismatch; null is always stored.
-//! - reject external methods, except three whose effect this kernel can make
-//!   real without pretending to be Android: `java.lang.Object.<init>()V`
-//!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
-//!   count), and `Landroid/util/Log;` `v`/`d`/`i`/`w`/`e` for
-//!   `(String, String)` and `(String, String, Throwable)` (writes the message
-//!   to the kernel serial log and returns its byte count; the Throwable
-//!   overload adds the class name, not stack frames). Every other external
-//!   call is `ExternalCall`, never a pretend success.
+//! - reject external methods, except the narrow native bridges this kernel
+//!   can make real without pretending to be Android: `Object.<init>`, the
+//!   `String` and `StringBuilder` methods, `Integer`/`Long`/`Boolean` text
+//!   conversion, `Math` `abs`/`min`/`max`, `System.arraycopy`, and
+//!   `android.util.Log` `v`/`d`/`i`/`w`/`e` for `(String, String)` and
+//!   `(String, String, Throwable)` (writes the message to the kernel serial
+//!   log and returns its byte count; the Throwable overload adds the class
+//!   name, not stack frames). Every other external call is `ExternalCall`,
+//!   never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
 //! garbage collection, or the ART compiler/runtime. Those missing pieces
@@ -1927,6 +1928,34 @@ impl<'a> Vm<'a> {
                     let mut decimal = Vec::new();
                     append_i64_decimal(&mut decimal, args[0] as i64);
                     return Ok(self.allocate_owned_string(decimal));
+                }
+            }
+        }
+        // java.lang.Boolean parseBoolean/toString read and build real values.
+        if static_call && class_descriptor == b"Ljava/lang/Boolean;" {
+            if method_name == b"parseBoolean" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"Ljava/lang/String;" {
+                    if args[0] == 0 {
+                        return Ok(0);
+                    }
+                    let bytes = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    return Ok(u64::from(bytes.eq_ignore_ascii_case(b"true")));
+                }
+            }
+            if method_name == b"toString" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"Z" {
+                    let text = if args[0] != 0 {
+                        b"true".to_vec()
+                    } else {
+                        b"false".to_vec()
+                    };
+                    return Ok(self.allocate_owned_string(text));
                 }
             }
         }
