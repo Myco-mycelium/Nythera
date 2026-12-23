@@ -10182,3 +10182,20 @@ is -1, `"banana".indexOf("an", 2)` is 3, fromIndex -5 is 1,
 lastIndexOf("an", 2) is 1, a missing needle is -1, lastIndexOf("", 1) is 1,
 and `"A\u00e9B".indexOf("\u00e9B")` is 1. Other String methods, ART, JNI and the
 Android framework remain unsupported.
+
+### Dalvik StringBuilder extra methods (2026-12-22)
+
+The synthetic `StringBuilder` bridge now also serves `append(J)` (signed
+64-bit decimal, read from the wide argument pair), `append(Z)`
+(`true`/`false`), `charAt(I)`, `setCharAt(I, C)`, and `reverse()` over real
+UTF-16 code units (surrogate pairs stay in order). Out-of-range builder
+indices raise catchable `IndexOutOfBoundsException`, a new runtime-fault
+descriptor.
+
+`userprog/classes_builder2.dex` (built by `tools/make_builder2_fixture.py`)
+proves on every boot: append `1234567890123L` and `-42L` produce the right
+decimal text, append `true`/`false` produce `"true"`/`"false"`,
+append `"abc"` then `charAt(1)` is 98, `setCharAt(1,'Z')` makes the string
+`"aZc"`, `setCharAt(5,'Z')` catches `IndexOutOfBoundsException`, and
+`reverse()` turns `"abc"` into `"cba"`. Other StringBuilder methods, external
+class loading, ART, JNI and the Android framework remain unsupported.

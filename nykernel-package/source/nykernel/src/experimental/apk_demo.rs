@@ -39,6 +39,7 @@ static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
 static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
+static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -829,6 +830,46 @@ fn run_strfind() -> bool {
     ok
 }
 
+fn run_builder2() -> bool {
+    let mut vm = match Vm::new(BUILDER2_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_builder2.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/Builder2Flow;";
+    let append_long = vm.invoke_static(flow, b"appendLong", &[]);
+    let append_long_neg = vm.invoke_static(flow, b"appendLongNeg", &[]);
+    let append_true = vm.invoke_static(flow, b"appendBoolTrue", &[]);
+    let append_false = vm.invoke_static(flow, b"appendBoolFalse", &[]);
+    let char_at = vm.invoke_static(flow, b"charAtTest", &[]);
+    let set_char_at = vm.invoke_static(flow, b"setCharAtTest", &[]);
+    let set_char_bounds = vm.invoke_static(flow, b"setCharAtBounds", &[]);
+    let reverse = vm.invoke_static(flow, b"reverseTest", &[]);
+    let ok = append_long == Ok(1)
+        && append_long_neg == Ok(1)
+        && append_true == Ok(1)
+        && append_false == Ok(1)
+        && char_at == Ok(98)
+        && set_char_at == Ok(1)
+        && set_char_bounds == Ok(1)
+        && reverse == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik StringBuilder methods -- append long {} (expect 1), long negative {} (expect 1), bool true/false {}/{}, charAt {} (expect 98), setCharAt {} (expect 1), setCharAt bounds catch {} (expect 1), reverse {} (expect 1) -- {}",
+        verdict(append_long == Ok(1)),
+        verdict(append_long_neg == Ok(1)),
+        verdict(append_true == Ok(1)),
+        verdict(append_false == Ok(1)),
+        verdict(char_at == Ok(98)),
+        verdict(set_char_at == Ok(1)),
+        verdict(set_char_bounds == Ok(1)),
+        verdict(reverse == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_system() -> bool {
     let mut vm = match Vm::new(SYSTEM_DEX) {
         Ok(value) => value,
@@ -1211,6 +1252,7 @@ pub fn run() -> bool {
     let monitor_ok = run_monitor();
     let stringops_ok = run_stringops();
     let builder_ok = run_builder();
+    let builder2_ok = run_builder2();
     let integer_ok = run_integer();
     let math_ok = run_math();
     let system_ok = run_system();
@@ -1235,6 +1277,7 @@ pub fn run() -> bool {
         && monitor_ok
         && stringops_ok
         && builder_ok
+        && builder2_ok
         && integer_ok
         && math_ok
         && system_ok
@@ -1246,7 +1289,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1261,6 +1304,7 @@ pub fn run() -> bool {
         verdict(monitor_ok),
         verdict(stringops_ok),
         verdict(builder_ok),
+        verdict(builder2_ok),
         verdict(integer_ok),
         verdict(math_ok),
         verdict(system_ok),

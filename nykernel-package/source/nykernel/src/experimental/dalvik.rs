@@ -124,6 +124,8 @@ pub enum DalvikError {
     StringIndexOutOfBounds,
     /// `Integer.parseInt` received text that is not a valid int.
     NumberFormat,
+    /// A `StringBuilder` index was outside its UTF-16 buffer.
+    IndexOutOfBounds,
 }
 
 #[derive(Debug)]
@@ -1906,6 +1908,18 @@ impl<'a> Vm<'a> {
                             decimal
                         }
                         b"C" => mutf8_from_units(&[args[0] as u16]),
+                        b"J" => {
+                            let mut decimal = Vec::new();
+                            append_i64_decimal(&mut decimal, args[0] as i64);
+                            decimal
+                        }
+                        b"Z" => {
+                            if args[0] as u32 != 0 {
+                                b"true".to_vec()
+                            } else {
+                                b"false".to_vec()
+                            }
+                        }
                         _ => return Err(DalvikError::BadArguments),
                     };
                     let object = self.object_mut(handle)?;
@@ -1936,6 +1950,63 @@ impl<'a> Vm<'a> {
                         .filter(|byte| (**byte & 0xC0) != 0x80)
                         .count();
                     return Ok(units as u64);
+                }
+                (b"charAt", 1, 1) => {
+                    let bytes = self
+                        .object(handle)?
+                        .builder_text
+                        .as_ref()
+                        .ok_or(DalvikError::BadArguments)?;
+                    let units = mutf8_utf16_units(bytes);
+                    let index = args[0] as u32 as i32;
+                    if index < 0 || index as usize >= units.len() {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    return Ok(units[index as usize] as u64);
+                }
+                (b"setCharAt", 2, 2) => {
+                    let mut units = {
+                        let bytes = self
+                            .object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?;
+                        mutf8_utf16_units(bytes)
+                    };
+                    let index = args[0] as u32 as i32;
+                    if index < 0 || index as usize >= units.len() {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    units[index as usize] = args[1] as u16;
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(0);
+                }
+                (b"reverse", 0, 0) => {
+                    let mut units = {
+                        let bytes = self
+                            .object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?;
+                        mutf8_utf16_units(bytes)
+                    };
+                    units.reverse();
+                    let mut index = 0usize;
+                    while index + 1 < units.len() {
+                        let low = units[index];
+                        let high = units[index + 1];
+                        if (0xDC00..=0xDFFF).contains(&low) && (0xD800..=0xDBFF).contains(&high) {
+                            units[index] = high;
+                            units[index + 1] = low;
+                        }
+                        index += 1;
+                    }
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
                 }
                 _ => {}
             }
@@ -2225,6 +2296,9 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             }
             DalvikError::StringIndexOutOfBounds => {
                 Some(b"Ljava/lang/StringIndexOutOfBoundsException;")
+            }
+            DalvikError::IndexOutOfBounds => {
+                Some(b"Ljava/lang/IndexOutOfBoundsException;")
             }
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
