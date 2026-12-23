@@ -48,9 +48,11 @@
 //! - reject external methods, except three whose effect this kernel can make
 //!   real without pretending to be Android: `java.lang.Object.<init>()V`
 //!   (empty), `Ljava/lang/String;->length()I` (the string's UTF-16 code-unit
-//!   count), and `Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I`
-//!   (writes the message to the kernel serial log and returns its byte count).
-//!   Every other external call is `ExternalCall`, never a pretend success.
+//!   count), and `Landroid/util/Log;` `v`/`d`/`i`/`w`/`e` for
+//!   `(String, String)` and `(String, String, Throwable)` (writes the message
+//!   to the kernel serial log and returns its byte count; the Throwable
+//!   overload adds the class name, not stack frames). Every other external
+//!   call is `ExternalCall`, never a pretend success.
 //!
 //! What it does NOT provide: an Android framework, JNI, APK loading, threads,
 //! garbage collection, or the ART compiler/runtime. Those missing pieces
@@ -1736,24 +1738,89 @@ impl<'a> Vm<'a> {
             }
             return Ok(0);
         }
-        // Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I writes the
+        // Landroid/util/Log;->v/d/i/w/e(tag, message[, throwable])I writes the
         // message to the kernel serial log and returns the message byte count.
-        if static_call
-            && class_descriptor == b"Landroid/util/Log;"
-            && method_name == b"d"
-            && params.len() == 2
-            && args.len() == 2
-        {
-            let tag = self
-                .string_bytes(args[0])
-                .ok_or(DalvikError::BadArguments)?;
-            let message = self
-                .string_bytes(args[1])
-                .ok_or(DalvikError::BadArguments)?;
-            let tag = core::str::from_utf8(tag).unwrap_or("<non-utf8>");
-            let message = core::str::from_utf8(message).unwrap_or("<non-utf8>");
-            crate::serial_println!("  android.util.Log.d: {}: {}", tag, message);
-            return Ok(message.len() as u64);
+        if static_call && class_descriptor == b"Landroid/util/Log;" {
+            let level = match method_name {
+                b"v" => Some("v"),
+                b"d" => Some("d"),
+                b"i" => Some("i"),
+                b"w" => Some("w"),
+                b"e" => Some("e"),
+                _ => None,
+            };
+            if let Some(level_name) = level {
+                let two_args = params.len() == 2 && args.len() == 2;
+                let three_args = params.len() == 3 && args.len() == 3;
+                if two_args || three_args {
+                    let param0 = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let param1 = dex::type_descriptor(self.data, params[1])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param0 != b"Ljava/lang/String;" || param1 != b"Ljava/lang/String;" {
+                        return Err(DalvikError::ExternalCall(method_idx));
+                    }
+                    if three_args {
+                        let param2 = dex::type_descriptor(self.data, params[2])
+                            .map_err(|_| DalvikError::BadDex)?;
+                        if param2 != b"Ljava/lang/Throwable;" {
+                            return Err(DalvikError::ExternalCall(method_idx));
+                        }
+                    }
+                    let tag = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    let message = self
+                        .string_bytes(args[1])
+                        .ok_or(DalvikError::BadArguments)?;
+                    let tag_text = core::str::from_utf8(tag).unwrap_or("<non-utf8>");
+                    let message_text = core::str::from_utf8(message).unwrap_or("<non-utf8>");
+                    let byte_count = message.len() as u64;
+                    if three_args && args[2] != 0 {
+                        let object = self.object(args[2])?;
+                        let descriptor = if object.class_def != NO_TYPE {
+                            dex::class_descriptor(self.data, object.class_def)
+                                .map_err(|_| DalvikError::BadDex)?
+                        } else if let Some(descriptor) = object.exception_descriptor {
+                            descriptor
+                        } else if let Some(descriptor) = object.external_class {
+                            descriptor
+                        } else {
+                            b"Ljava/lang/Object;".as_slice()
+                        };
+                        let mut type_name = Vec::new();
+                        let start = if descriptor.starts_with(b"L") { 1 } else { 0 };
+                        let end = if descriptor.ends_with(b";") {
+                            descriptor.len() - 1
+                        } else {
+                            descriptor.len()
+                        };
+                        for byte in descriptor[start..end].iter() {
+                            if *byte == b'/' {
+                                type_name.push(b'.');
+                            } else {
+                                type_name.push(*byte);
+                            }
+                        }
+                        let type_text = core::str::from_utf8(&type_name).unwrap_or("<non-utf8>");
+                        crate::serial_println!(
+                            "  android.util.Log.{}: {}: {} [throwable {}]",
+                            level_name,
+                            tag_text,
+                            message_text,
+                            type_text
+                        );
+                    } else {
+                        crate::serial_println!(
+                            "  android.util.Log.{}: {}: {}",
+                            level_name,
+                            tag_text,
+                            message_text
+                        );
+                    }
+                    return Ok(byte_count);
+                }
+            }
         }
         // Ljava/lang/String;->length()I answers the UTF-16 code-unit count. In
         // MUTF-8 each code unit is one non-continuation byte.

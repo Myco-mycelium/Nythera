@@ -10235,3 +10235,20 @@ delete(3,2) catches `StringIndexOutOfBoundsException`; delete(3,3) keeps
 `"abc"`; deleteCharAt(1) from `"abc"` gives `"ac"`; deleteCharAt(3) catches
 `StringIndexOutOfBoundsException`. Other StringBuilder methods, external
 class loading, ART, JNI and the Android framework remain unsupported.
+
+### Android Log levels bridge (2026-12-23)
+
+The `android.util.Log` bridge now serves levels `v`, `d`, `i`, `w` and `e`
+for `(String, String)` and `(String, String, Throwable)` signatures. Each
+call writes one real kernel serial log line and returns the message byte
+count. The Throwable overload adds the throwable's class name when the
+handle is not null. It does not print stack frames. Parameter descriptors
+are checked and mismatches are typed refusals.
+
+`userprog/classes_log.dex` (built by `tools/make_log_fixture.py`) proves on
+every boot: `Log.v("Tag","hello")` returns 5, `Log.d("Tag","hi")` returns
+2, `Log.i("Tag","info")` returns 4, `Log.w("Tag","warn")` returns 4,
+`Log.e("Tag","err")` returns 3, and `Log.e("Tag","bad", e)` with a caught
+`NumberFormatException` returns 3 and prints the throwable class name.
+Other Log methods (`println`, `isLoggable`, `wtf`), other Android framework
+classes, ART, JNI and Binder remain unsupported.

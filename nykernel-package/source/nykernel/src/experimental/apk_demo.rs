@@ -42,6 +42,7 @@ static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex")
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
+static LOG_DEX: &[u8] = include_bytes!("../../userprog/classes_log.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -961,6 +962,40 @@ fn run_builder3() -> bool {
     ok
 }
 
+fn run_log() -> bool {
+    let mut vm = match Vm::new(LOG_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_log.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/LogFlow;";
+    let verbose = vm.invoke_static(flow, b"logVerbose", &[]);
+    let debug = vm.invoke_static(flow, b"logDebug", &[]);
+    let info = vm.invoke_static(flow, b"logInfo", &[]);
+    let warn = vm.invoke_static(flow, b"logWarn", &[]);
+    let error = vm.invoke_static(flow, b"logError", &[]);
+    let with_throwable = vm.invoke_static(flow, b"logWithThrowable", &[]);
+    let ok = verbose == Ok(5)
+        && debug == Ok(2)
+        && info == Ok(4)
+        && warn == Ok(4)
+        && error == Ok(3)
+        && with_throwable == Ok(3);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Log -- v {} (expect 5), d {} (expect 2), i {} (expect 4), w {} (expect 4), e {} (expect 3), e with throwable {} (expect 3) -- {}",
+        verdict(verbose == Ok(5)),
+        verdict(debug == Ok(2)),
+        verdict(info == Ok(4)),
+        verdict(warn == Ok(4)),
+        verdict(error == Ok(3)),
+        verdict(with_throwable == Ok(3)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_system() -> bool {
     let mut vm = match Vm::new(SYSTEM_DEX) {
         Ok(value) => value,
@@ -1347,6 +1382,7 @@ pub fn run() -> bool {
     let builder3_ok = run_builder3();
     let integer_ok = run_integer();
     let long_ok = run_long();
+    let log_ok = run_log();
     let math_ok = run_math();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
@@ -1374,6 +1410,7 @@ pub fn run() -> bool {
         && builder3_ok
         && integer_ok
         && long_ok
+        && log_ok
         && math_ok
         && system_ok
         && strsearch_ok
@@ -1384,7 +1421,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1403,6 +1440,7 @@ pub fn run() -> bool {
         verdict(builder3_ok),
         verdict(integer_ok),
         verdict(long_ok),
+        verdict(log_ok),
         verdict(math_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
