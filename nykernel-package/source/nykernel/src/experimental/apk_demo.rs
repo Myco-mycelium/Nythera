@@ -41,6 +41,7 @@ static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex")
 static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
+static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -911,6 +912,55 @@ fn run_long() -> bool {
     ok
 }
 
+fn run_builder3() -> bool {
+    let mut vm = match Vm::new(BUILDER3_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_builder3.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/Builder3Flow;";
+    let insert_string = vm.invoke_static(flow, b"insertString", &[]);
+    let insert_end = vm.invoke_static(flow, b"insertStringAtEnd", &[]);
+    let insert_null = vm.invoke_static(flow, b"insertStringNull", &[]);
+    let insert_char = vm.invoke_static(flow, b"insertChar", &[]);
+    let insert_bounds = vm.invoke_static(flow, b"insertBounds", &[]);
+    let delete_range = vm.invoke_static(flow, b"deleteRange", &[]);
+    let delete_clamp = vm.invoke_static(flow, b"deleteClamp", &[]);
+    let delete_bounds = vm.invoke_static(flow, b"deleteBounds", &[]);
+    let delete_noop = vm.invoke_static(flow, b"deleteNoop", &[]);
+    let delete_char_at = vm.invoke_static(flow, b"deleteCharAtTest", &[]);
+    let delete_char_bounds = vm.invoke_static(flow, b"deleteCharAtBounds", &[]);
+    let ok = insert_string == Ok(1)
+        && insert_end == Ok(1)
+        && insert_null == Ok(1)
+        && insert_char == Ok(1)
+        && insert_bounds == Ok(1)
+        && delete_range == Ok(1)
+        && delete_clamp == Ok(1)
+        && delete_bounds == Ok(1)
+        && delete_noop == Ok(1)
+        && delete_char_at == Ok(1)
+        && delete_char_bounds == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik StringBuilder mutators -- insert string {}, at end {}, null text {}, char {}; insert bounds catch {}; delete range {}, clamp {}, bounds catch {}, noop {}; deleteCharAt {}, bounds catch {} -- {}",
+        verdict(insert_string == Ok(1)),
+        verdict(insert_end == Ok(1)),
+        verdict(insert_null == Ok(1)),
+        verdict(insert_char == Ok(1)),
+        verdict(insert_bounds == Ok(1)),
+        verdict(delete_range == Ok(1)),
+        verdict(delete_clamp == Ok(1)),
+        verdict(delete_bounds == Ok(1)),
+        verdict(delete_noop == Ok(1)),
+        verdict(delete_char_at == Ok(1)),
+        verdict(delete_char_bounds == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_system() -> bool {
     let mut vm = match Vm::new(SYSTEM_DEX) {
         Ok(value) => value,
@@ -1294,6 +1344,7 @@ pub fn run() -> bool {
     let stringops_ok = run_stringops();
     let builder_ok = run_builder();
     let builder2_ok = run_builder2();
+    let builder3_ok = run_builder3();
     let integer_ok = run_integer();
     let long_ok = run_long();
     let math_ok = run_math();
@@ -1320,6 +1371,7 @@ pub fn run() -> bool {
         && stringops_ok
         && builder_ok
         && builder2_ok
+        && builder3_ok
         && integer_ok
         && long_ok
         && math_ok
@@ -1332,7 +1384,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1348,6 +1400,7 @@ pub fn run() -> bool {
         verdict(stringops_ok),
         verdict(builder_ok),
         verdict(builder2_ok),
+        verdict(builder3_ok),
         verdict(integer_ok),
         verdict(long_ok),
         verdict(math_ok),

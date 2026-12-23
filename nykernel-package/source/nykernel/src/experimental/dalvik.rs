@@ -2010,6 +2010,85 @@ impl<'a> Vm<'a> {
                     *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
                     return Ok(0);
                 }
+                (b"insert", 2, 2) => {
+                    let param = dex::type_descriptor(self.data, params[1])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let needle = match param {
+                        b"Ljava/lang/String;" => {
+                            if args[1] == 0 {
+                                b"null".to_vec()
+                            } else {
+                                self.string_bytes(args[1])
+                                    .ok_or(DalvikError::BadArguments)?
+                                    .to_vec()
+                            }
+                        }
+                        b"C" => mutf8_from_units(&[args[1] as u16]),
+                        _ => return Err(DalvikError::BadArguments),
+                    };
+                    let mut units = {
+                        let bytes = self
+                            .object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?;
+                        mutf8_utf16_units(bytes)
+                    };
+                    let offset = args[0] as u32 as i32;
+                    if offset < 0 || offset as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let needle_units = mutf8_utf16_units(&needle);
+                    let at = offset as usize;
+                    units.splice(at..at, needle_units);
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
+                }
+                (b"delete", 2, 2) => {
+                    let mut units = {
+                        let bytes = self
+                            .object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?;
+                        mutf8_utf16_units(bytes)
+                    };
+                    let len = units.len();
+                    let start = args[0] as u32 as i32;
+                    let mut end = args[1] as u32 as i32;
+                    if end > len as i32 {
+                        end = len as i32;
+                    }
+                    if start < 0 || start > len as i32 || start > end {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    units.drain(start as usize..end as usize);
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
+                }
+                (b"deleteCharAt", 1, 1) => {
+                    let mut units = {
+                        let bytes = self
+                            .object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?;
+                        mutf8_utf16_units(bytes)
+                    };
+                    let index = args[0] as u32 as i32;
+                    if index < 0 || index as usize >= units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    units.remove(index as usize);
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
+                }
                 (b"reverse", 0, 0) => {
                     let mut units = {
                         let bytes = self

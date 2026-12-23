@@ -10216,3 +10216,22 @@ every boot: `Long.parseLong("1234567890123")` round-trips through
 `Long.toString(-9223372036854775808L)` equals `"-9223372036854775808"`.
 Other Long methods, other wrapper classes, ART, JNI and the Android
 framework remain unsupported.
+
+### Dalvik StringBuilder mutators (2026-12-23)
+
+The synthetic `StringBuilder` bridge now also serves `insert(int, String)`
+(null text inserts `"null"`), `insert(int, char)`, `delete(int, int)` and
+`deleteCharAt(int)`. Edits work on real UTF-16 code units. `delete` clamps
+`end` to the current length, and out-of-range offsets or indices raise
+catchable `StringIndexOutOfBoundsException`.
+
+`userprog/classes_builder3.dex` (built by `tools/make_builder3_fixture.py`)
+proves on every boot: insert `"b"` into `"ac"` at 1 gives `"abc"`; insert
+`"cd"` at the end of `"ab"` gives `"abcd"`; insert null text into `"x"`
+gives `"nullx"`; insert `'b'` into `"ac"` gives `"abc"`; insert at 5 into
+`"ab"` catches `StringIndexOutOfBoundsException`; delete(1,4) from
+`"abcdef"` gives `"aef"`; delete(1,99) from `"abc"` clamps and gives `"a"`;
+delete(3,2) catches `StringIndexOutOfBoundsException`; delete(3,3) keeps
+`"abc"`; deleteCharAt(1) from `"abc"` gives `"ac"`; deleteCharAt(3) catches
+`StringIndexOutOfBoundsException`. Other StringBuilder methods, external
+class loading, ART, JNI and the Android framework remain unsupported.
