@@ -1471,6 +1471,129 @@ fn window(fb: &mut Fb, k: &Colors, x: i32, y: i32, w: i32, h: i32, app: usize, s
     }
 }
 
+/// The three desktop windows in paint order (Notes, Terminal, Monitor):
+/// start(): notes at 5% W / y 30, terminal at 12% W / 36% H, monitor at
+/// max(20, W-620) / 46. Sizes are the apps' own.
+fn desktop_windows(w: i32, h: i32, t: i32) -> [(i32, i32, i32, i32); 3] {
+    let nw = 500.min(w - 40);
+    let nh = 360.min(h - t - 60);
+    let tx = w * 12 / 100;
+    let tw = 580.min(w - tx - 24);
+    let th = 380.min(h - t - h * 36 / 100 - 20);
+    let mx = 20.max(w - 620);
+    let mw = 580.min(w - mx - 20);
+    let mh = 430.min(h - t - 46 - 90);
+    [
+        (w * 5 / 100, t + 30, nw, nh),
+        (tx, t + h * 36 / 100, tw, th),
+        (mx, t + 46, mw, mh),
+    ]
+}
+
+/// The inner body of a desktop window (below its 36px title bar): the only
+/// part that reads live files or system state.
+fn desktop_body_rect(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    (rect.0 + 1, rect.1 + 36, rect.2 - 2, rect.3 - 37)
+}
+
+/// Geometry of the home screen's Recent Files block: (left, header top,
+/// inner width). Only the tablet and phone postures draw it.
+fn recents_geom(posture: Posture, w: i32, t: i32) -> Option<(i32, i32, i32)> {
+    let phone = posture == Posture::Phone;
+    let panel = posture == Posture::Tablet;
+    if !phone && !panel {
+        return None;
+    }
+    let panel_w = if phone { w } else { (w - 44).min(880) };
+    let px = (w - panel_w) / 2;
+    let inner = if phone { w - 28 } else { panel_w - 44 };
+    let py = t + 22;
+    let clock_px = home_clock_px(posture);
+    let gy = py + if phone { clock_px + 92 } else { clock_px + 46 };
+    let (cols, tile) = if phone { (4, 54) } else { ((inner / 104).max(1), 68) };
+    let rows = (APPS.len() as i32 + cols - 1) / cols;
+    let gx = if phone { px + 14 } else { px + 22 };
+    Some((gx, gy + rows * (tile + 46) + 10, inner))
+}
+
+const RECENT_ROW_H: i32 = 34;
+const RECENT_ROWS_H: i32 = 3 * RECENT_ROW_H;
+const RECENT_BAND_MAX_W: usize = 1024;
+static mut RECENT_BAND: [u32; RECENT_BAND_MAX_W * RECENT_ROWS_H as usize] =
+    [0; RECENT_BAND_MAX_W * RECENT_ROWS_H as usize];
+/// (left, top of the entries rows, saved width) of the last home render.
+static mut RECENT_GEOM: (i32, i32, i32) = (0, 0, 0);
+
+fn recent_band() -> *mut u32 {
+    core::ptr::addr_of_mut!(RECENT_BAND) as *mut u32
+}
+
+/// Saves the background under the Recent Files entries before they are drawn,
+/// so a later file change can repaint just that block without a full render.
+fn save_recent_band(fb: &Fb, x: i32, rec_y: i32, inner: i32) {
+    let y = rec_y + 24;
+    let width = inner.clamp(0, RECENT_BAND_MAX_W as i32);
+    let mut out = recent_band();
+    for row in 0..RECENT_ROWS_H {
+        for col in 0..width {
+            let px = fb.peek(x + col, y + row);
+            unsafe {
+                core::ptr::write(out, px);
+                out = out.add(1);
+            }
+        }
+    }
+    unsafe {
+        RECENT_GEOM = (x, y, width);
+    }
+}
+
+fn draw_recent_entries(fb: &mut Fb, k: &Colors, gx: i32, rec_y: i32, inner: i32) {
+    #[cfg(target_os = "none")]
+    {
+        let entries = crate::memfs::list();
+        if entries.is_empty() {
+            atype(
+                fb,
+                gx + 10,
+                rec_y + 24 + 7,
+                b"no files in memory -- F2 opens the console",
+                Font::Body400,
+                14,
+                k.fg2,
+            );
+        } else {
+            for (i, entry) in entries.iter().rev().take(3).enumerate() {
+                let ry = rec_y + 24 + i as i32 * RECENT_ROW_H;
+                atype(fb, gx + 10, ry + 7, &entry.name, Font::Body400, 14, k.fg);
+                let size = format!("{} B", entry.len);
+                atype_r(
+                    fb,
+                    gx + inner - 10,
+                    ry + 9,
+                    size.as_bytes(),
+                    Font::Mono400,
+                    11,
+                    k.fg2,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = inner;
+        atype(
+            fb,
+            gx + 10,
+            rec_y + 24 + 7,
+            b"host preview -- no live files",
+            Font::Body400,
+            14,
+            k.fg2,
+        );
+    }
+}
+
 /// `#home .hpanel` -- the launcher lattice.
 ///
 /// Returns the lattice it composed -- (columns, rows, tiles) -- so the caller
@@ -1595,50 +1718,12 @@ fn home(fb: &mut Fb, k: &Colors, posture: Posture, t: i32) -> (i32, i32, i32) {
     // One row pitch per row the grid actually drew. The old form reserved two
     // rows always, so on the tablet -- one row of six -- RECENT FILES floated a
     // phantom row (151px) below the labels.
-    let rec_y = gy + rows * (tile + 46) + 10;
-    atype(fb, gx, rec_y, b"RECENT FILES", Font::Mono500, 11, k.fg2);
-    #[cfg(target_os = "none")]
-    {
-        let entries = crate::memfs::list();
-        if entries.is_empty() {
-            atype(
-                fb,
-                gx + 10,
-                rec_y + 24 + 7,
-                b"no files in memory -- F2 opens the console",
-                Font::Body400,
-                14,
-                k.fg2,
-            );
-        } else {
-            for (i, entry) in entries.iter().rev().take(3).enumerate() {
-                let ry = rec_y + 24 + i as i32 * 34;
-                atype(fb, gx + 10, ry + 7, &entry.name, Font::Body400, 14, k.fg);
-                let size = format!("{} B", entry.len);
-                atype_r(
-                    fb,
-                    gx + inner - 10,
-                    ry + 9,
-                    size.as_bytes(),
-                    Font::Mono400,
-                    11,
-                    k.fg2,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        atype(
-            fb,
-            gx + 10,
-            rec_y + 24 + 7,
-            b"host preview -- no live files",
-            Font::Body400,
-            14,
-            k.fg2,
-        );
-    }
+    let Some((rgx, rec_y, rinner)) = recents_geom(posture, w, t) else {
+        return (cols, rows, APPS.len() as i32);
+    };
+    save_recent_band(fb, rgx, rec_y, rinner);
+    atype(fb, rgx, rec_y, b"RECENT FILES", Font::Mono500, 11, k.fg2);
+    draw_recent_entries(fb, k, rgx, rec_y, rinner);
     (cols, rows, APPS.len() as i32)
 }
 
@@ -1737,6 +1822,110 @@ pub fn size_class(w: i32) -> SizeClass {
     }
 }
 
+/// Bounding rects of every live panel that reads memory files or system state:
+/// (name, Some(x, y, w, h)) when the posture shows it, otherwise None.
+/// The live session publishes these so the boot gate can compare exactly the
+/// pixels a panel repaint is meant to change.
+pub fn live_panel_rects(
+    posture: Posture,
+    w: i32,
+    h: i32,
+) -> [(&'static str, Option<(i32, i32, i32, i32)>); 4] {
+    let t = top_h(posture);
+    let (notes, terminal, monitor) = if posture == Posture::Desktop {
+        let rects = desktop_windows(w, h, t);
+        let nb = desktop_body_rect(rects[0]);
+        // The part of the Notes body that no later window (Terminal below,
+        // Monitor to the right) paints over, so a screenshot diff sees only
+        // the Notes text.
+        let nw = (rects[2].0 - nb.0).clamp(1, nb.2);
+        let nh = (rects[1].1 - nb.1).clamp(1, nb.3);
+        (
+            Some((nb.0, nb.1, nw, nh)),
+            Some(desktop_body_rect(rects[1])),
+            Some(desktop_body_rect(rects[2])),
+        )
+    } else {
+        (None, None, None)
+    };
+    let recents = recents_geom(posture, w, t)
+        .map(|(gx, rec_y, inner)| (gx, rec_y + 24, inner, RECENT_ROWS_H));
+    [
+        ("notes", notes),
+        ("terminal", terminal),
+        ("monitor", monitor),
+        ("recents", recents),
+    ]
+}
+
+/// Redraws one desktop panel body in paint order: 0 = Notes, 1 = Terminal,
+/// 2 = Monitor. The body is opaque across its whole rect, so the caller can
+/// draw it straight onto the framebuffer surface and then apply the scan-out
+/// order to the returned rect before the next (possibly overlapping) panel.
+/// Returns None for other postures or an index out of range.
+pub fn repaint_desktop_panel(
+    surface: &mut Fb,
+    theme: Theme,
+    posture: Posture,
+    identity: Option<(&[u8], u32)>,
+    index: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    if posture != Posture::Desktop || index > 2 {
+        return None;
+    }
+    let mut k = *theme_colors(theme);
+    if let Some((_, accent)) = identity {
+        k.accent = accent;
+        k.primary = accent;
+    }
+    let rects = desktop_windows(surface.w, surface.h, top_h(posture));
+    let rect = rects[index];
+    let (bx, by, bw, bh) = desktop_body_rect(rect);
+    match index {
+        0 => notes_body(surface, &k, bx, by, bw, bh),
+        1 => terminal_body(surface, &k, bx, by, bw, bh),
+        _ => monitor_body(surface, &k, bx, by, bw, bh),
+    }
+    Some((bx, by, bw, bh))
+}
+
+/// Repaints only the home screen's Recent Files entries from current memory
+/// files: restores the saved background under that block, then draws the
+/// entries again. Writes logical pixels straight into `fb`; the caller must
+/// apply the scan-out order to the returned rect. Returns None when the
+/// posture has no Recent Files block or it was never saved.
+pub fn repaint_home_recents(
+    fb: &mut Fb,
+    theme: Theme,
+    posture: Posture,
+    identity: Option<(&[u8], u32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    if posture != Posture::Tablet && posture != Posture::Phone {
+        return None;
+    }
+    let (x, y, width) = unsafe { RECENT_GEOM };
+    if width <= 0 || x < 0 || y < 0 || x + width > fb.w || y + RECENT_ROWS_H > fb.h {
+        return None;
+    }
+    let mut k = *theme_colors(theme);
+    if let Some((_, accent)) = identity {
+        k.accent = accent;
+        k.primary = accent;
+    }
+    let mut saved = recent_band();
+    for row in 0..RECENT_ROWS_H {
+        for col in 0..width {
+            let px = unsafe { core::ptr::read(saved) };
+            fb.poke(x + col, y + row, px);
+            unsafe {
+                saved = saved.add(1);
+            }
+        }
+    }
+    draw_recent_entries(fb, &k, x, y - 24, width);
+    Some((x, y, width, RECENT_ROWS_H))
+}
+
 pub fn render(fb: &mut Fb, theme: Theme) -> Info {
     render_posture(fb, theme, Posture::Desktop)
 }
@@ -1768,19 +1957,11 @@ pub fn render_named(
 
     let (cols, rows, tiles) = match posture {
         Posture::Desktop => {
-            // start(): notes at 5% W / y 30, terminal at 12% W / 36% H,
-            // monitor at max(20, W-620) / 46. Sizes are the apps' own.
-            let nw = 500.min(w - 40);
-            let nh = 360.min(h - t - 60);
-            window(fb, &k, w * 5 / 100, t + 30, nw, nh, 3, false);
-            let tx = w * 12 / 100;
-            let tw = 580.min(w - tx - 24);
-            let th = 380.min(h - t - h * 36 / 100 - 20);
-            window(fb, &k, tx, t + h * 36 / 100, tw, th, 0, false);
-            let mx = 20.max(w - 620);
-            let mw = 580.min(w - mx - 20);
-            let mh = 430.min(h - t - 46 - 90);
-            window(fb, &k, mx, t + 46, mw, mh, 2, false);
+            let rects = desktop_windows(w, h, t);
+            for (i, app) in [3usize, 0, 2].iter().enumerate() {
+                let r = rects[i];
+                window(fb, &k, r.0, r.1, r.2, r.3, *app, false);
+            }
             keel(fb, &k, posture, Some(3));
             // A window arrangement, not a lattice: nothing to report as one.
             (0, 0, 0)
@@ -1859,16 +2040,13 @@ pub fn text_w(s: &[u8], scale: i32) -> i32 {
 }
 
 fn glyph5x7(ch: u8) -> [u8; 7] {
-    use super::font_data::GLYPHS;
+    use super::font_data::{EXT_CHARS, GLYPHS};
     match ch {
         b'A'..=b'Z' => GLYPHS[(ch - b'A') as usize],
         b'a'..=b'z' => GLYPHS[(ch - b'a') as usize],
-        b' ' => GLYPHS[26],
-        b'0'..=b'9' => GLYPHS[27 + (ch - b'0') as usize],
-        b':' => GLYPHS[37],
-        b'.' => GLYPHS[38],
-        b'-' => GLYPHS[39],
-        b'_' => GLYPHS[40],
-        _ => GLYPHS[26],
+        _ => match EXT_CHARS.iter().position(|&c| c == ch) {
+            Some(i) => GLYPHS[27 + i],
+            None => GLYPHS[26],
+        },
     }
 }

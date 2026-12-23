@@ -20,10 +20,14 @@
 #                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
 #                 requires each shell request line plus QEMU exit. It also
 #                 opens the live shell's file console (F2), types the
-#                 status commands and a save/read/list/delete sequence for
-#                 notes.txt in the in-memory filesystem, requiring each memfs
-#                 serial line, then closes the console and requires the panel
-#                 refresh line.
+#                 status commands, punctuation, history and cursor-edit
+#                 checks, and a save/read/list/delete sequence for notes.txt
+#                 in the in-memory filesystem, requiring each memfs serial
+#                 line. It closes the console while notes.txt exists and
+#                 compares the Notes panel pixels against a baseline to prove
+#                 the refresh, then deletes notes.txt and proves the panel is
+#                 restored. A second tablet boot proves the home Recent Files
+#                 panel changes when a file is saved and returns after delete.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -594,6 +598,302 @@ native_path() {
     fi
 }
 
+# Ask the QEMU monitor (fd 3) for a screendump into repo-relative $1 and wait
+# until the PPM stops growing.
+monitor_screendump() {
+    local rel="$1" nat size prev=0 i=0
+    nat="$(native_path "$rel")"
+    rm -f "$rel"
+    printf 'screendump %s\n' "$nat" >&3
+    while [[ $i -lt 80 ]]; do
+        if [[ -s "$rel" ]]; then
+            size="$(wc -c < "$rel" 2>/dev/null | tr -d ' ')"
+            if [[ -n "$size" && "$size" == "$prev" ]]; then
+                return 0
+            fi
+            prev="$size"
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Pull one token (name=x,y,w,h or name=none) from the shell's live panels line.
+panel_token() {
+    local spec="$1" name="$2" tok
+    for tok in $spec; do
+        if [[ "$tok" == "$name="* ]]; then
+            printf '%s\n' "$tok"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Compare kernel-reported panel rects between two PPM screenshots.
+# $1 = changed (each named panel must differ) or same (must match exactly).
+panel_compare_python() {
+    python3 - "$@" <<'PY'
+import sys
+
+mode, base_path, shot_path = sys.argv[1:4]
+rects = []
+for spec in sys.argv[4:]:
+    name, _, rest = spec.partition('=')
+    if rest == 'none':
+        continue
+    x, y, w, h = (int(v) for v in rest.split(','))
+    rects.append((name, x, y, w, h))
+
+
+def read_ppm(path):
+    with open(path, 'rb') as f:
+        data = f.read()
+    fields = []
+    i = 0
+    while len(fields) < 4:
+        while i < len(data) and data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b'#':
+            while i < len(data) and data[i] != 0x0A:
+                i += 1
+            continue
+        start = i
+        while i < len(data) and not data[i:i + 1].isspace():
+            i += 1
+        fields.append(data[start:i])
+    i += 1
+    if fields[0] != b'P6' or int(fields[3]) != 255:
+        raise SystemExit('%s is not an 8-bit P6 PPM' % path)
+    w, h = int(fields[1]), int(fields[2])
+    return w, h, data[i:]
+
+
+base = read_ppm(base_path)
+shot = read_ppm(shot_path)
+w, h, pa = base
+if (w, h) != (shot[0], shot[1]):
+    raise SystemExit('screenshot sizes differ: %dx%d vs %dx%d' % (w, h, shot[0], shot[1]))
+pb = shot[2]
+if not rects:
+    raise SystemExit('no panel rect named')
+counts = []
+for name, x, y, rw, rh in rects:
+    if x < 0 or y < 0 or x + rw > w or y + rh > h:
+        raise SystemExit('%s rect %d,%d,%d,%d is outside %dx%d' % (name, x, y, rw, rh, w, h))
+    diff = 0
+    for yy in range(y, y + rh):
+        row = yy * w * 3
+        for xx in range(x, x + rw):
+            off = row + xx * 3
+            if pa[off:off + 3] != pb[off:off + 3]:
+                diff += 1
+    counts.append((name, diff))
+if mode == 'changed':
+    bad = ['%s unchanged' % name for name, diff in counts if diff <= 20]
+    if bad:
+        print('; '.join(bad))
+        sys.exit(1)
+    print(', '.join('%s %d px changed' % (name, diff) for name, diff in counts))
+else:
+    bad = ['%s changed by %d px' % (name, diff) for name, diff in counts if diff != 0]
+    if bad:
+        print('; '.join(bad))
+        sys.exit(1)
+    print(', '.join('%s 0 px changed' % name for name, diff in counts))
+PY
+}
+
+# ---- live session helpers -------------------------------------------------
+# One QEMU monitor session runs at a time: start it, drive the guest over
+# the monitor, read its serial log, stop it. Callers pass extra QEMU args
+# after the two log paths (for example -vga std or a USB mouse).
+QEMU_PID=""
+QEMU_DRAIN=""
+QEMU_MON_OPEN=0
+QEMU_LOG=""
+QEMU_QLOG=""
+
+qemu_monitor_stop() {
+    if [[ "$QEMU_MON_OPEN" -eq 1 ]]; then
+        printf 'quit\n' >&3 2>/dev/null || true
+    fi
+    if [[ -n "$QEMU_DRAIN" ]]; then
+        kill "$QEMU_DRAIN" 2>/dev/null || true
+    fi
+    if [[ "$QEMU_MON_OPEN" -eq 1 ]]; then
+        exec 3>&- 2>/dev/null || true
+    fi
+    QEMU_MON_OPEN=0
+    QEMU_DRAIN=""
+    if [[ -n "$QEMU_PID" ]]; then
+        local i=0
+        while kill -0 "$QEMU_PID" 2>/dev/null && [[ $i -lt 20 ]]; do
+            sleep 0.25
+            i=$((i + 1))
+        done
+        if kill -0 "$QEMU_PID" 2>/dev/null; then
+            if [[ -r "/proc/$QEMU_PID/winpid" ]]; then
+                taskkill //F //PID "$(cat "/proc/$QEMU_PID/winpid")" >/dev/null 2>&1 || true
+            else
+                kill "$QEMU_PID" 2>/dev/null || true
+            fi
+        fi
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+    QEMU_PID=""
+}
+
+qemu_monitor_start() {
+    local log="$1" qlog="$2"
+    shift 2
+    local port=$((6000 + RANDOM % 900))
+    QEMU_LOG="$log"
+    QEMU_QLOG="$qlog"
+    QEMU_PID=""
+    QEMU_DRAIN=""
+    QEMU_MON_OPEN=0
+    rm -f "$log" "$qlog"
+    qemu-system-x86_64 \
+        -cdrom "$ISO" -m 1024 \
+        -serial "file:$log" -display none \
+        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot "$@" \
+        >"$qlog" 2>&1 &
+    QEMU_PID=$!
+    local i
+    for i in $(seq 1 80); do
+        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+            QEMU_MON_OPEN=1
+            break
+        fi
+        kill -0 "$QEMU_PID" 2>/dev/null || break
+        sleep 0.25
+    done
+    if [[ "$QEMU_MON_OPEN" -ne 1 ]]; then
+        qemu_monitor_stop
+        return 1
+    fi
+    cat <&3 >/dev/null 2>&1 &
+    QEMU_DRAIN=$!
+}
+
+trap 'qemu_monitor_stop' EXIT
+
+monitor_sendkey() {
+    printf 'sendkey %s\n' "$1" >&3
+}
+
+# Wait until $1 appears in the serial log, for at most $2 seconds (default 300).
+# Fails early if QEMU exits. A fixed timeout would be a claim about boot speed.
+qemu_wait_log() {
+    local want="$1" seconds="${2:-300}" spins i=0
+    spins=$((seconds * 4))
+    while [[ $i -lt $spins ]]; do
+        grep -aqF "$want" "$QEMU_LOG" 2>/dev/null && return 0
+        kill -0 "$QEMU_PID" 2>/dev/null || return 1
+        sleep 0.25
+        i=$((i + 1))
+    done
+    return 1
+}
+
+qemu_wait_shell() {
+    qemu_wait_log "shell: live session" 1200
+}
+
+# GRUB's menu is on the display: pick the second entry, "Nyrqis (tablet)".
+qemu_select_tablet() {
+    sleep 2.5
+    monitor_sendkey down
+    sleep 0.4
+    monitor_sendkey ret
+    qemu_wait_log "device-mode: tablet (source: kernel cmdline)" 300
+}
+
+wait_serial() {
+    qemu_wait_log "$1" 60
+}
+
+wait_serial_count() {
+    local want="$1" n="$2" spins=240 got
+    while [[ $spins -gt 0 ]]; do
+        got="$(grep -aFc "$want" "$QEMU_LOG" 2>/dev/null || true)"
+        [[ "${got:-0}" -ge "$n" ]] && return 0
+        kill -0 "$QEMU_PID" 2>/dev/null || return 1
+        sleep 0.25
+        spins=$((spins - 1))
+    done
+    return 1
+}
+
+# Read the last live panels line from the serial log and return one panel
+# token (name=x,y,w,h or name=none).
+panel_spec() {
+    local specs
+    specs="$(tr -d '\r' < "$QEMU_LOG" | sed -n 's/^  shell: live panels //p' | tail -1)"
+    panel_token "$specs" "$1"
+}
+
+# Send one key or line through the QEMU monitor. A short pause between keys
+# lets the IRQ deliver each make/break pair in order. Symbols with a Shift form
+# go through Shift, testing the console's own Shift handling.
+send_console_key() {
+    local ch="$1" key
+    case "$ch" in
+        " ") key="spc" ;;
+        [A-Z]) key="shift-${ch,,}" ;;
+        [a-z0-9]) key="$ch" ;;
+        "!") key="shift-1" ;;
+        "@") key="shift-2" ;;
+        "#") key="shift-3" ;;
+        "$") key="shift-4" ;;
+        "%") key="shift-5" ;;
+        "^") key="shift-6" ;;
+        "&") key="shift-7" ;;
+        "*") key="shift-8" ;;
+        "(") key="shift-9" ;;
+        ")") key="shift-0" ;;
+        "-") key="minus" ;;
+        "_") key="shift-minus" ;;
+        "=") key="equal" ;;
+        "+") key="shift-equal" ;;
+        "[") key="bracket_left" ;;
+        "{") key="shift-bracket_left" ;;
+        "]") key="bracket_right" ;;
+        "}") key="shift-bracket_right" ;;
+        ";") key="semicolon" ;;
+        ":") key="shift-semicolon" ;;
+        "'") key="apostrophe" ;;
+        '"') key="shift-apostrophe" ;;
+        '`') key="grave_accent" ;;
+        "~") key="shift-grave_accent" ;;
+        "\\") key="backslash" ;;
+        "|") key="shift-backslash" ;;
+        ",") key="comma" ;;
+        "<") key="shift-comma" ;;
+        ".") key="dot" ;;
+        ">") key="shift-dot" ;;
+        "/") key="slash" ;;
+        "?") key="shift-slash" ;;
+        *) key="$ch" ;;
+    esac
+    monitor_sendkey "$key"
+    sleep 0.08
+}
+
+send_console_text() {
+    local text="$1" pos
+    for ((pos = 0; pos < ${#text}; pos++)); do
+        send_console_key "${text:pos:1}"
+    done
+}
+
+send_console_line() {
+    send_console_text "$1"
+    monitor_sendkey ret
+}
+
 # Boots the disc's own tablet entry with a USB mouse, moves the pointer across
 # several clock repaints, and requires the final screenshot (after the arrow
 # hides) to have no leftover arrow pixels. The top bar clock and the home
@@ -604,96 +904,26 @@ pointer_ghost_check() {
     local base="target/live-iso-pointer-baseline.ppm"
     local mid="target/live-iso-pointer-mid.ppm"
     local after="target/live-iso-pointer-after.ppm"
-    local port=$((6100 + RANDOM % 300))
-    local qpid="" drain="" mon_open=0
+    rm -f "$base" "$mid" "$after"
 
-    rm -f "$log" "$qlog" "$base" "$mid" "$after"
-
-    cleanup_pointer() {
-        if [[ "$mon_open" -eq 1 ]]; then
-            printf 'quit\n' >&3 2>/dev/null || true
-        fi
-        if [[ -n "$drain" ]]; then
-            kill "$drain" 2>/dev/null || true
-        fi
-        if [[ "$mon_open" -eq 1 ]]; then
-            exec 3>&- 2>/dev/null || true
-        fi
-        if [[ -n "$qpid" ]]; then
-            local i=0
-            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
-                sleep 0.25
-                i=$((i + 1))
-            done
-            if kill -0 "$qpid" 2>/dev/null; then
-                if [[ -r "/proc/$qpid/winpid" ]]; then
-                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
-                else
-                    kill "$qpid" 2>/dev/null || true
-                fi
-            fi
-            wait "$qpid" 2>/dev/null || true
-        fi
-    }
-
-    qemu-system-x86_64 \
-        -cdrom "$ISO" -m 1024 \
-        -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0 \
-        -serial "file:$log" -display none -vga std \
-        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
-        >"$qlog" 2>&1 &
-    qpid=$!
-
-    for _ in $(seq 1 80); do
-        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
-            mon_open=1
-            break
-        fi
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 0.25
-    done
-    if [[ "$mon_open" -ne 1 ]]; then
+    if ! qemu_monitor_start "$log" "$qlog" \
+        -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0 -vga std; then
         bad "the pointer check could not open the QEMU monitor (see $qlog)"
-        cleanup_pointer
         return 1
     fi
-    cat <&3 >/dev/null 2>&1 &
-    drain=$!
-
-    # GRUB's menu is on the display: pick the second entry, "Nyrqis (tablet)".
-    sleep 2.5
-    printf 'sendkey down\n' >&3
-    sleep 0.4
-    printf 'sendkey ret\n' >&3
-
-    local waited=0
-    while [[ $waited -lt 300 ]]; do
-        grep -aq "device-mode: tablet (source: kernel cmdline)" "$log" 2>/dev/null && break
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if ! grep -aq "device-mode: tablet (source: kernel cmdline)" "$log" 2>/dev/null; then
+    if ! qemu_select_tablet; then
+        qemu_monitor_stop
         bad "the pointer check did not boot the tablet entry from $ISO (see $log)"
-        cleanup_pointer
         return 1
     fi
-
-    waited=0
-    while [[ $waited -lt 1200 ]]; do
-        grep -aq "shell: live session" "$log" 2>/dev/null && break
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
+    if ! qemu_wait_shell; then
+        qemu_monitor_stop
         bad "the pointer check did not reach the live shell (see $log)"
-        cleanup_pointer
         return 1
     fi
     if ! grep -aq "pointer: session armed -- USB" "$log" 2>/dev/null; then
+        qemu_monitor_stop
         bad "the pointer check reached the shell without a USB pointer armed (see $log)"
-        cleanup_pointer
         return 1
     fi
 
@@ -704,34 +934,12 @@ pointer_ghost_check() {
     geom="$(tr -d '\r' < "$log" | sed -n 's/^  shell: ignore-areas top=\([0-9][0-9]*\) clock=\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\)$/\1 \2 \3 \4 \5/p' | tail -1)"
     if [[ -z "$geom" ]]; then
         bad "the pointer check found no ignore-areas line in the shell log (see $log)"
-        cleanup_pointer
+        qemu_monitor_stop
         return 1
     fi
     read -r top cx cy cw ch <<< "$geom"
 
     sleep 3
-
-    shot_pointer() {
-        local rel="$1" nat size prev=0
-        nat="$(native_path "$rel")"
-        rm -f "$rel"
-        printf 'screendump %s\n' "$nat" >&3
-        local i=0
-        while [[ $i -lt 80 ]]; do
-            # A non-empty file may still be half written; wait until its size
-            # stays the same across one poll before Python reads it.
-            if [[ -s "$rel" ]]; then
-                size="$(wc -c < "$rel" 2>/dev/null | tr -d ' ')"
-                if [[ -n "$size" && "$size" == "$prev" ]]; then
-                    return 0
-                fi
-                prev="$size"
-            fi
-            sleep 0.1
-            i=$((i + 1))
-        done
-        return 1
-    }
 
     pointer_python() {
         python3 - "$@" <<'PY'
@@ -814,7 +1022,7 @@ PY
     }
 
     local shots_ok=1
-    shot_pointer "$base" || shots_ok=0
+    monitor_screendump "$base" || shots_ok=0
     # Sweep the pointer across several clock ticks, keeping the arrow drawn
     # while the top bar repaints once per second.
     for _ in $(seq 1 12); do
@@ -835,17 +1043,15 @@ PY
     for _ in $(seq 1 8); do
         printf 'mouse_move 25 15\n' >&3
         sleep 0.2
-        shot_pointer "$mid" || { shots_ok=0; break; }
+        monitor_screendump "$mid" || { shots_ok=0; break; }
         pointer_mid_has_arrow && break
         sleep 0.2
     done
     # Stop moving so the arrow hides (~1 s), then take the final screenshot.
     sleep 3.5
-    shot_pointer "$after" || shots_ok=0
+    monitor_screendump "$after" || shots_ok=0
 
-    printf 'quit\n' >&3
-    sleep 1
-    cleanup_pointer
+    qemu_monitor_stop
 
     if [[ "$shots_ok" -ne 1 ]]; then
         bad "the pointer check could not take a screenshot (see $qlog)"
@@ -936,109 +1142,48 @@ power_key_check() {
     local name="$1" keys="$2" want="$3" tag="$4"
     local log="target/live-iso-$tag.log"
     local qlog="target/live-iso-$tag.qemu.log"
-    local port=$((6500 + RANDOM % 300))
-    local qpid="" drain="" mon_open=0
 
-    rm -f "$log" "$qlog"
-
-    cleanup_power_key() {
-        if [[ "$mon_open" -eq 1 ]]; then
-            printf 'quit\n' >&3 2>/dev/null || true
-        fi
-        if [[ -n "$drain" ]]; then
-            kill "$drain" 2>/dev/null || true
-        fi
-        if [[ "$mon_open" -eq 1 ]]; then
-            exec 3>&- 2>/dev/null || true
-        fi
-        if [[ -n "$qpid" ]]; then
-            local i=0
-            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
-                sleep 0.25
-                i=$((i + 1))
-            done
-            if kill -0 "$qpid" 2>/dev/null; then
-                if [[ -r "/proc/$qpid/winpid" ]]; then
-                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
-                else
-                    kill "$qpid" 2>/dev/null || true
-                fi
-            fi
-            wait "$qpid" 2>/dev/null || true
-        fi
-    }
-
-    qemu-system-x86_64 \
-        -cdrom "$ISO" -m 1024 \
-        -serial "file:$log" -display none \
-        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
-        >"$qlog" 2>&1 &
-    qpid=$!
-
-    for _ in $(seq 1 80); do
-        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
-            mon_open=1
-            break
-        fi
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 0.25
-    done
-    if [[ "$mon_open" -ne 1 ]]; then
-        cleanup_power_key
+    if ! qemu_monitor_start "$log" "$qlog"; then
         bad "the $name check could not open the QEMU monitor (see $qlog)"
         return 1
     fi
-    cat <&3 >/dev/null 2>&1 &
-    drain=$!
-
-    local waited=0
-    while [[ $waited -lt 1200 ]]; do
-        grep -aq "shell: live session" "$log" 2>/dev/null && break
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
-        cleanup_power_key
+    if ! qemu_wait_shell; then
+        qemu_monitor_stop
         bad "the $name check did not reach the live shell (see $log)"
         return 1
     fi
-    if ! kill -0 "$qpid" 2>/dev/null; then
-        cleanup_power_key
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        qemu_monitor_stop
         bad "the $name check: QEMU exited before the key was sent (see $qlog)"
         return 1
     fi
     if [[ "$name" == "poweroff" ]] && ! grep -aq "ACPI poweroff available" "$log" 2>/dev/null; then
-        cleanup_power_key
+        qemu_monitor_stop
         bad "the poweroff check's hardware report does not say ACPI poweroff is available (see $log)"
         return 1
     fi
 
-    printf 'sendkey %s\n' "$keys" >&3
+    monitor_sendkey "$keys"
 
     # Wait for the shell's serial line, or for QEMU to exit early, then wait
     # for QEMU to leave. A serial file is flushed on exit, so the line can be
     # read after the process is gone.
-    for _ in $(seq 1 160); do
-        grep -aq "$want" "$log" 2>/dev/null && break
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 0.25
-    done
+    qemu_wait_log "$want" 40 || true
     local exited=0
     for _ in $(seq 1 80); do
-        if ! kill -0 "$qpid" 2>/dev/null; then
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
             exited=1
             break
         fi
         sleep 0.25
     done
     local failure=""
-    if ! grep -aq "$want" "$log" 2>/dev/null; then
+    if ! grep -aqF "$want" "$log" 2>/dev/null; then
         failure="the shell wrote no '$want' line after sendkey $keys"
     elif [[ "$exited" -ne 1 ]]; then
         failure="the shell acknowledged sendkey $keys but QEMU did not exit"
     fi
-    cleanup_power_key
+    qemu_monitor_stop
     if [[ -n "$failure" ]]; then
         bad "the $name check failed: $failure (log $log, qemu log $qlog)"
         return 1
@@ -1054,120 +1199,43 @@ fi
 
 # The in-memory filesystem is part of the --boot gate: the live shell's file
 # console (F2) accepts typed commands, and a save/read/list/delete sequence
-# over the real disc must print the matching memfs serial lines. The files
-# live in RAM for the boot, so no host filesystem is involved.
+# over the real disc must print the matching memfs serial lines. After a save
+# the Notes panel is compared against a baseline screenshot, then after a
+# delete it must return to that baseline. The files live in RAM for the boot,
+# so no host filesystem is involved.
 memfs_console_check() {
     local log="target/live-iso-memfs.log"
     local qlog="target/live-iso-memfs.qemu.log"
-    local port=$((6600 + RANDOM % 200))
-    local qpid="" drain="" mon_open=0
+    local base="target/live-iso-memfs-baseline.ppm"
+    local saved="target/live-iso-memfs-after-save.ppm"
+    local cleared="target/live-iso-memfs-after-delete.ppm"
+    rm -f "$base" "$saved" "$cleared"
 
-    rm -f "$log" "$qlog"
-
-    cleanup_memfs() {
-        if [[ "$mon_open" -eq 1 ]]; then
-            printf 'quit\n' >&3 2>/dev/null || true
-        fi
-        if [[ -n "$drain" ]]; then
-            kill "$drain" 2>/dev/null || true
-        fi
-        if [[ "$mon_open" -eq 1 ]]; then
-            exec 3>&- 2>/dev/null || true
-        fi
-        if [[ -n "$qpid" ]]; then
-            local i=0
-            while kill -0 "$qpid" 2>/dev/null && [[ $i -lt 20 ]]; do
-                sleep 0.25
-                i=$((i + 1))
-            done
-            if kill -0 "$qpid" 2>/dev/null; then
-                if [[ -r "/proc/$qpid/winpid" ]]; then
-                    taskkill //F //PID "$(cat "/proc/$qpid/winpid")" >/dev/null 2>&1 || true
-                else
-                    kill "$qpid" 2>/dev/null || true
-                fi
-            fi
-            wait "$qpid" 2>/dev/null || true
-        fi
-    }
-
-    qemu-system-x86_64 \
-        -cdrom "$ISO" -m 1024 \
-        -serial "file:$log" -display none \
-        -monitor "tcp:127.0.0.1:$port,server,nowait" -no-reboot \
-        >"$qlog" 2>&1 &
-    qpid=$!
-
-    for _ in $(seq 1 80); do
-        if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
-            mon_open=1
-            break
-        fi
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 0.25
-    done
-    if [[ "$mon_open" -ne 1 ]]; then
-        cleanup_memfs
+    if ! qemu_monitor_start "$log" "$qlog" -vga std; then
         bad "the filesystem check could not open the QEMU monitor (see $qlog)"
         return 1
     fi
-    cat <&3 >/dev/null 2>&1 &
-    drain=$!
-
-    local waited=0
-    while [[ $waited -lt 1200 ]]; do
-        grep -aq "shell: live session" "$log" 2>/dev/null && break
-        kill -0 "$qpid" 2>/dev/null || break
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if ! grep -aq "shell: live session" "$log" 2>/dev/null; then
-        cleanup_memfs
+    if ! qemu_wait_shell; then
+        qemu_monitor_stop
         bad "the filesystem check did not reach the live shell (see $log)"
         return 1
     fi
-    if ! kill -0 "$qpid" 2>/dev/null; then
-        cleanup_memfs
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        qemu_monitor_stop
         bad "the filesystem check: QEMU exited before F2 was sent (see $qlog)"
         return 1
     fi
 
-    # Send one console command: each character as a key, then Enter. A short
-    # pause between keys lets the IRQ deliver each make/break pair in order.
-    # Capitals and the underscore go through Shift so the console's own Shift
-    # handling is tested, and the dot and hyphen use QEMU's key names.
-    send_console_line() {
-        local text="$1" ch key pos
-        for ((pos = 0; pos < ${#text}; pos++)); do
-            ch="${text:pos:1}"
-            case "$ch" in
-                " ") key="spc" ;;
-                [A-Z]) key="shift-${ch,,}" ;;
-                ".") key="dot" ;;
-                "-") key="minus" ;;
-                "_") key="shift-minus" ;;
-                *) key="$ch" ;;
-            esac
-            printf 'sendkey %s\n' "$key" >&3
-            sleep 0.08
-        done
-        printf 'sendkey ret\n' >&3
-    }
-
-    wait_serial() {
-        local want="$1" spins=0
-        while [[ $spins -lt 240 ]]; do
-            grep -aqF "$want" "$log" 2>/dev/null && return 0
-            kill -0 "$qpid" 2>/dev/null || return 1
-            sleep 0.25
-            spins=$((spins + 1))
-        done
-        return 1
-    }
-
-    local failure=""
-    printf 'sendkey f2\n' >&3
-    if ! wait_serial "shell: file console opened"; then
+    local failure="" notes_spec saved_diff="" cleared_diff=""
+    notes_spec="$(panel_spec notes 2>/dev/null || true)"
+    if [[ -z "$notes_spec" || "$notes_spec" == "notes=none" ]]; then
+        failure="the shell reported no Notes panel rect in $log"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_screendump "$base" || failure="could not take the baseline screenshot"
+    fi
+    monitor_sendkey f2
+    if [[ -z "$failure" ]] && ! wait_serial "shell: file console opened"; then
         failure="sendkey f2 did not open the file console"
     fi
     if [[ -z "$failure" ]]; then
@@ -1203,16 +1271,70 @@ memfs_console_check() {
         wait_serial "memfs: console output cleared" || failure="clear did not clear the console output"
     fi
     if [[ -z "$failure" ]]; then
+        monitor_sendkey f1
+        wait_serial "memfs: key has no character in this console" || failure="an unsupported key gave no console message"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save sym?1.txt A/B*C'D\\E"
+        wait_serial "memfs: saved sym?1.txt (9 bytes)" || failure="save did not store the punctuation file (9 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read sym?1.txt"
+        wait_serial "memfs: read sym?1.txt (9 bytes): A/B*C'D\\E" || failure="read did not return the punctuation text"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete sym?1.txt"
+        wait_serial "memfs: deleted sym?1.txt" || failure="delete did not remove the punctuation file"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save notes.txt Hello_world-1"
         wait_serial "memfs: saved notes.txt (13 bytes)" || failure="save did not store notes.txt (13 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 13 bytes, names: notes.txt" || failure="list did not name notes.txt with its size"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "read notes.txt"
         wait_serial "memfs: read notes.txt (13 bytes): Hello_world-1" || failure="read did not return the saved text"
     fi
     if [[ -z "$failure" ]]; then
-        send_console_line "list"
-        wait_serial "memfs: list -- 1 file(s), 13 bytes, names: notes.txt" || failure="list did not name notes.txt with its size"
+        monitor_sendkey up
+        sleep 0.2
+        monitor_sendkey ret
+        wait_serial_count "memfs: read notes.txt (13 bytes): Hello_world-1" 2 || failure="Up did not recall the last command"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_text "save notes.txt Hello_world-X"
+        monitor_sendkey left
+        sleep 0.2
+        monitor_sendkey delete
+        sleep 0.2
+        monitor_sendkey 1
+        sleep 0.2
+        monitor_sendkey ret
+        wait_serial_count "memfs: saved notes.txt (13 bytes)" 2 || failure="Left/Delete editing did not save notes.txt (13 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey esc
+        wait_serial "shell: panels refreshed (targeted; notes:notes.txt/13; recents:notes.txt)" || failure="closing the console did not refresh the panels with notes.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        wait_serial "shell: file console closed" || failure="the console did not report its close after refresh"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_screendump "$saved" || failure="could not take the after-save screenshot"
+    fi
+    if [[ -z "$failure" ]]; then
+        if saved_diff="$(panel_compare_python changed "$base" "$saved" "$notes_spec" 2>&1)"; then
+            :
+        else
+            failure="the Notes panel did not show the saved file: $saved_diff"
+        fi
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey f2
+        wait_serial_count "shell: file console opened" 2 || failure="sendkey f2 did not reopen the file console"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "delete notes.txt"
@@ -1223,16 +1345,122 @@ memfs_console_check() {
         wait_serial "memfs: read notes.txt failed: not found" || failure="read after delete did not report not found"
     fi
     if [[ -z "$failure" ]]; then
-        printf 'sendkey esc\n' >&3
-        wait_serial "shell: panels refreshed" || failure="closing the console did not refresh the shell panels"
+        monitor_sendkey esc
+        wait_serial "shell: panels refreshed (targeted; notes:none; recents:none)" || failure="closing the console after delete did not refresh the panels"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_screendump "$cleared" || failure="could not take the after-delete screenshot"
+    fi
+    if [[ -z "$failure" ]]; then
+        if cleared_diff="$(panel_compare_python same "$base" "$cleared" "$notes_spec" 2>&1)"; then
+            :
+        else
+            failure="the Notes panel did not return after delete: $cleared_diff"
+        fi
     fi
 
-    cleanup_memfs
+    qemu_monitor_stop
     if [[ -n "$failure" ]]; then
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: live status commands (help, time, date, uptime, mem, identity, mode, clear), save/read/list/delete of notes.txt, and the panel refresh on console close reached the live shell"
+    ok "the filesystem check: status commands, punctuation keys, unsupported-key feedback, history recall, Left/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+}
+
+# The in-memory filesystem is part of the home-shell checks too: boot the
+# tablet entry, save notes.txt, close the console while it exists, and compare
+# the Recent Files pixels against a baseline; delete it and require the block
+# to return to that baseline.
+memfs_recents_check() {
+    local log="target/live-iso-recents.log"
+    local qlog="target/live-iso-recents.qemu.log"
+    local base="target/live-iso-recents-baseline.ppm"
+    local saved="target/live-iso-recents-after-save.ppm"
+    local cleared="target/live-iso-recents-after-delete.ppm"
+    rm -f "$base" "$saved" "$cleared"
+
+    if ! qemu_monitor_start "$log" "$qlog" -vga std; then
+        bad "the recents check could not open the QEMU monitor (see $qlog)"
+        return 1
+    fi
+    if ! qemu_select_tablet; then
+        qemu_monitor_stop
+        bad "the recents check did not boot the tablet entry from $ISO (see $log)"
+        return 1
+    fi
+    if ! qemu_wait_shell; then
+        qemu_monitor_stop
+        bad "the recents check did not reach the live shell (see $log)"
+        return 1
+    fi
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        qemu_monitor_stop
+        bad "the recents check: QEMU exited before F2 was sent (see $qlog)"
+        return 1
+    fi
+
+    local failure="" recents_spec saved_diff="" cleared_diff=""
+    recents_spec="$(panel_spec recents 2>/dev/null || true)"
+    if [[ -z "$recents_spec" || "$recents_spec" == "recents=none" ]]; then
+        failure="the shell reported no Recent Files panel rect in $log"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_screendump "$base" || failure="could not take the baseline screenshot"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey f2
+        wait_serial "shell: file console opened" || failure="sendkey f2 did not open the file console"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save notes.txt Hello_world-1"
+        wait_serial "memfs: saved notes.txt (13 bytes)" || failure="save did not store notes.txt (13 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey esc
+        wait_serial "shell: panels refreshed (targeted; notes:notes.txt/13; recents:notes.txt)" || failure="closing the console did not refresh Recent Files with notes.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        wait_serial "shell: file console closed" || failure="the console did not report its close after refresh"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_screendump "$saved" || failure="could not take the after-save screenshot"
+    fi
+    if [[ -z "$failure" ]]; then
+        if saved_diff="$(panel_compare_python changed "$base" "$saved" "$recents_spec" 2>&1)"; then
+            :
+        else
+            failure="the Recent Files panel did not show the saved file: $saved_diff"
+        fi
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey f2
+        wait_serial_count "shell: file console opened" 2 || failure="sendkey f2 did not reopen the file console"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete notes.txt"
+        wait_serial "memfs: deleted notes.txt" || failure="delete did not remove notes.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey esc
+        wait_serial "shell: panels refreshed (targeted; notes:none; recents:none)" || failure="closing the console after delete did not refresh Recent Files"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_screendump "$cleared" || failure="could not take the after-delete screenshot"
+    fi
+    if [[ -z "$failure" ]]; then
+        if cleared_diff="$(panel_compare_python same "$base" "$cleared" "$recents_spec" 2>&1)"; then
+            :
+        else
+            failure="the Recent Files panel did not return after delete: $cleared_diff"
+        fi
+    fi
+
+    qemu_monitor_stop
+    if [[ -n "$failure" ]]; then
+        bad "the recent files check failed: $failure (log $log, qemu log $qlog)"
+        return 1
+    fi
+    ok "the home Recent Files check: saving notes.txt changed the panel ($saved_diff) and deleting it restored the panel ($cleared_diff) on the real tablet entry"
 }
 
 # The power keys are part of the --boot gate: Ctrl+Alt+Del must reset the VM
@@ -1251,12 +1479,16 @@ fi
 
 # The writable in-memory filesystem is part of the --boot gate: the live
 # shell's file console must save a typed file, read it back, list it, delete
-# it and report the missing file after the delete.
+# it and report the missing file after the delete, with the Notes and Recent
+# Files panels checked against real screenshots.
 if [[ "$BOOT" == "1" ]]; then
     echo
     echo "==> filesystem (writable in-memory filesystem in the live shell)"
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then
         memfs_console_check
+        echo
+        echo "==> home recents (tablet entry, Recent Files panel refresh)"
+        memfs_recents_check
     fi
 fi
 
