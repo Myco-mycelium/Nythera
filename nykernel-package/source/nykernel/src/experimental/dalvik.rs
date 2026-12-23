@@ -1715,6 +1715,95 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// java.lang.Long radix methods: parseLong(String,int),
+    /// toString(long,int), toHexString, toBinaryString and toOctalString.
+    /// Kept out of `invoke_external` so the unoptimized kernel build does not
+    /// carry these locals in that already-large stack frame.
+    #[inline(never)]
+    fn invoke_long_radix(
+        &mut self,
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+    ) -> Option<Result<u64, DalvikError>> {
+        if method_name == b"parseLong" && params.len() == 2 && args.len() == 2 {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            let param1 = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != b"Ljava/lang/String;" || param1 != b"I" {
+                return None;
+            }
+            let radix = args[1] as u32 as i32;
+            if !(2..=36).contains(&radix) {
+                return Some(Err(DalvikError::NumberFormat));
+            }
+            let bytes = match self.string_bytes(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let text = match core::str::from_utf8(bytes) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            let value = match i64::from_str_radix(text, radix as u32) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            return Some(Ok(value as u64));
+        }
+        if method_name == b"toString" && params.len() == 2 && args.len() == 2 {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            let param1 = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != b"J" || param1 != b"I" {
+                return None;
+            }
+            let value = args[0] as i64;
+            let given_radix = args[1] as u32 as i32;
+            let radix = if (2..=36).contains(&given_radix) {
+                given_radix as u32
+            } else {
+                10
+            };
+            let mut text = Vec::new();
+            append_i64_radix(&mut text, value, radix);
+            return Some(Ok(self.allocate_owned_string(text)));
+        }
+        if (method_name == b"toHexString"
+            || method_name == b"toBinaryString"
+            || method_name == b"toOctalString")
+            && params.len() == 1
+            && args.len() == 1
+        {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != b"J" {
+                return None;
+            }
+            let radix = match method_name {
+                b"toHexString" => 16,
+                b"toBinaryString" => 2,
+                _ => 8,
+            };
+            let mut text = Vec::new();
+            append_u64_radix(&mut text, args[0], radix);
+            return Some(Ok(self.allocate_owned_string(text)));
+        }
+        None
+    }
+
     /// The kernel's small native method bridge. Only methods whose effect the
     /// kernel can really perform are served; everything else is refused.
     #[allow(clippy::too_many_arguments)]
@@ -1998,6 +2087,9 @@ impl<'a> Vm<'a> {
         }
         // java.lang.Long parseLong/toString read and build real 64-bit text.
         if static_call && class_descriptor == b"Ljava/lang/Long;" {
+            if let Some(result) = self.invoke_long_radix(method_name, params, args) {
+                return result;
+            }
             if method_name == b"parseLong" && params.len() == 1 && args.len() == 1 {
                 let param = dex::type_descriptor(self.data, params[0])
                     .map_err(|_| DalvikError::BadDex)?;
@@ -2708,6 +2800,41 @@ fn append_i32_radix(buffer: &mut Vec<u8>, value: i32, radix: u32) {
         append_u32_radix(buffer, value.unsigned_abs(), radix);
     } else {
         append_u32_radix(buffer, value as u32, radix);
+    }
+}
+
+/// Appends the unsigned lowercase base-`radix` text of an unsigned 64-bit
+/// `value` to `buffer`.
+fn append_u64_radix(buffer: &mut Vec<u8>, mut value: u64, radix: u32) {
+    let mut digits = [0u8; 64];
+    let mut count = 0usize;
+    loop {
+        let digit = (value % radix as u64) as u8;
+        digits[count] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        };
+        count += 1;
+        value /= radix as u64;
+        if value == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        buffer.push(digits[count]);
+    }
+}
+
+/// Appends the signed magnitude base-`radix` text of a 64-bit `value` to
+/// `buffer`.
+fn append_i64_radix(buffer: &mut Vec<u8>, value: i64, radix: u32) {
+    if value < 0 {
+        buffer.push(b'-');
+        append_u64_radix(buffer, value.unsigned_abs(), radix);
+    } else {
+        append_u64_radix(buffer, value as u64, radix);
     }
 }
 

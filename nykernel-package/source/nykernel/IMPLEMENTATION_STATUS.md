@@ -10283,3 +10283,19 @@ length 4, binary `0` length 1, octal `8` length 2, octal `-1` length 11,
 `parseInt("-1010",2)` == -10, and bad radix, bad digit and overflow each
 raise the catchable exception. `Long` radix methods, other wrapper methods,
 ART, JNI and the Android framework remain unsupported.
+
+### Long radix bridges (2026-12-23)
+
+The `java.lang.Long` bridge now serves `parseLong(String, int)` for radices
+2 to 36 (bad radix, bad digit and overflow raise catchable
+`NumberFormatException`), `toString(long, int)` with signed magnitude text
+(an out-of-range radix uses 10), and unsigned `toHexString`,
+`toBinaryString` and `toOctalString` over all 64 bits.
+
+`userprog/classes_longradix.dex` (built by `tools/make_longradix_fixture.py`)
+proves on every boot: hex `-1L` length 16, binary `-1L` length 64, octal
+`-1L` length 22, `toString(255L,16)` length 2, `toString(-255L,16)` length 3,
+`toString(255L,0)` length 3, `parseLong("ff",16)` returns 255L,
+`parseLong("-1010",2)` returns -10L, and bad radix, bad digit and overflow
+each raise the catchable exception. Boxed wrappers, float/double
+formatting, ART, JNI and the Android framework remain unsupported.

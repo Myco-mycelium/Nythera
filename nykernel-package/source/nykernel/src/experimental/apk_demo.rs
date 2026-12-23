@@ -45,6 +45,7 @@ static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex
 static LOG_DEX: &[u8] = include_bytes!("../../userprog/classes_log.dex");
 static BOOLEAN_DEX: &[u8] = include_bytes!("../../userprog/classes_boolean.dex");
 static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex");
+static LONGRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_longradix.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -1023,6 +1024,55 @@ fn run_intradix() -> bool {
     ok
 }
 
+fn run_longradix() -> bool {
+    let mut vm = match Vm::new(LONGRADIX_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_longradix.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/LongRadixFlow;";
+    let hex_max = vm.invoke_static(flow, b"hexMax", &[]);
+    let binary_max = vm.invoke_static(flow, b"binaryMax", &[]);
+    let octal_max = vm.invoke_static(flow, b"octalMax", &[]);
+    let to_string_hex = vm.invoke_static(flow, b"toStringHex", &[]);
+    let to_string_neg_hex = vm.invoke_static(flow, b"toStringNegHex", &[]);
+    let to_string_bad_radix = vm.invoke_static(flow, b"toStringBadRadix", &[]);
+    let parse_hex = vm.invoke_static(flow, b"parseHex", &[]);
+    let parse_bin_neg = vm.invoke_static(flow, b"parseBinNeg", &[]);
+    let parse_bad_radix = vm.invoke_static(flow, b"parseBadRadix", &[]);
+    let parse_bad_digit = vm.invoke_static(flow, b"parseBadDigit", &[]);
+    let parse_overflow = vm.invoke_static(flow, b"parseOverflow", &[]);
+    let ok = hex_max == Ok(16)
+        && binary_max == Ok(64)
+        && octal_max == Ok(22)
+        && to_string_hex == Ok(2)
+        && to_string_neg_hex == Ok(3)
+        && to_string_bad_radix == Ok(3)
+        && parse_hex == Ok(1)
+        && parse_bin_neg == Ok(1)
+        && parse_bad_radix == Ok(1)
+        && parse_bad_digit == Ok(1)
+        && parse_overflow == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Long radix -- hex -1 length {} (expect 16), binary -1 length {} (expect 64), octal -1 length {} (expect 22), toString hex {} (expect 2), toString -255 hex {} (expect 3), toString radix 0 {} (expect 3), parseLong ff base 16 {} (expect 1), parseLong -1010 base 2 {} (expect 1), bad radix {}, bad digit {}, overflow {} (expect 1 each) -- {}",
+        verdict(hex_max == Ok(16)),
+        verdict(binary_max == Ok(64)),
+        verdict(octal_max == Ok(22)),
+        verdict(to_string_hex == Ok(2)),
+        verdict(to_string_neg_hex == Ok(3)),
+        verdict(to_string_bad_radix == Ok(3)),
+        verdict(parse_hex == Ok(1)),
+        verdict(parse_bin_neg == Ok(1)),
+        verdict(parse_bad_radix == Ok(1)),
+        verdict(parse_bad_digit == Ok(1)),
+        verdict(parse_overflow == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_boolean() -> bool {
     let mut vm = match Vm::new(BOOLEAN_DEX) {
         Ok(value) => value,
@@ -1481,6 +1531,7 @@ pub fn run() -> bool {
     let integer_ok = run_integer();
     let long_ok = run_long();
     let intradix_ok = run_intradix();
+    let longradix_ok = run_longradix();
     let boolean_ok = run_boolean();
     let log_ok = run_log();
     let math_ok = run_math();
@@ -1511,6 +1562,7 @@ pub fn run() -> bool {
         && integer_ok
         && long_ok
         && intradix_ok
+        && longradix_ok
         && boolean_ok
         && log_ok
         && math_ok
@@ -1523,7 +1575,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1543,6 +1595,7 @@ pub fn run() -> bool {
         verdict(integer_ok),
         verdict(long_ok),
         verdict(intradix_ok),
+        verdict(longradix_ok),
         verdict(boolean_ok),
         verdict(log_ok),
         verdict(math_ok),
