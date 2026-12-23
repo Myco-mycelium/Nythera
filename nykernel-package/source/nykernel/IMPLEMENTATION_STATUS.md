@@ -10266,3 +10266,20 @@ proves on every boot: `parseBoolean("true")` == 1, `"TRUE"` == 1,
 == 4, and `Boolean.toString(false).length()` == 5. Boxed `Boolean` objects
 (`valueOf`, `booleanValue`, `equals`), other wrapper classes, ART, JNI and
 the Android framework remain unsupported.
+
+### Integer radix bridges (2026-12-23)
+
+The `java.lang.Integer` bridge now serves `parseInt(String, int)` for radices
+2 to 36 (bad radix, bad digit and overflow raise catchable
+`NumberFormatException`), `toString(int, int)` with signed magnitude text
+(an out-of-range radix uses 10), and unsigned `toHexString`,
+`toBinaryString` and `toOctalString` over all 32 bits.
+
+`userprog/classes_intradix.dex` (built by `tools/make_intradix_fixture.py`)
+proves on every boot: hex `255` length 2, hex `-1` length 8, binary `10`
+length 4, binary `0` length 1, octal `8` length 2, octal `-1` length 11,
+`toString(255,16)` length 2, `toString(-255,16)` length 3,
+`toString(255,0)` length 3, `parseInt("ff",16)` == 255,
+`parseInt("-1010",2)` == -10, and bad radix, bad digit and overflow each
+raise the catchable exception. `Long` radix methods, other wrapper methods,
+ART, JNI and the Android framework remain unsupported.
