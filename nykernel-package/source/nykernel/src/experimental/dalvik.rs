@@ -1836,6 +1836,33 @@ impl<'a> Vm<'a> {
                 }
             }
         }
+        // java.lang.Long parseLong/toString read and build real 64-bit text.
+        if static_call && class_descriptor == b"Ljava/lang/Long;" {
+            if method_name == b"parseLong" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"Ljava/lang/String;" {
+                    let bytes = self
+                        .string_bytes(args[0])
+                        .ok_or(DalvikError::BadArguments)?;
+                    let text = core::str::from_utf8(bytes)
+                        .map_err(|_| DalvikError::NumberFormat)?;
+                    let value = text
+                        .parse::<i64>()
+                        .map_err(|_| DalvikError::NumberFormat)?;
+                    return Ok(value as u64);
+                }
+            }
+            if method_name == b"toString" && params.len() == 1 && args.len() == 1 {
+                let param = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if param == b"J" {
+                    let mut decimal = Vec::new();
+                    append_i64_decimal(&mut decimal, args[0] as i64);
+                    return Ok(self.allocate_owned_string(decimal));
+                }
+            }
+        }
         // java.lang.String static factories build real runtime strings.
         if static_call && class_descriptor == b"Ljava/lang/String;" {
             if method_name == b"valueOf" && params.len() == 1 && args.len() == 1 {

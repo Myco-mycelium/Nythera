@@ -40,6 +40,7 @@ static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.d
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
 static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
+static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -870,6 +871,46 @@ fn run_builder2() -> bool {
     ok
 }
 
+fn run_long() -> bool {
+    let mut vm = match Vm::new(LONG_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_long.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/LongFlow;";
+    let positive = vm.invoke_static(flow, b"parsePositive", &[]);
+    let negative = vm.invoke_static(flow, b"parseNegative", &[]);
+    let zero = vm.invoke_static(flow, b"parseZero", &[]);
+    let max = vm.invoke_static(flow, b"parseMax", &[]);
+    let min = vm.invoke_static(flow, b"parseMin", &[]);
+    let bad = vm.invoke_static(flow, b"parseBad", &[]);
+    let overflow = vm.invoke_static(flow, b"parseOverflow", &[]);
+    let to_string = vm.invoke_static(flow, b"toStringMin", &[]);
+    let ok = positive == Ok(1)
+        && negative == Ok(1)
+        && zero == Ok(1)
+        && max == Ok(1)
+        && min == Ok(1)
+        && bad == Ok(1)
+        && overflow == Ok(1)
+        && to_string == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Long -- parse positive {} (expect 1), negative {}, zero {}, max {}, min {}; bad text catch {} (expect 1), overflow catch {} (expect 1), toString long min {} (expect 1) -- {}",
+        verdict(positive == Ok(1)),
+        verdict(negative == Ok(1)),
+        verdict(zero == Ok(1)),
+        verdict(max == Ok(1)),
+        verdict(min == Ok(1)),
+        verdict(bad == Ok(1)),
+        verdict(overflow == Ok(1)),
+        verdict(to_string == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_system() -> bool {
     let mut vm = match Vm::new(SYSTEM_DEX) {
         Ok(value) => value,
@@ -1254,6 +1295,7 @@ pub fn run() -> bool {
     let builder_ok = run_builder();
     let builder2_ok = run_builder2();
     let integer_ok = run_integer();
+    let long_ok = run_long();
     let math_ok = run_math();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
@@ -1279,6 +1321,7 @@ pub fn run() -> bool {
         && builder_ok
         && builder2_ok
         && integer_ok
+        && long_ok
         && math_ok
         && system_ok
         && strsearch_ok
@@ -1289,7 +1332,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik Integer {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1306,6 +1349,7 @@ pub fn run() -> bool {
         verdict(builder_ok),
         verdict(builder2_ok),
         verdict(integer_ok),
+        verdict(long_ok),
         verdict(math_ok),
         verdict(system_ok),
         verdict(strsearch_ok),

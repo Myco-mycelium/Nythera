@@ -10199,3 +10199,20 @@ append `"abc"` then `charAt(1)` is 98, `setCharAt(1,'Z')` makes the string
 `"aZc"`, `setCharAt(5,'Z')` catches `IndexOutOfBoundsException`, and
 `reverse()` turns `"abc"` into `"cba"`. Other StringBuilder methods, external
 class loading, ART, JNI and the Android framework remain unsupported.
+
+### Dalvik Long wrapper bridge (2026-12-22)
+
+The native bridge now serves `java.lang.Long.parseLong(String)` (signed
+64-bit decimal parsed from the DEX MUTF-8 table, including the full
+`Long.MIN_VALUE`..`Long.MAX_VALUE` range) and `Long.toString(J)` (signed
+64-bit decimal read from the wide register pair). Bad text and out-of-range
+text raise catchable `NumberFormatException`.
+
+`userprog/classes_long.dex` (built by `tools/make_long_fixture.py`) proves on
+every boot: `Long.parseLong("1234567890123")` round-trips through
+`Long.toString(long)`, as do `"-42"`, `"0"`, `"9223372036854775807"` and
+`"-9223372036854775808"`; `Long.parseLong("12x")` and
+`Long.parseLong("9223372036854775808")` catch `NumberFormatException`; and
+`Long.toString(-9223372036854775808L)` equals `"-9223372036854775808"`.
+Other Long methods, other wrapper classes, ART, JNI and the Android
+framework remain unsupported.
