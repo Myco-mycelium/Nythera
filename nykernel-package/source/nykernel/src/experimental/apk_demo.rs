@@ -46,6 +46,7 @@ static LOG_DEX: &[u8] = include_bytes!("../../userprog/classes_log.dex");
 static BOOLEAN_DEX: &[u8] = include_bytes!("../../userprog/classes_boolean.dex");
 static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex");
 static LONGRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_longradix.dex");
+static BOXED_DEX: &[u8] = include_bytes!("../../userprog/classes_boxed.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -1073,6 +1074,70 @@ fn run_longradix() -> bool {
     ok
 }
 
+fn run_boxed() -> bool {
+    let mut vm = match Vm::new(BOXED_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_boxed.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/BoxedFlow;";
+    let int_round_trip = vm.invoke_static(flow, b"intRoundTrip", &[]);
+    let int_to_string_len = vm.invoke_static(flow, b"intToStringLen", &[]);
+    let int_equals = vm.invoke_static(flow, b"intEquals", &[]);
+    let int_not_equals = vm.invoke_static(flow, b"intNotEquals", &[]);
+    let int_hash = vm.invoke_static(flow, b"intHash", &[]);
+    let int_ctor = vm.invoke_static(flow, b"intCtor", &[]);
+    let int_compare = vm.invoke_static(flow, b"intCompare", &[]);
+    let long_round_trip = vm.invoke_static(flow, b"longRoundTrip", &[]);
+    let long_to_string_len = vm.invoke_static(flow, b"longToStringLen", &[]);
+    let long_equals = vm.invoke_static(flow, b"longEquals", &[]);
+    let bool_value = vm.invoke_static(flow, b"boolValue", &[]);
+    let bool_false = vm.invoke_static(flow, b"boolFalse", &[]);
+    let bool_equals = vm.invoke_static(flow, b"boolEquals", &[]);
+    let bool_cross = vm.invoke_static(flow, b"boolCross", &[]);
+    let bool_ctor = vm.invoke_static(flow, b"boolCtor", &[]);
+    let string_value_of_boxed = vm.invoke_static(flow, b"stringValueOfBoxed", &[]);
+    let ok = int_round_trip == Ok(42)
+        && int_to_string_len == Ok(4)
+        && int_equals == Ok(1)
+        && int_not_equals == Ok(0)
+        && int_hash == Ok((-5i64 as u64))
+        && int_ctor == Ok(55)
+        && int_compare == Ok((-1i64 as u64))
+        && long_round_trip == Ok(1)
+        && long_to_string_len == Ok(14)
+        && long_equals == Ok(1)
+        && bool_value == Ok(1)
+        && bool_false == Ok(0)
+        && bool_equals == Ok(1)
+        && bool_cross == Ok(0)
+        && bool_ctor == Ok(1)
+        && string_value_of_boxed == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik boxed wrappers -- Integer round trip {} (expect 42), toString length {} (expect 4), equals {} (expect 1), not equals {} (expect 0), hashCode {} (expect -5), ctor {} (expect 55), compareTo {} (expect -1), Long round trip {} (expect 1), Long toString length {} (expect 14), Long equals {} (expect 1), Boolean value {} (expect 1), false {} (expect 0), equals {} (expect 1), cross equals {} (expect 0), ctor {} (expect 1), String.valueOf {} (expect 1) -- {}",
+        verdict(int_round_trip == Ok(42)),
+        verdict(int_to_string_len == Ok(4)),
+        verdict(int_equals == Ok(1)),
+        verdict(int_not_equals == Ok(0)),
+        verdict(int_hash == Ok((-5i64 as u64))),
+        verdict(int_ctor == Ok(55)),
+        verdict(int_compare == Ok((-1i64 as u64))),
+        verdict(long_round_trip == Ok(1)),
+        verdict(long_to_string_len == Ok(14)),
+        verdict(long_equals == Ok(1)),
+        verdict(bool_value == Ok(1)),
+        verdict(bool_false == Ok(0)),
+        verdict(bool_equals == Ok(1)),
+        verdict(bool_cross == Ok(0)),
+        verdict(bool_ctor == Ok(1)),
+        verdict(string_value_of_boxed == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_boolean() -> bool {
     let mut vm = match Vm::new(BOOLEAN_DEX) {
         Ok(value) => value,
@@ -1532,6 +1597,7 @@ pub fn run() -> bool {
     let long_ok = run_long();
     let intradix_ok = run_intradix();
     let longradix_ok = run_longradix();
+    let boxed_ok = run_boxed();
     let boolean_ok = run_boolean();
     let log_ok = run_log();
     let math_ok = run_math();
@@ -1563,6 +1629,7 @@ pub fn run() -> bool {
         && long_ok
         && intradix_ok
         && longradix_ok
+        && boxed_ok
         && boolean_ok
         && log_ok
         && math_ok
@@ -1575,7 +1642,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1596,6 +1663,7 @@ pub fn run() -> bool {
         verdict(long_ok),
         verdict(intradix_ok),
         verdict(longradix_ok),
+        verdict(boxed_ok),
         verdict(boolean_ok),
         verdict(log_ok),
         verdict(math_ok),

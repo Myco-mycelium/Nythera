@@ -10299,3 +10299,31 @@ proves on every boot: hex `-1L` length 16, binary `-1L` length 64, octal
 `parseLong("-1010",2)` returns -10L, and bad radix, bad digit and overflow
 each raise the catchable exception. Boxed wrappers, float/double
 formatting, ART, JNI and the Android framework remain unsupported.
+
+### Boxed wrapper bridges (2026-12-23)
+
+The native bridge now creates real synthetic `java.lang.Integer`,
+`java.lang.Long` and `java.lang.Boolean` objects. Each boxed handle stores
+its value on the heap. Static `valueOf` and the `(int)`, `(long)` and
+`(boolean)` constructors set that value. Instance `intValue`, `longValue`
+and `booleanValue` unbox it, `toString` builds a real runtime string,
+`hashCode` follows Java's rules (`Integer` value, `Long` high/low XOR,
+`Boolean` 1231/1237), `equals` compares class and value, and `compareTo`
+returns the signed order. `String.valueOf(Object)` and
+`StringBuilder.append(Object)` also render boxed values. `instance-of`
+recognizes the wrapper classes, `Object` and `Number` for `Integer`/`Long`.
+
+`userprog/classes_boxed.dex` (built by `tools/make_boxed_fixture.py`) proves
+on every boot: `Integer.valueOf(42).intValue()` == 42,
+`Integer.valueOf(-123).toString().length()` == 4, `Integer.valueOf(42)`
+equals itself but not 43, `Integer.valueOf(-5).hashCode()` == -5,
+`new Integer(55).intValue()` == 55,
+`Integer.valueOf(7).compareTo(Integer.valueOf(9))` == -1,
+`Long.valueOf(5000000000L)` text equals `"5000000000"`,
+`Long.valueOf(-1234567890123L).toString().length()` == 14, `Long` 9 equals
+9, `Boolean.valueOf(true).booleanValue()` == 1 and false == 0, `Boolean`
+true equals true but not `Integer.valueOf(1)`, `new Boolean(true)` == 1,
+and `String.valueOf(Integer.valueOf(42))` equals `"42"`. Other wrapper
+methods (`parse*` on boxed String overloads, `decode`, `toUnsignedString`,
+`Double`/`Float`/`Character` boxes), ART, JNI and the Android framework
+remain unsupported.

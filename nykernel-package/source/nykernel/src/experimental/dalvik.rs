@@ -145,6 +145,8 @@ struct Object {
     builder_text: Option<Vec<u8>>,
     /// Set for a synthetic external-class handle (not defined in the DEX).
     external_class: Option<&'static [u8]>,
+    /// Set for a boxed wrapper handle (Integer/Long/Boolean): its raw value.
+    boxed_value: Option<u64>,
     /// Set only for an array handle: one slot per element.
     array: Option<Vec<u64>>,
     /// Set only for an array handle: its array type index in `type_ids`.
@@ -285,6 +287,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             external_class: None,
+            boxed_value: None,
             array: None,
             array_type: None,
             class_object: None,
@@ -302,6 +305,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             external_class: None,
+            boxed_value: None,
             array: None,
             array_type: None,
             class_object: None,
@@ -319,6 +323,25 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: Some(Vec::new()),
             external_class: Some(b"Ljava/lang/StringBuilder;"),
+            boxed_value: None,
+            array: None,
+            array_type: None,
+            class_object: None,
+            exception_descriptor: None,
+            monitor_depth: 0,
+        });
+        self.heap.len() as u64
+    }
+
+    fn allocate_boxed(&mut self, descriptor: &'static [u8], value: u64) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            owned_string: None,
+            builder_text: None,
+            external_class: Some(descriptor),
+            boxed_value: Some(value),
             array: None,
             array_type: None,
             class_object: None,
@@ -336,6 +359,7 @@ impl<'a> Vm<'a> {
             owned_string: Some(bytes),
             builder_text: None,
             external_class: None,
+            boxed_value: None,
             array: None,
             array_type: None,
             class_object: None,
@@ -357,6 +381,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             external_class: None,
+            boxed_value: None,
             array: Some(data),
             array_type: Some(array_type),
             class_object: None,
@@ -374,6 +399,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             external_class: None,
+            boxed_value: None,
             array: None,
             array_type: None,
             class_object: Some(type_index),
@@ -869,6 +895,18 @@ impl<'a> Vm<'a> {
                                 regs[a] = self.allocate(class_def);
                             } else if descriptor == b"Ljava/lang/StringBuilder;" {
                                 regs[a] = self.allocate_string_builder();
+                            } else if descriptor == b"Ljava/lang/Integer;"
+                                || descriptor == b"Ljava/lang/Long;"
+                                || descriptor == b"Ljava/lang/Boolean;"
+                            {
+                                let boxed: &'static [u8] = if descriptor == b"Ljava/lang/Integer;" {
+                                    b"Ljava/lang/Integer;"
+                                } else if descriptor == b"Ljava/lang/Long;" {
+                                    b"Ljava/lang/Long;"
+                                } else {
+                                    b"Ljava/lang/Boolean;"
+                                };
+                                regs[a] = self.allocate_boxed(boxed, 0);
                             } else {
                                 return Err(DalvikError::ClassNotFound(*index));
                             }
@@ -1236,6 +1274,7 @@ impl<'a> Vm<'a> {
                     owned_string: None,
                     builder_text: None,
                     external_class: None,
+                    boxed_value: None,
                     array: None,
                     array_type: None,
                     class_object: None,
@@ -1339,10 +1378,20 @@ impl<'a> Vm<'a> {
             return self.array_element_assignable(source_element, target_element);
         }
         if let Some(descriptor) = object.external_class {
-            return Ok(target == descriptor
-                || target == b"Ljava/lang/Object;"
-                || (descriptor == b"Ljava/lang/StringBuilder;"
-                    && target == b"Ljava/lang/CharSequence;"));
+            if target == descriptor || target == b"Ljava/lang/Object;" {
+                return Ok(true);
+            }
+            if descriptor == b"Ljava/lang/StringBuilder;"
+                && target == b"Ljava/lang/CharSequence;"
+            {
+                return Ok(true);
+            }
+            if (descriptor == b"Ljava/lang/Integer;" || descriptor == b"Ljava/lang/Long;")
+                && target == b"Ljava/lang/Number;"
+            {
+                return Ok(true);
+            }
+            return Ok(false);
         }
         if object.string_index.is_some() || object.owned_string.is_some() {
             return Ok(target == b"Ljava/lang/String;" || target == b"Ljava/lang/Object;");
@@ -1804,6 +1853,225 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// Returns the real text of a synthetic boxed wrapper handle.
+    fn boxed_text(&self, handle: u64) -> Option<Vec<u8>> {
+        let object = self.object(handle).ok()?;
+        let value = object.boxed_value?;
+        let descriptor = object.external_class?;
+        let mut text = Vec::new();
+        if descriptor == b"Ljava/lang/Integer;" {
+            append_i32_decimal(&mut text, value as u32 as i32);
+        } else if descriptor == b"Ljava/lang/Long;" {
+            append_i64_decimal(&mut text, value as i64);
+        } else if descriptor == b"Ljava/lang/Boolean;" {
+            text.extend_from_slice(if value != 0 { b"true" } else { b"false" });
+        } else {
+            return None;
+        }
+        Some(text)
+    }
+
+    /// Boxed java.lang.Integer, Long and Boolean wrappers: valueOf, the
+    /// constructors, unboxing, equals, hashCode, compareTo and toString.
+    /// Kept out of `invoke_external` so the unoptimized kernel build does not
+    /// add these locals to that already-large stack frame.
+    #[inline(never)]
+    fn invoke_boxed_wrappers(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        let integer = class_descriptor == b"Ljava/lang/Integer;";
+        let long = class_descriptor == b"Ljava/lang/Long;";
+        let boolean = class_descriptor == b"Ljava/lang/Boolean;";
+        if !integer && !long && !boolean {
+            return None;
+        }
+        let expected: &[u8] = if integer {
+            b"I"
+        } else if long {
+            b"J"
+        } else {
+            b"Z"
+        };
+        if static_call {
+            if method_name != b"valueOf" || params.len() != 1 || args.len() != 1 {
+                return None;
+            }
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != expected {
+                return None;
+            }
+            let boxed_value = if integer {
+                args[0] as u32 as u64
+            } else if boolean {
+                u64::from(args[0] as u32 != 0)
+            } else {
+                args[0]
+            };
+            let boxed: &'static [u8] = if integer {
+                b"Ljava/lang/Integer;"
+            } else if long {
+                b"Ljava/lang/Long;"
+            } else {
+                b"Ljava/lang/Boolean;"
+            };
+            return Some(Ok(self.allocate_boxed(boxed, boxed_value)));
+        }
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let stored = match self.object(handle) {
+            Ok(object) => {
+                if object.external_class != Some(class_descriptor) {
+                    return None;
+                }
+                match object.boxed_value {
+                    Some(value) => value,
+                    None => return Some(Err(DalvikError::BadArguments)),
+                }
+            }
+            Err(error) => return Some(Err(error)),
+        };
+        if method_name == b"<init>" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != expected {
+                return None;
+            }
+            let new_value = if integer {
+                args[0] as u32 as u64
+            } else if boolean {
+                u64::from(args[0] as u32 != 0)
+            } else {
+                args[0]
+            };
+            let object = match self.object_mut(handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            object.boxed_value = Some(new_value);
+            return Some(Ok(0));
+        }
+        if method_name == b"intValue" && integer && params.is_empty() && args.is_empty() {
+            return Some(Ok(stored as u32 as u64));
+        }
+        if method_name == b"longValue" && params.is_empty() && args.is_empty() {
+            if long {
+                return Some(Ok(stored));
+            }
+            if integer {
+                return Some(Ok((stored as u32 as i32 as i64) as u64));
+            }
+            return None;
+        }
+        if method_name == b"booleanValue" && boolean && params.is_empty() && args.is_empty() {
+            return Some(Ok(stored & 1));
+        }
+        if method_name == b"toString" && params.is_empty() && args.is_empty() {
+            let text = match self.boxed_text(handle) {
+                Some(text) => text,
+                None => return None,
+            };
+            return Some(Ok(self.allocate_owned_string(text)));
+        }
+        if method_name == b"hashCode" && params.is_empty() && args.is_empty() {
+            let hash = if integer {
+                stored as u32 as u64
+            } else if long {
+                let value = stored;
+                ((value ^ (value >> 32)) as u32) as u64
+            } else if stored != 0 {
+                1231
+            } else {
+                1237
+            };
+            return Some(Ok(hash));
+        }
+        if method_name == b"equals" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != b"Ljava/lang/Object;" {
+                return None;
+            }
+            if args[0] == 0 {
+                return Some(Ok(0));
+            }
+            let other = match self.object(args[0]) {
+                Ok(object) => object,
+                Err(error) => return Some(Err(error)),
+            };
+            let equal =
+                other.external_class == Some(class_descriptor) && other.boxed_value == Some(stored);
+            return Some(Ok(u64::from(equal)));
+        }
+        if method_name == b"compareTo" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != class_descriptor {
+                return None;
+            }
+            let other = match self.object(args[0]) {
+                Ok(object) => object,
+                Err(error) => return Some(Err(error)),
+            };
+            if other.external_class != Some(class_descriptor) {
+                return Some(Err(DalvikError::BadArguments));
+            }
+            let other_value = match other.boxed_value {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let order: i32 = if integer {
+                let a = stored as u32 as i32;
+                let b = other_value as u32 as i32;
+                if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                }
+            } else if long {
+                let a = stored as i64;
+                let b = other_value as i64;
+                if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                let a = stored != 0;
+                let b = other_value != 0;
+                if a == b {
+                    0
+                } else if !a {
+                    -1
+                } else {
+                    1
+                }
+            };
+            return Some(Ok(order as u32 as u64));
+        }
+        None
+    }
+
     /// The kernel's small native method bridge. Only methods whose effect the
     /// kernel can really perform are served; everything else is refused.
     #[allow(clippy::too_many_arguments)]
@@ -1817,6 +2085,16 @@ impl<'a> Vm<'a> {
         args: &[u64],
         static_call: bool,
     ) -> Result<u64, DalvikError> {
+        if let Some(result) = self.invoke_boxed_wrappers(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
         // java.lang.System.arraycopy copies real array slots with Java's
         // null, bounds, overlap and element-type rules.
         if static_call
@@ -2185,6 +2463,9 @@ impl<'a> Vm<'a> {
                         if let Some(text) = builder_text {
                             return Ok(self.allocate_owned_string(text));
                         }
+                        if let Some(text) = self.boxed_text(args[0]) {
+                            return Ok(self.allocate_owned_string(text));
+                        }
                     }
                     _ => {}
                 }
@@ -2225,6 +2506,17 @@ impl<'a> Vm<'a> {
                                 b"true".to_vec()
                             } else {
                                 b"false".to_vec()
+                            }
+                        }
+                        b"Ljava/lang/Object;" => {
+                            if args[0] == 0 {
+                                b"null".to_vec()
+                            } else if let Some(bytes) = self.string_bytes(args[0]) {
+                                bytes.to_vec()
+                            } else if let Some(text) = self.boxed_text(args[0]) {
+                                text
+                            } else {
+                                return Err(DalvikError::BadArguments);
                             }
                         }
                         _ => return Err(DalvikError::BadArguments),
