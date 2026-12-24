@@ -10474,3 +10474,19 @@ magnitudes, `min`/`max` for float and double pick the right operand,
 and `copySign(2.5, -1.0)` equal `-2.5`, `min(NaN, 1.0f)` and
 `min(NaN, 1.0)` stay NaN, and `max(-0.0f, 0.0f)` keeps the bits of `+0.0f`.
 `Math.sqrt`/`pow`/`round` and float text formatting stay unsupported.
+
+### Math floor, ceil and round for float and double (2026-12-24)
+
+`java.lang.Math` now serves `floor`, `ceil` and `round` for `float` and
+`double`. `floor` and `ceil` pass through NaN, infinities and zeros, use
+integer truncation plus a one-step adjustment, and preserve signed zero
+(`ceil(-0.5)` is `-0.0`). `round` computes `floor(a + 0.5)`, keeps the
+largest value below 0.5 at 0 so it does not double-round to 1, maps NaN to
+0, and clamps to the int or long range on overflow. `Math.sqrt` and
+`Math.pow` stay unsupported.
+
+`userprog/classes_mathround.dex` (built by `tools/make_mathround_fixture.py`)
+proves on every boot: `floor(-2.1)` equals -3.0, `floor(-2.5f)` equals -3.0f,
+`ceil(-2.1)` equals -2.0, `ceil(2.1f)` equals 3.0f, `ceil(-0.5)` has bits
+0x8000000000000000 (`-0.0`), `round(2.5)` == 3, `round(-2.5)` == -2,
+`round(NaN)` == 0, `round(2.5f)` == 3, and `round(-0.5f)` == 0.

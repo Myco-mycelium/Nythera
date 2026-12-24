@@ -40,6 +40,7 @@ static BOXEDBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedbits.d
 static ROTBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_rotbits.dex");
 static BOXEDTEXT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedtext.dex");
 static MATHFP_DEX: &[u8] = include_bytes!("../../userprog/classes_mathfp.dex");
+static MATHROUND_DEX: &[u8] = include_bytes!("../../userprog/classes_mathround.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
@@ -1585,6 +1586,52 @@ fn run_mathfp() -> bool {
     ok
 }
 
+fn run_mathround() -> bool {
+    let mut vm = match Vm::new(MATHROUND_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_mathround.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MathRoundFlow;";
+    let floor_double = vm.invoke_static(flow, b"floorDouble", &[]);
+    let floor_float = vm.invoke_static(flow, b"floorFloat", &[]);
+    let ceil_double = vm.invoke_static(flow, b"ceilDouble", &[]);
+    let ceil_float = vm.invoke_static(flow, b"ceilFloat", &[]);
+    let ceil_neg_zero = vm.invoke_static(flow, b"ceilNegZero", &[]);
+    let round_double = vm.invoke_static(flow, b"roundDouble", &[]);
+    let round_double_neg = vm.invoke_static(flow, b"roundDoubleNeg", &[]);
+    let round_double_nan = vm.invoke_static(flow, b"roundDoubleNaN", &[]);
+    let round_float = vm.invoke_static(flow, b"roundFloat", &[]);
+    let round_float_neg = vm.invoke_static(flow, b"roundFloatNeg", &[]);
+    let ok = floor_double == Ok(0)
+        && floor_float == Ok(0)
+        && ceil_double == Ok(0)
+        && ceil_float == Ok(0)
+        && ceil_neg_zero == Ok(0x8000000000000000)
+        && round_double == Ok(3)
+        && round_double_neg == Ok((-2i64) as u64)
+        && round_double_nan == Ok(0)
+        && round_float == Ok(3)
+        && round_float_neg == Ok(0);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Math floor/ceil/round -- floor(-2.1) cmp {} (expect 0), floor(-2.5f) cmp {} (expect 0), ceil(-2.1) cmp {} (expect 0), ceil(2.1f) cmp {} (expect 0), ceil(-0.5) bits {} (expect 0x8000000000000000), round(2.5) {} (expect 3), round(-2.5) {} (expect -2), round(NaN) {} (expect 0), round(2.5f) {} (expect 3), round(-0.5f) {} (expect 0) -- {}",
+        verdict(floor_double == Ok(0)),
+        verdict(floor_float == Ok(0)),
+        verdict(ceil_double == Ok(0)),
+        verdict(ceil_float == Ok(0)),
+        verdict(ceil_neg_zero == Ok(0x8000000000000000)),
+        verdict(round_double == Ok(3)),
+        verdict(round_double_neg == Ok((-2i64) as u64)),
+        verdict(round_double_nan == Ok(0)),
+        verdict(round_float == Ok(3)),
+        verdict(round_float_neg == Ok(0)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -1916,6 +1963,7 @@ pub fn run() -> bool {
     let rotbits_ok = run_rotbits();
     let boxedtext_ok = run_boxedtext();
     let mathfp_ok = run_mathfp();
+    let mathround_ok = run_mathround();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -1954,6 +2002,7 @@ pub fn run() -> bool {
         && rotbits_ok
         && boxedtext_ok
         && mathfp_ok
+        && mathround_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -1963,7 +2012,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1994,6 +2043,7 @@ pub fn run() -> bool {
         verdict(rotbits_ok),
         verdict(boxedtext_ok),
         verdict(mathfp_ok),
+        verdict(mathround_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),

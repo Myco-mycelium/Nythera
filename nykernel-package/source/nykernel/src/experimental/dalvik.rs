@@ -2699,6 +2699,42 @@ impl<'a> Vm<'a> {
             }
             return None;
         }
+        if (method_name == b"floor" || method_name == b"ceil")
+            && params.len() == 1
+            && args.len() == 1
+        {
+            let floor = method_name == b"floor";
+            if param0 == b"F" {
+                let value = f32::from_bits(args[0] as u32) as f64;
+                let out = if floor {
+                    java_floor_f64(value)
+                } else {
+                    java_ceil_f64(value)
+                };
+                return Some(Ok((out as f32).to_bits() as u64));
+            }
+            if param0 == b"D" {
+                let value = f64::from_bits(args[0]);
+                let out = if floor {
+                    java_floor_f64(value)
+                } else {
+                    java_ceil_f64(value)
+                };
+                return Some(Ok(out.to_bits()));
+            }
+            return None;
+        }
+        if method_name == b"round" && params.len() == 1 && args.len() == 1 {
+            if param0 == b"F" {
+                let out = java_round_f32(f32::from_bits(args[0] as u32));
+                return Some(Ok(out as u32 as u64));
+            }
+            if param0 == b"D" {
+                let out = java_round_f64(f64::from_bits(args[0]));
+                return Some(Ok(out as u64));
+            }
+            return None;
+        }
         if params.len() != 2 || args.len() != 2 {
             return None;
         }
@@ -4189,6 +4225,89 @@ fn java_signum_f64(value: f64) -> f64 {
         1.0
     } else {
         -1.0
+    }
+}
+
+/// Java `Math.floor(double)`: NaN, infinity and zeros pass through;
+/// integer values pass through; other values round down.
+fn java_floor_f64(value: f64) -> f64 {
+    if value.is_nan()
+        || value.is_infinite()
+        || value == 0.0
+        || value >= 4503599627370496.0
+        || value <= -4503599627370496.0
+    {
+        return value;
+    }
+    let truncated = value as i64;
+    let done = truncated as f64;
+    if done > value {
+        done - 1.0
+    } else {
+        done
+    }
+}
+
+/// Java `Math.ceil(double)`: NaN and infinities pass through; other values
+/// round up, and a negative value in `(-1, 0)` yields `-0.0`.
+fn java_ceil_f64(value: f64) -> f64 {
+    if value.is_nan()
+        || value.is_infinite()
+        || value == 0.0
+        || value >= 4503599627370496.0
+        || value <= -4503599627370496.0
+    {
+        return value;
+    }
+    let truncated = value as i64;
+    let mut done = truncated as f64;
+    if done < value {
+        done += 1.0;
+    }
+    if done == 0.0 && value < 0.0 {
+        -0.0
+    } else {
+        done
+    }
+}
+
+/// Java `Math.round(float)`: floor(a + 0.5), with the largest float below
+/// 0.5 kept at 0 (the sum rounds to 1.0 in float arithmetic) and NaN at 0.
+fn java_round_f32(value: f32) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    let shifted = value + 0.5;
+    if shifted == 1.0 && value < 0.5 {
+        return 0;
+    }
+    let floored = java_floor_f64(shifted as f64);
+    if floored >= 2147483648.0 {
+        i32::MAX
+    } else if floored <= -2147483648.0 {
+        i32::MIN
+    } else {
+        floored as i32
+    }
+}
+
+/// Java `Math.round(double)`: floor(a + 0.5), with the largest double below
+/// 0.5 kept at 0 (the sum rounds to 1.0 in double arithmetic) and NaN at 0.
+fn java_round_f64(value: f64) -> i64 {
+    if value.is_nan() {
+        return 0;
+    }
+    let shifted = value + 0.5;
+    if shifted == 1.0 && value < 0.5 {
+        return 0;
+    }
+    let floored = java_floor_f64(shifted);
+    if floored >= 9223372036854775808.0 {
+        i64::MAX
+    } else if floored <= -9223372036854775808.0 {
+        i64::MIN
+    } else {
+        floored as i64
     }
 }
 
