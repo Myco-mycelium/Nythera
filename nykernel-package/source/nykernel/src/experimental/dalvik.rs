@@ -2457,6 +2457,195 @@ impl<'a> Vm<'a> {
         Some(Ok(result))
     }
 
+    /// java.lang.Integer/Long text helpers: valueOf(String[, int]), decode,
+    /// parseUnsignedInt/parseUnsignedLong, toUnsignedString and
+    /// Integer.toUnsignedLong. Kept out of `invoke_external` so the
+    /// unoptimized kernel build does not add these locals to that stack frame.
+    #[inline(never)]
+    fn invoke_boxed_text(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        let integer = class_descriptor == b"Ljava/lang/Integer;";
+        let long = class_descriptor == b"Ljava/lang/Long;";
+        if !static_call || (!integer && !long) || params.len() != args.len() {
+            return None;
+        }
+        let expected: &[u8] = if integer { b"I" } else { b"J" };
+        if method_name == b"valueOf" && (params.len() == 1 || params.len() == 2) {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != b"Ljava/lang/String;" {
+                return None;
+            }
+            let radix = if params.len() == 2 {
+                let param1 = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param1 != b"I" {
+                    return None;
+                }
+                let given = args[1] as u32 as i32;
+                if !(2..=36).contains(&given) {
+                    return Some(Err(DalvikError::NumberFormat));
+                }
+                given as u32
+            } else {
+                10
+            };
+            let bytes = match self.string_bytes(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let text = match core::str::from_utf8(bytes) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            if integer {
+                let value = match i32::from_str_radix(text, radix) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::NumberFormat)),
+                };
+                let handle = self.allocate_boxed(b"Ljava/lang/Integer;", value as u32 as u64);
+                return Some(Ok(handle));
+            }
+            let value = match i64::from_str_radix(text, radix) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            let handle = self.allocate_boxed(b"Ljava/lang/Long;", value as u64);
+            return Some(Ok(handle));
+        }
+        if method_name == b"decode" && params.len() == 1 {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != b"Ljava/lang/String;" {
+                return None;
+            }
+            let bytes = match self.string_bytes(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let text = match core::str::from_utf8(bytes) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            let value = match decode_text(text, long) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::NumberFormat)),
+            };
+            let handle = if integer {
+                self.allocate_boxed(b"Ljava/lang/Integer;", value as u32 as u64)
+            } else {
+                self.allocate_boxed(b"Ljava/lang/Long;", value)
+            };
+            return Some(Ok(handle));
+        }
+        if (integer && method_name == b"parseUnsignedInt")
+            || (long && method_name == b"parseUnsignedLong")
+        {
+            if params.len() != 1 && params.len() != 2 {
+                return None;
+            }
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != b"Ljava/lang/String;" {
+                return None;
+            }
+            let radix = if params.len() == 2 {
+                let param1 = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param1 != b"I" {
+                    return None;
+                }
+                let given = args[1] as u32 as i32;
+                if !(2..=36).contains(&given) {
+                    return Some(Err(DalvikError::NumberFormat));
+                }
+                given as u32
+            } else {
+                10
+            };
+            let bytes = match self.string_bytes(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let text = match core::str::from_utf8(bytes) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            if integer {
+                let value = match u32::from_str_radix(text, radix) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::NumberFormat)),
+                };
+                return Some(Ok(value as u64));
+            }
+            let value = match u64::from_str_radix(text, radix) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::NumberFormat)),
+            };
+            return Some(Ok(value));
+        }
+        if method_name == b"toUnsignedString" && (params.len() == 1 || params.len() == 2) {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != expected {
+                return None;
+            }
+            let radix = if params.len() == 2 {
+                let param1 = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param1 != b"I" {
+                    return None;
+                }
+                let given = args[1] as u32 as i32;
+                if (2..=36).contains(&given) {
+                    given as u32
+                } else {
+                    10
+                }
+            } else {
+                10
+            };
+            let mut text = Vec::new();
+            if integer {
+                append_u32_radix(&mut text, args[0] as u32, radix);
+            } else {
+                append_u64_radix(&mut text, args[0], radix);
+            }
+            return Some(Ok(self.allocate_owned_string(text)));
+        }
+        if integer && method_name == b"toUnsignedLong" && params.len() == 1 {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param0 != b"I" {
+                return None;
+            }
+            return Some(Ok(args[0] as u32 as u64));
+        }
+        None
+    }
+
     /// java.lang.Math integer/long helpers: abs, min, max, floorDiv and
     /// floorMod. Kept out of `invoke_external` so the unoptimized kernel build
     /// does not add these locals to that already-large stack frame.
@@ -2602,6 +2791,15 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_boxed_bits(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_boxed_text(
             class_descriptor,
             method_name,
             params,
@@ -3644,6 +3842,64 @@ fn find_code_point(units: &[u16], code_point: i32, from_end: bool) -> i32 {
         }
     }
     -1
+}
+
+/// Parses the text accepted by `Integer.decode` or `Long.decode`: an
+/// optional sign followed by a decimal, `0x`/`0X`/`#` hex, or leading-zero
+/// octal magnitude. The magnitude must fit the signed positive range, then
+/// the sign applies, as in Java. Returns the result bits, or `None` for bad
+/// text or overflow.
+fn decode_text(text: &str, long: bool) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut negative = false;
+    let mut start = 0usize;
+    match bytes[0] {
+        b'-' => {
+            negative = true;
+            start = 1;
+        }
+        b'+' => start = 1,
+        _ => {}
+    }
+    if start >= bytes.len() {
+        return None;
+    }
+    let rest = &text[start..];
+    let (radix, digits) = if let Some(digits) = rest.strip_prefix("0x") {
+        (16u32, digits)
+    } else if let Some(digits) = rest.strip_prefix("0X") {
+        (16u32, digits)
+    } else if let Some(digits) = rest.strip_prefix('#') {
+        (16u32, digits)
+    } else if rest.len() > 1 && rest.starts_with('0') {
+        (8u32, &rest[1..])
+    } else {
+        (10u32, rest)
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let magnitude = u64::from_str_radix(digits, radix).ok()?;
+    if long {
+        if magnitude > i64::MAX as u64 {
+            return None;
+        }
+        let value = magnitude as i64;
+        Some(if negative { (-value) as u64 } else { value as u64 })
+    } else {
+        if magnitude > i32::MAX as u64 {
+            return None;
+        }
+        let value = magnitude as i32;
+        Some(if negative {
+            ((-value) as i32) as u32 as u64
+        } else {
+            (value as u32) as u64
+        })
+    }
 }
 
 /// Appends the decimal text of `value` to `buffer`.

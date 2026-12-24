@@ -10426,3 +10426,29 @@ proves on every boot: `Integer.rotateLeft(0x12345678, 8)` == 878082066,
 `Long.reverse(1L)` == `Long.MIN_VALUE`,
 `Integer.reverseBytes(0x12345678)` == 2018915346, and
 `Long.reverseBytes(0x0102030405060708L)` == 0x0807060504030201.
+
+### Boxed Integer/Long text helper bridges (2026-12-24)
+
+The boxed wrapper bridge now also serves the remaining text helpers of
+`java.lang.Integer` and `java.lang.Long`: `valueOf(String)`,
+`valueOf(String, int)`, `decode(String)`, `parseUnsignedInt(String[, int])`,
+`parseUnsignedLong(String[, int])`, `toUnsignedString(int|long[, int])` and
+`Integer.toUnsignedLong(int)`. `decode` follows the Java grammar: an optional
+sign, then `0x`/`0X`/`#` hex, leading-zero octal, or decimal. Its magnitude
+must fit the signed positive range, then the sign applies. Unsigned parsing
+rejects a minus sign and keeps the raw bits. `toUnsignedString` prints the
+unsigned bits in the given radix, and an out-of-range radix uses 10. Bad text,
+a bad radix and overflow raise `NumberFormatException`.
+
+`userprog/classes_boxedtext.dex` (built by `tools/make_boxedtext_fixture.py`)
+proves on every boot: `Integer.valueOf("42").intValue()` == 42,
+`Long.valueOf("ff", 16).longValue()` == 255, `Integer.valueOf("zz")` caught
+as `NumberFormatException`, `Integer.decode("0x1F").intValue()` == 31,
+`Long.decode("-0x10").longValue()` == -16,
+`Integer.decode("077").intValue()` == 63,
+`Integer.parseUnsignedInt("4294967295")` == -1 bits,
+`Long.parseUnsignedLong("18446744073709551615")` == -1 bits,
+`Integer.parseUnsignedInt("-1")` caught as `NumberFormatException`,
+`Integer.toUnsignedString(-1)` equals `"4294967295"`,
+`Long.toUnsignedString(-1L, 16)` equals `"ffffffffffffffff"`, and
+`Integer.toUnsignedLong(-1)` == 4294967295.

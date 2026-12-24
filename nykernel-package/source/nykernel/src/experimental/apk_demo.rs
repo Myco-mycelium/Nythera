@@ -38,6 +38,7 @@ static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
 static MATHOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_mathops.dex");
 static BOXEDBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedbits.dex");
 static ROTBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_rotbits.dex");
+static BOXEDTEXT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedtext.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
@@ -1474,6 +1475,59 @@ fn run_rotbits() -> bool {
     ok
 }
 
+fn run_boxedtext() -> bool {
+    let mut vm = match Vm::new(BOXEDTEXT_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_boxedtext.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/BoxedTextFlow;";
+    let value_of_int = vm.invoke_static(flow, b"valueOfInt", &[]);
+    let value_of_radix = vm.invoke_static(flow, b"valueOfRadix", &[]);
+    let value_of_bad = vm.invoke_static(flow, b"valueOfBad", &[]);
+    let decode_hex = vm.invoke_static(flow, b"decodeHex", &[]);
+    let decode_neg_hex = vm.invoke_static(flow, b"decodeNegHex", &[]);
+    let decode_octal = vm.invoke_static(flow, b"decodeOctal", &[]);
+    let parse_unsigned_int = vm.invoke_static(flow, b"parseUnsignedInt", &[]);
+    let parse_unsigned_long = vm.invoke_static(flow, b"parseUnsignedLong", &[]);
+    let parse_unsigned_neg = vm.invoke_static(flow, b"parseUnsignedNeg", &[]);
+    let to_unsigned_string_int = vm.invoke_static(flow, b"toUnsignedStringInt", &[]);
+    let to_unsigned_string_long = vm.invoke_static(flow, b"toUnsignedStringLong", &[]);
+    let to_unsigned_long = vm.invoke_static(flow, b"toUnsignedLong", &[]);
+    let minus_one = (-1i64) as u64;
+    let ok = value_of_int == Ok(42)
+        && value_of_radix == Ok(255)
+        && value_of_bad == Ok(1)
+        && decode_hex == Ok(31)
+        && decode_neg_hex == Ok((-16i64) as u64)
+        && decode_octal == Ok(63)
+        && parse_unsigned_int == Ok(minus_one)
+        && parse_unsigned_long == Ok(minus_one)
+        && parse_unsigned_neg == Ok(1)
+        && to_unsigned_string_int == Ok(1)
+        && to_unsigned_string_long == Ok(1)
+        && to_unsigned_long == Ok(4294967295);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Integer/Long text -- valueOf int {} (expect 42), valueOf radix {} (expect 255), valueOf bad catch {} (expect 1), decode hex {} (expect 31), decode neg hex {} (expect -16), decode octal {} (expect 63), parseUnsignedInt MAX {} (expect -1), parseUnsignedLong MAX {} (expect -1), parseUnsignedInt -1 catch {} (expect 1), toUnsignedString int {} (expect 1), toUnsignedString long radix 16 {} (expect 1), toUnsignedLong {} (expect 4294967295) -- {}",
+        verdict(value_of_int == Ok(42)),
+        verdict(value_of_radix == Ok(255)),
+        verdict(value_of_bad == Ok(1)),
+        verdict(decode_hex == Ok(31)),
+        verdict(decode_neg_hex == Ok((-16i64) as u64)),
+        verdict(decode_octal == Ok(63)),
+        verdict(parse_unsigned_int == Ok(minus_one)),
+        verdict(parse_unsigned_long == Ok(minus_one)),
+        verdict(parse_unsigned_neg == Ok(1)),
+        verdict(to_unsigned_string_int == Ok(1)),
+        verdict(to_unsigned_string_long == Ok(1)),
+        verdict(to_unsigned_long == Ok(4294967295)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -1803,6 +1857,7 @@ pub fn run() -> bool {
     let mathops_ok = run_mathops();
     let boxedbits_ok = run_boxedbits();
     let rotbits_ok = run_rotbits();
+    let boxedtext_ok = run_boxedtext();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -1839,6 +1894,7 @@ pub fn run() -> bool {
         && mathops_ok
         && boxedbits_ok
         && rotbits_ok
+        && boxedtext_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -1848,7 +1904,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1877,6 +1933,7 @@ pub fn run() -> bool {
         verdict(mathops_ok),
         verdict(boxedbits_ok),
         verdict(rotbits_ok),
+        verdict(boxedtext_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),
