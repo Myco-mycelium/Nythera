@@ -97,6 +97,8 @@ pub enum DalvikError {
     BadArguments,
     /// Integer or long division/remainder by zero.
     DivideByZero,
+    /// An exact integer helper detected overflow.
+    ArithmeticOverflow,
     /// A method exceeded [`MAX_STEPS`].
     StepLimit,
     /// Calls nested deeper than [`MAX_DEPTH`].
@@ -2340,6 +2342,103 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// java.lang.Math exact int/long helpers: addExact, subtractExact,
+    /// multiplyExact, negateExact, incrementExact, decrementExact, absExact
+    /// and toIntExact. Overflow maps to ArithmeticException. Kept out of
+    /// `invoke_external` so the unoptimized kernel build does not add these
+    /// locals to that stack frame.
+    #[inline(never)]
+    fn invoke_math_exact(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if !static_call
+            || class_descriptor != b"Ljava/lang/Math;"
+            || params.is_empty()
+            || params.len() != args.len()
+        {
+            return None;
+        }
+        let param0 = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if params.len() == 1 && param0 == b"I" {
+            let value = args[0] as u32 as i32;
+            let result = match method_name {
+                b"negateExact" => value.checked_neg(),
+                b"incrementExact" => value.checked_add(1),
+                b"decrementExact" => value.checked_sub(1),
+                b"absExact" => value.checked_abs(),
+                _ => return None,
+            };
+            return Some(match result {
+                Some(exact) => Ok(exact as u32 as u64),
+                None => Err(DalvikError::ArithmeticOverflow),
+            });
+        }
+        if params.len() == 1 && param0 == b"J" {
+            let value = args[0] as i64;
+            if method_name == b"toIntExact" {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Some(Err(DalvikError::ArithmeticOverflow));
+                }
+                return Some(Ok(value as i32 as u32 as u64));
+            }
+            let result = match method_name {
+                b"negateExact" => value.checked_neg(),
+                b"incrementExact" => value.checked_add(1),
+                b"decrementExact" => value.checked_sub(1),
+                b"absExact" => value.checked_abs(),
+                _ => return None,
+            };
+            return Some(match result {
+                Some(exact) => Ok(exact as u64),
+                None => Err(DalvikError::ArithmeticOverflow),
+            });
+        }
+        if params.len() != 2 {
+            return None;
+        }
+        let param1 = match dex::type_descriptor(self.data, params[1]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if param0 == b"I" && param1 == b"I" {
+            let left = args[0] as u32 as i32;
+            let right = args[1] as u32 as i32;
+            let result = match method_name {
+                b"addExact" => left.checked_add(right),
+                b"subtractExact" => left.checked_sub(right),
+                b"multiplyExact" => left.checked_mul(right),
+                _ => return None,
+            };
+            return Some(match result {
+                Some(exact) => Ok(exact as u32 as u64),
+                None => Err(DalvikError::ArithmeticOverflow),
+            });
+        }
+        if param0 == b"J" && param1 == b"J" {
+            let left = args[0] as i64;
+            let right = args[1] as i64;
+            let result = match method_name {
+                b"addExact" => left.checked_add(right),
+                b"subtractExact" => left.checked_sub(right),
+                b"multiplyExact" => left.checked_mul(right),
+                _ => return None,
+            };
+            return Some(match result {
+                Some(exact) => Ok(exact as u64),
+                None => Err(DalvikError::ArithmeticOverflow),
+            });
+        }
+        None
+    }
+
     /// java.lang.Float/Double static bit helpers: isNaN, isInfinite,
     /// isFinite, float/double bit conversions, compare and hashCode.
     /// Kept out of `invoke_external` so the unoptimized kernel build does not
@@ -3017,6 +3116,11 @@ impl<'a> Vm<'a> {
         }
         if let Some(result) =
             self.invoke_float_bits(class_descriptor, method_name, params, args, static_call)
+        {
+            return result;
+        }
+        if let Some(result) =
+            self.invoke_math_exact(class_descriptor, method_name, params, args, static_call)
         {
             return result;
         }
@@ -3855,7 +3959,9 @@ impl<'a> Vm<'a> {
 /// when the fault is a VM limit and not a Java exception.
 fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
     match error {
-        DalvikError::DivideByZero => Some(b"Ljava/lang/ArithmeticException;"),
+                    DalvikError::DivideByZero | DalvikError::ArithmeticOverflow => {
+                Some(b"Ljava/lang/ArithmeticException;")
+            }
         DalvikError::ArrayIndexOutOfBounds => {
             Some(b"Ljava/lang/ArrayIndexOutOfBoundsException;")
         }

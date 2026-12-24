@@ -10509,3 +10509,17 @@ conversion and canonical/raw NaN bits, int-to-float round trip, double bit
 conversion and canonical/raw NaN bits, long-to-double round trip, double
 NaN predicate, signed-zero compare, NaN compare, NaN-to-NaN compare, and
 double hashCode.
+
+### Math exact integer helpers (2026-12-24)
+
+`java.lang.Math` now serves `addExact`, `subtractExact`, `multiplyExact`,
+`negateExact`, `incrementExact`, `decrementExact` and `absExact` for `int`
+and `long`, plus `toIntExact(long)`. Each operation checks for overflow and
+returns `ArithmeticOverflow`, which maps to `java.lang.ArithmeticException`
+and can be caught by a try item like division by zero.
+
+`userprog/classes_mathexact.dex` (built by `tools/make_mathextact_fixture.py`)
+proves on every boot: exact int add/subtract/multiply/negate/increment/
+decrement/abs, exact long add/subtract/multiply/negate/increment/decrement/
+abs, `toIntExact`, and four overflow refusals (int add, long multiply, long
+to int, and `absExact(int)` of `Integer.MIN_VALUE`).

@@ -42,6 +42,7 @@ static BOXEDTEXT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedtext.d
 static MATHFP_DEX: &[u8] = include_bytes!("../../userprog/classes_mathfp.dex");
 static MATHROUND_DEX: &[u8] = include_bytes!("../../userprog/classes_mathround.dex");
 static FLOATBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_floatbits.dex");
+static MATHACT_DEX: &[u8] = include_bytes!("../../userprog/classes_mathexact.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
@@ -1697,6 +1698,79 @@ fn run_floatbits() -> bool {
     ok
 }
 
+fn run_mathextact() -> bool {
+    let mut vm = match Vm::new(MATHACT_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_mathexact.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MathExactFlow;";
+    let add_int = vm.invoke_static(flow, b"addInt", &[]);
+    let sub_int = vm.invoke_static(flow, b"subInt", &[]);
+    let mul_int = vm.invoke_static(flow, b"mulInt", &[]);
+    let neg_int = vm.invoke_static(flow, b"negInt", &[]);
+    let inc_int = vm.invoke_static(flow, b"incInt", &[]);
+    let dec_int = vm.invoke_static(flow, b"decInt", &[]);
+    let abs_int = vm.invoke_static(flow, b"absInt", &[]);
+    let add_long = vm.invoke_static(flow, b"addLong", &[]);
+    let sub_long = vm.invoke_static(flow, b"subLong", &[]);
+    let mul_long = vm.invoke_static(flow, b"mulLong", &[]);
+    let neg_long = vm.invoke_static(flow, b"negLong", &[]);
+    let inc_long = vm.invoke_static(flow, b"incLong", &[]);
+    let dec_long = vm.invoke_static(flow, b"decLong", &[]);
+    let abs_long = vm.invoke_static(flow, b"absLong", &[]);
+    let to_int = vm.invoke_static(flow, b"toInt", &[]);
+    let add_int_overflow = vm.invoke_static(flow, b"addIntOverflow", &[]);
+    let mul_long_overflow = vm.invoke_static(flow, b"mulLongOverflow", &[]);
+    let to_int_overflow = vm.invoke_static(flow, b"toIntOverflow", &[]);
+    let abs_int_overflow = vm.invoke_static(flow, b"absIntOverflow", &[]);
+    let ok = add_int == Ok(2100000000)
+        && sub_int == Ok((-150i64) as u64)
+        && mul_int == Ok(200000000)
+        && neg_int == Ok((-42i64) as u64)
+        && inc_int == Ok((-4i64) as u64)
+        && dec_int == Ok((-1i64) as u64)
+        && abs_int == Ok(123)
+        && add_long == Ok(7500000000)
+        && sub_long == Ok((-2i64) as u64)
+        && mul_long == Ok(1000000000000)
+        && neg_long == Ok((-5i64) as u64)
+        && inc_long == Ok(10)
+        && dec_long == Ok((-3i64) as u64)
+        && abs_long == Ok(99)
+        && to_int == Ok(123456789)
+        && add_int_overflow == Err(DalvikError::ArithmeticOverflow)
+        && mul_long_overflow == Err(DalvikError::ArithmeticOverflow)
+        && to_int_overflow == Err(DalvikError::ArithmeticOverflow)
+        && abs_int_overflow == Err(DalvikError::ArithmeticOverflow);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Math exact -- addInt {}, subInt {}, mulInt {}, negInt {}, incInt {}, decInt {}, absInt {}, addLong {}, subLong {}, mulLong {}, negLong {}, incLong {}, decLong {}, absLong {}, toInt {}, addIntOverflow {}, mulLongOverflow {}, toIntOverflow {}, absIntOverflow {} -- {}",
+        verdict(add_int == Ok(2100000000)),
+        verdict(sub_int == Ok((-150i64) as u64)),
+        verdict(mul_int == Ok(200000000)),
+        verdict(neg_int == Ok((-42i64) as u64)),
+        verdict(inc_int == Ok((-4i64) as u64)),
+        verdict(dec_int == Ok((-1i64) as u64)),
+        verdict(abs_int == Ok(123)),
+        verdict(add_long == Ok(7500000000)),
+        verdict(sub_long == Ok((-2i64) as u64)),
+        verdict(mul_long == Ok(1000000000000)),
+        verdict(neg_long == Ok((-5i64) as u64)),
+        verdict(inc_long == Ok(10)),
+        verdict(dec_long == Ok((-3i64) as u64)),
+        verdict(abs_long == Ok(99)),
+        verdict(to_int == Ok(123456789)),
+        verdict(add_int_overflow == Err(DalvikError::ArithmeticOverflow)),
+        verdict(mul_long_overflow == Err(DalvikError::ArithmeticOverflow)),
+        verdict(to_int_overflow == Err(DalvikError::ArithmeticOverflow)),
+        verdict(abs_int_overflow == Err(DalvikError::ArithmeticOverflow)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -2030,6 +2104,7 @@ pub fn run() -> bool {
     let mathfp_ok = run_mathfp();
     let mathround_ok = run_mathround();
     let floatbits_ok = run_floatbits();
+    let mathexact_ok = run_mathextact();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -2070,6 +2145,7 @@ pub fn run() -> bool {
         && mathfp_ok
         && mathround_ok
         && floatbits_ok
+        && mathexact_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -2079,7 +2155,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2112,6 +2188,7 @@ pub fn run() -> bool {
         verdict(mathfp_ok),
         verdict(mathround_ok),
         verdict(floatbits_ok),
+        verdict(mathexact_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),
