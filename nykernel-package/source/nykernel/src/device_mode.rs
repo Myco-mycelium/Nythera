@@ -257,6 +257,12 @@ pub const PRIMARY: u32 = 0x003c_c8c0;
 pub const ON_PRIMARY: u32 = 0x0005_2321;
 pub const OUTLINE: u32 = 0x008f_a8b5;
 
+/// The accent evidence a top bar must show before the render counts as
+/// verified. The brand wave gives the bar many pixels in desktop, tablet and
+/// phone; the console posture hides that icon and carries its accent in the
+/// mode chip text, which leaves 18 solid accent pixels on the bar.
+const BAR_ACCENT_MIN: u32 = 10;
+
 /// The shell render, as facts: where it went, which of its own window
 /// size classes it chose, and its surface hash (computed over the pane
 /// before the loader's channel order is applied, so the number is
@@ -404,13 +410,15 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mo
     //
     // The port's facts: the top bar is glass over the wallpaper (an exact
     // composited colour), the wallpaper's lowest tide band paints the bottom
-    // edge, and the brand wave is the one accent stroke in the bar. The lock
-    // screen is the mock's boot console, which is its own dark surface.
+    // edge, and the accent shows in the brand wave or, on console, the mode
+    // chip text. The lock screen is the mock's boot console, which is its own
+    // dark surface.
     let verified = if lock {
         fb.get(x, y) == Some(0x0007_1319) && accent_pixels(fb, x, y, w, 120) > 20
     } else {
         let glass_top = shell::overlay(shell::DARK.w0, shell::DARK.glass, shell::GLASS_A);
-        fb.get(x, y) == Some(glass_top) && accent_pixels(fb, x, y, w, shell::TOP as u32) > 20
+        fb.get(x, y) == Some(glass_top)
+            && accent_pixels(fb, x, y, w, shell::TOP as u32) >= BAR_ACCENT_MIN
     };
     Some(Shell {
         pane,
@@ -483,7 +491,7 @@ pub fn render_identity(mode: DeviceMode, fb: &mut Framebuffer, name: &[u8], acce
         }
         y += 1;
     }
-    n > 20
+    n >= BAR_ACCENT_MIN
 }
 
 /// Counts pixels of the shell's accent in a band: a cheap way to assert that a

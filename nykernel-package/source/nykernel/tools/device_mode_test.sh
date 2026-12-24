@@ -270,9 +270,10 @@ else:
     # bar covers the last 52 px, so there the band shows through the glass
     want = overlay(W4, GLASS) if mode == "console" else W4
     assert get(w // 2, h - 6) == rgb(want), ("wallpaper band", get(w // 2, h - 6), want)
-    # the brand wave is the one accent stroke in the bar (the session identity
-    # chose the accent, so the colour comes from the boot log)
-    assert accent_in((0, 0, w, 34)) > 20, ("brand wave accent", accent_in((0, 0, w, 34)))
+    # the bar carries the accent either as the brand wave (desktop, tablet,
+    # phone) or as the console mode chip text, which leaves 18 solid pixels
+    # (the session identity chose the accent, so it comes from the boot log)
+    assert accent_in((0, 0, w, 34)) > 10, ("brand wave accent", accent_in((0, 0, w, 34)))
     if mode == "desktop":
         # a window title bar (.wbar) is the one solid win-bar fill on the screen
         assert any(get(xx, yy) == rgb(0x1a323d)
