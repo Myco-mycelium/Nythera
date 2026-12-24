@@ -879,7 +879,7 @@ send_console_key() {
         *) key="$ch" ;;
     esac
     monitor_sendkey "$key"
-    sleep 0.08
+    sleep 0.15
 }
 
 send_console_text() {
@@ -1275,6 +1275,10 @@ memfs_console_check() {
         wait_serial "memfs: key has no character in this console" || failure="an unsupported key gave no console message"
     fi
     if [[ -z "$failure" ]]; then
+        monitor_sendkey f3
+        wait_serial_count "memfs: key has no character in this console" 2 || failure="a second unsupported key gave no console message"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save sym?1.txt A/B*C'D\\E"
         wait_serial "memfs: saved sym?1.txt (9 bytes)" || failure="save did not store the punctuation file (9 bytes)"
     fi
@@ -1285,6 +1289,139 @@ memfs_console_check() {
     if [[ -z "$failure" ]]; then
         send_console_line "delete sym?1.txt"
         wait_serial "memfs: deleted sym?1.txt" || failure="delete did not remove the punctuation file"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line 'save shift.txt !@#$%^&*()_+{}:"~|<>'
+        wait_serial "memfs: saved shift.txt (20 bytes)" || failure="save did not store all shifted punctuation (20 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read shift.txt"
+        wait_serial 'memfs: read shift.txt (20 bytes): !@#$%^&*()_+{}:"~|<>' || failure="read did not return all shifted punctuation"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete shift.txt"
+        wait_serial "memfs: deleted shift.txt" || failure="delete did not remove shift.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line 'save plain.txt `[];,./=-'
+        wait_serial "memfs: saved plain.txt (9 bytes)" || failure="save did not store the unshifted punctuation (9 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read plain.txt"
+        wait_serial 'memfs: read plain.txt (9 bytes): `[];,./=-' || failure="read did not return the unshifted punctuation"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete plain.txt"
+        wait_serial "memfs: deleted plain.txt" || failure="delete did not remove plain.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save upper.txt ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        wait_serial "memfs: saved upper.txt (26 bytes)" || failure="save did not store every uppercase letter (26 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read upper.txt"
+        wait_serial "memfs: read upper.txt (26 bytes): ABCDEFGHIJKLMNOPQRSTUVWXYZ" || failure="read did not return every uppercase letter"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete upper.txt"
+        wait_serial "memfs: deleted upper.txt" || failure="delete did not remove upper.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save lower.txt abcdefghijklmnopqrstuvwxyz"
+        wait_serial "memfs: saved lower.txt (26 bytes)" || failure="save did not store every lowercase letter (26 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read lower.txt"
+        wait_serial "memfs: read lower.txt (26 bytes): abcdefghijklmnopqrstuvwxyz" || failure="read did not return every lowercase letter"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete lower.txt"
+        wait_serial "memfs: deleted lower.txt" || failure="delete did not remove lower.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save digits.txt 0123456789"
+        wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save words.txt two words"
+        wait_serial "memfs: saved words.txt (9 bytes)" || failure="save did not store the space key (9 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read digits.txt"
+        wait_serial "memfs: read digits.txt (10 bytes): 0123456789" || failure="read did not return every digit"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read words.txt"
+        wait_serial "memfs: read words.txt (9 bytes): two words" || failure="read did not return the space-separated text"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete digits.txt"
+        wait_serial "memfs: deleted digits.txt" || failure="delete did not remove digits.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete words.txt"
+        wait_serial "memfs: deleted words.txt" || failure="delete did not remove words.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        # Type without the leading "s", jump Home to put it back, walk Right
+        # over the command prefix, insert and Delete a stray key, then End and
+        # append D. The saved text must be ABCD.
+        send_console_text "ave e ABC"
+        monitor_sendkey home
+        sleep 0.2
+        send_console_key s
+        monitor_sendkey end
+        sleep 0.2
+        monitor_sendkey home
+        sleep 0.2
+        for _ in $(seq 1 7); do
+            monitor_sendkey right
+            sleep 0.1
+        done
+        send_console_key X
+        monitor_sendkey left
+        sleep 0.2
+        monitor_sendkey delete
+        sleep 0.2
+        monitor_sendkey end
+        sleep 0.2
+        send_console_key D
+        monitor_sendkey ret
+        wait_serial "memfs: saved e (4 bytes)" || failure="Home/Right/Delete/End editing did not save e (4 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read e"
+        wait_serial "memfs: read e (4 bytes): ABCD" || failure="Home/Right/Delete/End editing did not produce ABCD"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete e"
+        wait_serial "memfs: deleted e" || failure="delete did not remove e"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save h1.txt one"
+        wait_serial "memfs: saved h1.txt (3 bytes)" || failure="save did not store h1.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save h2.txt two"
+        wait_serial "memfs: saved h2.txt (3 bytes)" || failure="save did not store h2.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        monitor_sendkey up
+        sleep 0.2
+        monitor_sendkey up
+        sleep 0.2
+        monitor_sendkey down
+        sleep 0.2
+        monitor_sendkey ret
+        wait_serial_count "memfs: saved h2.txt (3 bytes)" 2 || failure="Up/Up/Down history did not recall save h2.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete h1.txt"
+        wait_serial "memfs: deleted h1.txt" || failure="delete did not remove h1.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete h2.txt"
+        wait_serial "memfs: deleted h2.txt" || failure="delete did not remove h2.txt"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "save notes.txt Hello_world-1"
@@ -1364,7 +1501,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, punctuation keys, unsupported-key feedback, history recall, Left/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the

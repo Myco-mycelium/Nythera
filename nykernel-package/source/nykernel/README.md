@@ -283,7 +283,8 @@ The shell reads these keys:
   printable ASCII punctuation; hold `Shift` for capitals and upper symbols
   such as `_`, `?`, `/` and `*`. A key with no character prints a short
   message. `Up` and `Down` recall command history, `Left` and `Right` move
-  the cursor, and `Delete` removes the character at the cursor. `Esc` closes
+  the cursor, `Home` and `End` jump to the line ends, and `Delete` removes
+  the character at the cursor. `Esc` closes
   the console, repaints the panels that read files (Notes, Terminal and
   Monitor on desktop; Recent Files on tablet and phone) and leaves the saved
   files in memory until power off.

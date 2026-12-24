@@ -621,10 +621,10 @@ fn run_console_command(console: &mut Console) {
 
 /// Steps the input line through command history. Up moves to older commands
 /// and Down back toward the live draft; changing the line ends history browse.
-fn console_history_step(console: &mut Console, fb: &mut Framebuffer, up: bool) {
+fn console_history_step(console: &mut Console, up: bool) -> bool {
     if up {
         if console.hist_index == 0 {
-            return;
+            return false;
         }
         if console.hist_index == console.history.len() {
             console.draft = console.input.clone();
@@ -633,7 +633,7 @@ fn console_history_step(console: &mut Console, fb: &mut Framebuffer, up: bool) {
         console.input = console.history[console.hist_index].clone();
     } else {
         if console.hist_index >= console.history.len() {
-            return;
+            return false;
         }
         console.hist_index += 1;
         if console.hist_index == console.history.len() {
@@ -643,18 +643,27 @@ fn console_history_step(console: &mut Console, fb: &mut Framebuffer, up: bool) {
         }
     }
     console.cursor = console.input.len();
-    draw_console(fb, console);
+    true
 }
 
-fn console_key(console: &mut Console, fb: &mut Framebuffer, code: u8, shift: bool, ext: bool) {
+/// Applies one console key and returns true when the panel needs a redraw.
+/// The caller redraws once after draining the scancode ring, so a fast type
+/// cannot fill the 64-byte ring with make/break pairs while the panel is
+/// being painted one key at a time.
+fn console_key(console: &mut Console, fb: &mut Framebuffer, code: u8, shift: bool, ext: bool) -> bool {
     match code {
-        0x01 => console_close(console, fb),
+        0x01 => {
+            console_close(console, fb);
+            false
+        }
         0x0e => {
             if console.cursor > 0 {
                 console.cursor -= 1;
                 console.input.remove(console.cursor);
                 console.hist_index = console.history.len();
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
         0x1c => {
@@ -671,39 +680,49 @@ fn console_key(console: &mut Console, fb: &mut Framebuffer, code: u8, shift: boo
             console.cursor = 0;
             console.hist_index = console.history.len();
             console.draft.clear();
-            draw_console(fb, console);
+            true
         }
-        0x48 if ext => console_history_step(console, fb, true),
-        0x50 if ext => console_history_step(console, fb, false),
+        0x48 if ext => console_history_step(console, true),
+        0x50 if ext => console_history_step(console, false),
         0x4b if ext => {
             if console.cursor > 0 {
                 console.cursor -= 1;
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
         0x4d if ext => {
             if console.cursor < console.input.len() {
                 console.cursor += 1;
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
         0x47 if ext => {
             if console.cursor != 0 {
                 console.cursor = 0;
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
         0x4f if ext => {
             if console.cursor != console.input.len() {
                 console.cursor = console.input.len();
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
         0x53 if ext => {
             if console.cursor < console.input.len() {
                 console.input.remove(console.cursor);
                 console.hist_index = console.history.len();
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
         _ => {
@@ -712,11 +731,15 @@ fn console_key(console: &mut Console, fb: &mut Framebuffer, code: u8, shift: boo
                     console.input.insert(console.cursor, ch);
                     console.cursor += 1;
                     console.hist_index = console.history.len();
-                    draw_console(fb, console);
+                    true
+                } else {
+                    false
                 }
             } else if !ext && !matches!(code, 0x1d | 0x38) {
                 report(console, "key has no character in this console");
-                draw_console(fb, console);
+                true
+            } else {
+                false
             }
         }
     }
@@ -1005,6 +1028,9 @@ pub fn run() -> ! {
 
         // Drain every queued scancode, not only the last one: a fast type
         // sends make and break back to back, and the ring keeps their order.
+        // The console is redrawn once after the drain, not once per key, so
+        // the ring cannot overflow while the panel is painted.
+        let mut console_redraw = false;
         while let Some(code) = crate::keyboard::pop_scancode() {
             let ext = if ext_next {
                 ext_next = false;
@@ -1032,9 +1058,10 @@ pub fn run() -> ! {
                 continue;
             }
             if console.open {
-                console_key(&mut console, &mut fb, code, shift_down, ext);
+                console_redraw |= console_key(&mut console, &mut fb, code, shift_down, ext);
             } else if !ext && code == 0x3c {
                 console_open(&mut console, &mut fb, mode);
+                console_redraw = false;
             } else if !ext {
                 let index = match code {
                     0x02 => Some(0),
@@ -1058,6 +1085,9 @@ pub fn run() -> ! {
                     }
                 }
             }
+        }
+        if console.open && console_redraw {
+            draw_console(&mut fb, &console);
         }
 
         let (nh, nm, ns) = read_clock();
