@@ -10358,3 +10358,24 @@ A deep DEX call chain in the throw proof used more than 64 KiB. The old
 stack then wrote below `stack_bottom` into the page directory, which made
 the next call fault. The larger stack keeps the proof and the rest of the
 boot self-tests above the mapped stack region.
+
+### Math long min/max and floorDiv/floorMod bridges (2026-12-24)
+
+The `java.lang.Math` bridge now also serves `min(long, long)` and
+`max(long, long)`, and `floorDiv`/`floorMod` for `int` and `long`. They follow
+the Java rules: `floorDiv(x, y)` rounds toward negative infinity,
+`floorMod(x, y)` has the sign of the divisor, and `floorDiv(MIN_VALUE, -1)`
+wraps to `MIN_VALUE` instead of trapping. A zero divisor is a typed
+`DivideByZero` fault that DEX code can catch as an
+`ArithmeticException`. `Math.abs` for int/long and `min`/`max` for int keep
+their existing behavior. Float/double `Math` methods, `round`, `pow`, `sqrt`
+and the rest remain unsupported.
+
+`userprog/classes_mathops.dex` (built by `tools/make_mathops_fixture.py`)
+proves on every boot: `Math.min(5000000000L, -3L)` == -3,
+`Math.max(5000000000L, 3000000000L)` == 5000000000, `Math.floorDiv(-7, 3)` ==
+-3, `Math.floorDiv(7, -3)` == -3, `Math.floorDiv(Integer.MIN_VALUE, -1)` ==
+`Integer.MIN_VALUE`, `Math.floorMod(-7, 3)` == 2, `Math.floorMod(7, -3)` ==
+-2, `Math.floorDiv(-7000000000L, 3000000000L)` == -3,
+`Math.floorMod(-7000000000L, 3000000000L)` == 2000000000, and
+`Math.floorDiv(1, 0)` caught as `ArithmeticException`.

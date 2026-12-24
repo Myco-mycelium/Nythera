@@ -2337,6 +2337,117 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// java.lang.Math integer/long helpers: abs, min, max, floorDiv and
+    /// floorMod. Kept out of `invoke_external` so the unoptimized kernel build
+    /// does not add these locals to that already-large stack frame.
+    #[inline(never)]
+    fn invoke_math(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if !static_call || class_descriptor != b"Ljava/lang/Math;" {
+            return None;
+        }
+        if params.is_empty() {
+            return None;
+        }
+        let param0 = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if method_name == b"abs" && params.len() == 1 && args.len() == 1 {
+            if param0 == b"I" {
+                let value = args[0] as u32 as i32;
+                return Some(Ok(value.wrapping_abs() as u32 as u64));
+            }
+            if param0 == b"J" {
+                let value = args[0] as i64;
+                return Some(Ok(value.wrapping_abs() as u64));
+            }
+            return None;
+        }
+        if params.len() != 2 || args.len() != 2 {
+            return None;
+        }
+        let param1 = match dex::type_descriptor(self.data, params[1]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if param0 == b"I" && param1 == b"I" {
+            let a = args[0] as u32 as i32;
+            let b = args[1] as u32 as i32;
+            let result = match method_name {
+                b"min" => (if a < b { a } else { b }) as u32 as u64,
+                b"max" => (if a > b { a } else { b }) as u32 as u64,
+                b"floorDiv" => {
+                    if b == 0 {
+                        return Some(Err(DalvikError::DivideByZero));
+                    }
+                    let q = a.wrapping_div(b);
+                    let floor = if (a ^ b) < 0 && q.wrapping_mul(b) != a {
+                        q.wrapping_sub(1)
+                    } else {
+                        q
+                    };
+                    floor as u32 as u64
+                }
+                b"floorMod" => {
+                    if b == 0 {
+                        return Some(Err(DalvikError::DivideByZero));
+                    }
+                    let r = a.wrapping_rem(b);
+                    let floor = if r != 0 && (a ^ b) < 0 {
+                        r.wrapping_add(b)
+                    } else {
+                        r
+                    };
+                    floor as u32 as u64
+                }
+                _ => return None,
+            };
+            return Some(Ok(result));
+        }
+        if param0 == b"J" && param1 == b"J" {
+            let a = args[0] as i64;
+            let b = args[1] as i64;
+            let result = match method_name {
+                b"min" => (if a < b { a } else { b }) as u64,
+                b"max" => (if a > b { a } else { b }) as u64,
+                b"floorDiv" => {
+                    if b == 0 {
+                        return Some(Err(DalvikError::DivideByZero));
+                    }
+                    let q = a.wrapping_div(b);
+                    let floor = if (a ^ b) < 0 && q.wrapping_mul(b) != a {
+                        q.wrapping_sub(1)
+                    } else {
+                        q
+                    };
+                    floor as u64
+                }
+                b"floorMod" => {
+                    if b == 0 {
+                        return Some(Err(DalvikError::DivideByZero));
+                    }
+                    let r = a.wrapping_rem(b);
+                    let floor = if r != 0 && (a ^ b) < 0 {
+                        r.wrapping_add(b)
+                    } else {
+                        r
+                    };
+                    floor as u64
+                }
+                _ => return None,
+            };
+            return Some(Ok(result));
+        }
+        None
+    }
+
     /// The kernel's small native method bridge. Only methods whose effect the
     /// kernel can really perform are served; everything else is refused.
     #[allow(clippy::too_many_arguments)]
@@ -2368,6 +2479,11 @@ impl<'a> Vm<'a> {
             receiver,
             static_call,
         ) {
+            return result;
+        }
+        if let Some(result) =
+            self.invoke_math(class_descriptor, method_name, params, args, static_call)
+        {
             return result;
         }
         // java.lang.System.arraycopy copies real array slots with Java's
@@ -2571,42 +2687,6 @@ impl<'a> Vm<'a> {
                 .filter(|byte| (**byte & 0xC0) != 0x80)
                 .count();
             return Ok(units as u64);
-        }
-        // java.lang.Math integer/long helpers.
-        if static_call && class_descriptor == b"Ljava/lang/Math;" {
-            if method_name == b"abs" && params.len() == 1 && args.len() == 1 {
-                let param = dex::type_descriptor(self.data, params[0])
-                    .map_err(|_| DalvikError::BadDex)?;
-                if param == b"I" {
-                    let value = args[0] as u32 as i32;
-                    return Ok(value.wrapping_abs() as u32 as u64);
-                }
-                if param == b"J" {
-                    let value = args[0] as i64;
-                    return Ok(value.wrapping_abs() as u64);
-                }
-            }
-            if (method_name == b"min" || method_name == b"max")
-                && params.len() == 2
-                && args.len() == 2
-            {
-                let param0 = dex::type_descriptor(self.data, params[0])
-                    .map_err(|_| DalvikError::BadDex)?;
-                let param1 = dex::type_descriptor(self.data, params[1])
-                    .map_err(|_| DalvikError::BadDex)?;
-                if param0 == b"I" && param1 == b"I" {
-                    let a = args[0] as u32 as i32;
-                    let b = args[1] as u32 as i32;
-                    let result = if method_name == b"min" {
-                        if a < b { a } else { b }
-                    } else if a > b {
-                        a
-                    } else {
-                        b
-                    };
-                    return Ok(result as u32 as u64);
-                }
-            }
         }
         // java.lang.Integer parseInt/toString read and build real text.
         if static_call && class_descriptor == b"Ljava/lang/Integer;" {

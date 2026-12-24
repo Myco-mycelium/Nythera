@@ -35,6 +35,7 @@ static STRINGOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_stringops.d
 static BUILDER_DEX: &[u8] = include_bytes!("../../userprog/classes_builder.dex");
 static INTEGER_DEX: &[u8] = include_bytes!("../../userprog/classes_integer.dex");
 static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
+static MATHOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_mathops.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
@@ -1329,6 +1330,53 @@ fn run_math() -> bool {
     ok
 }
 
+fn run_mathops() -> bool {
+    let mut vm = match Vm::new(MATHOPS_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_mathops.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MathOpsFlow;";
+    let min_long = vm.invoke_static(flow, b"minLong", &[]);
+    let max_long = vm.invoke_static(flow, b"maxLong", &[]);
+    let floor_div_neg = vm.invoke_static(flow, b"floorDivNeg", &[]);
+    let floor_div_pos_opp = vm.invoke_static(flow, b"floorDivPosOpp", &[]);
+    let floor_div_overflow = vm.invoke_static(flow, b"floorDivOverflow", &[]);
+    let floor_mod_neg = vm.invoke_static(flow, b"floorModNeg", &[]);
+    let floor_mod_pos_opp = vm.invoke_static(flow, b"floorModPosOpp", &[]);
+    let floor_div_long = vm.invoke_static(flow, b"floorDivLong", &[]);
+    let floor_mod_long = vm.invoke_static(flow, b"floorModLong", &[]);
+    let floor_div_zero = vm.invoke_static(flow, b"floorDivZero", &[]);
+    let min_int_expected = (i32::MIN as i64) as u64;
+    let ok = min_long == Ok((-3i64) as u64)
+        && max_long == Ok(5000000000)
+        && floor_div_neg == Ok((-3i64) as u64)
+        && floor_div_pos_opp == Ok((-3i64) as u64)
+        && floor_div_overflow == Ok(min_int_expected)
+        && floor_mod_neg == Ok(2)
+        && floor_mod_pos_opp == Ok((-2i64) as u64)
+        && floor_div_long == Ok((-3i64) as u64)
+        && floor_mod_long == Ok(2000000000)
+        && floor_div_zero == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Math ops -- min long {} (expect -3), max long {} (expect 5000000000), floorDiv(-7,3) {} (expect -3), floorDiv(7,-3) {} (expect -3), floorDiv(MIN,-1) {} (expect MIN_VALUE), floorMod(-7,3) {} (expect 2), floorMod(7,-3) {} (expect -2), floorDiv long {} (expect -3), floorMod long {} (expect 2000000000), floorDiv by zero catch {} (expect 1) -- {}",
+        verdict(min_long == Ok((-3i64) as u64)),
+        verdict(max_long == Ok(5000000000)),
+        verdict(floor_div_neg == Ok((-3i64) as u64)),
+        verdict(floor_div_pos_opp == Ok((-3i64) as u64)),
+        verdict(floor_div_overflow == Ok(min_int_expected)),
+        verdict(floor_mod_neg == Ok(2)),
+        verdict(floor_mod_pos_opp == Ok((-2i64) as u64)),
+        verdict(floor_div_long == Ok((-3i64) as u64)),
+        verdict(floor_mod_long == Ok(2000000000)),
+        verdict(floor_div_zero == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -1655,6 +1703,7 @@ pub fn run() -> bool {
     let boolean_ok = run_boolean();
     let log_ok = run_log();
     let math_ok = run_math();
+    let mathops_ok = run_mathops();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -1688,6 +1737,7 @@ pub fn run() -> bool {
         && boolean_ok
         && log_ok
         && math_ok
+        && mathops_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -1697,7 +1747,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1723,6 +1773,7 @@ pub fn run() -> bool {
         verdict(boolean_ok),
         verdict(log_ok),
         verdict(math_ok),
+        verdict(mathops_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),
