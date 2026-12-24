@@ -10404,3 +10404,25 @@ proves on every boot: `Integer.compare(5, 9)` == -1,
 `Integer.numberOfTrailingZeros(Integer.MIN_VALUE)` == 31,
 `Long.highestOneBit(5000000000L)` == 4294967296, and
 `Long.lowestOneBit(12L)` == 4.
+
+### Boxed Integer/Long rotation and bit-reversal bridges (2026-12-24)
+
+The boxed wrapper bridge now also serves `rotateLeft`, `rotateRight`,
+`reverse` and `reverseBytes` for `java.lang.Integer` and `java.lang.Long`.
+`rotateLeft`/`rotateRight` follow the Java distance rules: the distance is
+masked with 31 for `int` and with 63 for `long`, and negative distances wrap
+the same way. `reverse` reverses the bit order of the 32-bit or 64-bit word,
+and `reverseBytes` swaps the byte order within the word. The remaining
+`Integer`/`Long` methods (`decode`, `toUnsignedString`, string overloads of
+`valueOf`, unsigned parsing) stay unsupported.
+
+`userprog/classes_rotbits.dex` (built by `tools/make_rotbits_fixture.py`)
+proves on every boot: `Integer.rotateLeft(0x12345678, 8)` == 878082066,
+`Integer.rotateLeft(1, 63)` == `Integer.MIN_VALUE`,
+`Integer.rotateRight(1, 1)` == `Integer.MIN_VALUE`,
+`Long.rotateLeft(Long.MIN_VALUE, 67)` == 4,
+`Long.rotateRight(0x123456789ABCDEF0L, 4)` == 0x0123456789ABCDEF,
+`Integer.reverse(0x12345678)` == 510274632,
+`Long.reverse(1L)` == `Long.MIN_VALUE`,
+`Integer.reverseBytes(0x12345678)` == 2018915346, and
+`Long.reverseBytes(0x0102030405060708L)` == 0x0807060504030201.

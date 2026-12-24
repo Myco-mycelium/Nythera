@@ -2381,6 +2381,8 @@ impl<'a> Vm<'a> {
                         let bits = value as u32;
                         (bits & bits.wrapping_neg()) as i32
                     }
+                    b"reverse" => (value as u32).reverse_bits() as i32,
+                    b"reverseBytes" => (value as u32).swap_bytes() as i32,
                     _ => return None,
                 };
                 return Some(Ok(result as u32 as u64));
@@ -2404,6 +2406,8 @@ impl<'a> Vm<'a> {
                     let bits = value as u64;
                     bits & bits.wrapping_neg()
                 }
+                b"reverse" => (value as u64).reverse_bits(),
+                b"reverseBytes" => (value as u64).swap_bytes(),
                 _ => return None,
             };
             return Some(Ok(result));
@@ -2415,6 +2419,19 @@ impl<'a> Vm<'a> {
             Ok(value) => value,
             Err(_) => return Some(Err(DalvikError::BadDex)),
         };
+        if long && param1 == b"I" {
+            if method_name != b"rotateLeft" && method_name != b"rotateRight" {
+                return None;
+            }
+            let bits = args[0] as u64;
+            let distance = ((args[1] as u32 as i32) & 63) as u32;
+            let out = if method_name == b"rotateLeft" {
+                bits.rotate_left(distance)
+            } else {
+                bits.rotate_right(distance)
+            };
+            return Some(Ok(out));
+        }
         if param1 != expected {
             return None;
         }
@@ -2424,6 +2441,8 @@ impl<'a> Vm<'a> {
             let result = match method_name {
                 b"compare" => if a < b { -1 } else if a > b { 1 } else { 0 },
                 b"sum" => a.wrapping_add(b),
+                b"rotateLeft" => (a as u32).rotate_left((b as u32) & 31) as i32,
+                b"rotateRight" => (a as u32).rotate_right((b as u32) & 31) as i32,
                 _ => return None,
             };
             return Some(Ok(result as u32 as u64));
