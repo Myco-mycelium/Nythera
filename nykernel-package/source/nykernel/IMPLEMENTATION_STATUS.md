@@ -10490,3 +10490,22 @@ proves on every boot: `floor(-2.1)` equals -3.0, `floor(-2.5f)` equals -3.0f,
 `ceil(-2.1)` equals -2.0, `ceil(2.1f)` equals 3.0f, `ceil(-0.5)` has bits
 0x8000000000000000 (`-0.0`), `round(2.5)` == 3, `round(-2.5)` == -2,
 `round(NaN)` == 0, `round(2.5f)` == 3, and `round(-0.5f)` == 0.
+
+### Float and Double bit helpers (2026-12-24)
+
+`java.lang.Float` and `java.lang.Double` now serve their static bit helpers:
+`isNaN`, `isInfinite`, `isFinite`, `floatToIntBits`,
+`floatToRawIntBits`, `intBitsToFloat`, `doubleToLongBits`,
+`doubleToRawLongBits`, `longBitsToDouble`, `compare` and `hashCode`.
+`floatToIntBits` and `doubleToLongBits` map every NaN to the canonical
+quiet NaN (0x7fc00000 and 0x7ff8000000000000); the raw variants keep the
+payload. `compare` orders NaN above every other value, treats two NaNs as
+equal, and orders -0.0 below +0.0. Box objects and float/double text
+formatting stay unsupported.
+
+`userprog/classes_floatbits.dex` (built by `tools/make_floatbits_fixture.py`)
+proves on every boot: Float NaN/infinite/finite predicates, float bit
+conversion and canonical/raw NaN bits, int-to-float round trip, double bit
+conversion and canonical/raw NaN bits, long-to-double round trip, double
+NaN predicate, signed-zero compare, NaN compare, NaN-to-NaN compare, and
+double hashCode.

@@ -2340,6 +2340,129 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// java.lang.Float/Double static bit helpers: isNaN, isInfinite,
+    /// isFinite, float/double bit conversions, compare and hashCode.
+    /// Kept out of `invoke_external` so the unoptimized kernel build does not
+    /// add these locals to that stack frame.
+    #[inline(never)]
+    fn invoke_float_bits(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        let float = class_descriptor == b"Ljava/lang/Float;";
+        let double = class_descriptor == b"Ljava/lang/Double;";
+        if !static_call || (!float && !double) || params.len() != args.len() {
+            return None;
+        }
+        if float {
+            let param0 = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if params.len() == 1 && param0 == b"F" {
+                let value = f32::from_bits(args[0] as u32);
+                if method_name == b"isNaN" {
+                    return Some(Ok(u64::from(value.is_nan())));
+                }
+                if method_name == b"isInfinite" {
+                    return Some(Ok(u64::from(value.is_infinite())));
+                }
+                if method_name == b"isFinite" {
+                    return Some(Ok(u64::from(value.is_finite())));
+                }
+                if method_name == b"floatToIntBits" || method_name == b"hashCode" {
+                    let bits = if value.is_nan() {
+                        0x7fc0_0000
+                    } else {
+                        value.to_bits()
+                    };
+                    return Some(Ok(bits as u64));
+                }
+                if method_name == b"floatToRawIntBits" {
+                    return Some(Ok(value.to_bits() as u64));
+                }
+                return None;
+            }
+            if params.len() == 1 && param0 == b"I" && method_name == b"intBitsToFloat" {
+                let value = f32::from_bits(args[0] as u32);
+                return Some(Ok(value.to_bits() as u64));
+            }
+            if params.len() == 2 && method_name == b"compare" && param0 == b"F" {
+                let param1 = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param1 != b"F" {
+                    return None;
+                }
+                let left = f32::from_bits(args[0] as u32);
+                let right = f32::from_bits(args[1] as u32);
+                let order = java_compare_f32(left, right);
+                return Some(Ok(order as u32 as u64));
+            }
+            return None;
+        }
+        let param0 = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if params.len() == 1 && param0 == b"D" {
+            let value = f64::from_bits(args[0]);
+            if method_name == b"isNaN" {
+                return Some(Ok(u64::from(value.is_nan())));
+            }
+            if method_name == b"isInfinite" {
+                return Some(Ok(u64::from(value.is_infinite())));
+            }
+            if method_name == b"isFinite" {
+                return Some(Ok(u64::from(value.is_finite())));
+            }
+            if method_name == b"doubleToLongBits" {
+                let bits = if value.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    value.to_bits()
+                };
+                return Some(Ok(bits));
+            }
+            if method_name == b"doubleToRawLongBits" {
+                return Some(Ok(value.to_bits()));
+            }
+            if method_name == b"hashCode" {
+                let bits = if value.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    value.to_bits()
+                };
+                let hash = ((bits ^ (bits >> 32)) as u32) as u64;
+                return Some(Ok(hash));
+            }
+            return None;
+        }
+        if params.len() == 1 && param0 == b"J" && method_name == b"longBitsToDouble" {
+            let value = f64::from_bits(args[0]);
+            return Some(Ok(value.to_bits()));
+        }
+        if params.len() == 2 && method_name == b"compare" && param0 == b"D" {
+            let param1 = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param1 != b"D" {
+                return None;
+            }
+            let left = f64::from_bits(args[0]);
+            let right = f64::from_bits(args[1]);
+            let order = java_compare_f64(left, right);
+            return Some(Ok(order as u32 as u64));
+        }
+        None
+    }
+
     /// java.lang.Integer/Long static bit and arithmetic helpers: compare,
     /// sum, signum, bitCount, numberOfLeadingZeros, numberOfTrailingZeros,
     /// highestOneBit and lowestOneBit. Kept out of `invoke_external` so the
@@ -2890,6 +3013,11 @@ impl<'a> Vm<'a> {
             args,
             static_call,
         ) {
+            return result;
+        }
+        if let Some(result) =
+            self.invoke_float_bits(class_descriptor, method_name, params, args, static_call)
+        {
             return result;
         }
         if let Some(result) =
@@ -4225,6 +4353,42 @@ fn java_signum_f64(value: f64) -> f64 {
         1.0
     } else {
         -1.0
+    }
+}
+
+/// Java `Float.compare`: NaN is greater than every other value and equal to
+/// another NaN; -0.0 is less than +0.0.
+fn java_compare_f32(left: f32, right: f32) -> i32 {
+    java_compare_f64(left as f64, right as f64)
+}
+
+/// Java `Double.compare` with the same NaN and signed-zero order.
+fn java_compare_f64(left: f64, right: f64) -> i32 {
+    if left < right {
+        return -1;
+    }
+    if left > right {
+        return 1;
+    }
+    if left == right {
+        if left == 0.0 && right == 0.0 {
+            let left_neg = left.is_sign_negative();
+            let right_neg = right.is_sign_negative();
+            if left_neg == right_neg {
+                return 0;
+            }
+            return if left_neg { -1 } else { 1 };
+        }
+        return 0;
+    }
+    let left_nan = left.is_nan();
+    let right_nan = right.is_nan();
+    if left_nan && right_nan {
+        0
+    } else if left_nan {
+        1
+    } else {
+        -1
     }
 }
 
