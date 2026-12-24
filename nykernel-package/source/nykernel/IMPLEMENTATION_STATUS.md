@@ -10452,3 +10452,25 @@ as `NumberFormatException`, `Integer.decode("0x1F").intValue()` == 31,
 `Integer.toUnsignedString(-1)` equals `"4294967295"`,
 `Long.toUnsignedString(-1L, 16)` equals `"ffffffffffffffff"`, and
 `Integer.toUnsignedLong(-1)` == 4294967295.
+
+### Math float/double helpers and cmp operand fix (2026-12-24)
+
+`java.lang.Math` now serves `abs`, `min` and `max` for `float` and
+`double`, plus `signum` and `copySign` for both. `min`/`max` follow Java
+rules: NaN wins, `-0.0` is less than `+0.0` for `min`, and `+0.0` is greater
+than `-0.0` for `max`. `signum` preserves NaN and signed zero. `copySign`
+sets the sign bit from the second argument.
+
+The new fixture also exposed and fixed a real interpreter bug: the `23x`
+compare instructions `cmpl-float`/`cmpg-float`/`cmpl-double`/`cmpg-double`/
+`cmp-long` compared the destination register with register B instead of
+comparing registers B and C. They now compare B and C and store the result
+in A.
+
+`userprog/classes_mathfp.dex` (built by `tools/make_mathfp_fixture.py`)
+proves on every boot: `abs(-2.5f)` and `abs(-2.5)` equal their positive
+magnitudes, `min`/`max` for float and double pick the right operand,
+`signum(-3.0f)` and `signum(-3.0)` equal `-1.0`, `copySign(2.5f, -1.0f)`
+and `copySign(2.5, -1.0)` equal `-2.5`, `min(NaN, 1.0f)` and
+`min(NaN, 1.0)` stay NaN, and `max(-0.0f, 0.0f)` keeps the bits of `+0.0f`.
+`Math.sqrt`/`pow`/`round` and float text formatting stay unsupported.

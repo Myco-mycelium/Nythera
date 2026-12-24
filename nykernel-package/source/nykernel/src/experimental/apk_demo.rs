@@ -39,6 +39,7 @@ static MATHOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_mathops.dex")
 static BOXEDBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedbits.dex");
 static ROTBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_rotbits.dex");
 static BOXEDTEXT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedtext.dex");
+static MATHFP_DEX: &[u8] = include_bytes!("../../userprog/classes_mathfp.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
@@ -1528,6 +1529,62 @@ fn run_boxedtext() -> bool {
     ok
 }
 
+fn run_mathfp() -> bool {
+    let mut vm = match Vm::new(MATHFP_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_mathfp.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MathFpFlow;";
+    let abs_float = vm.invoke_static(flow, b"absFloat", &[]);
+    let abs_double = vm.invoke_static(flow, b"absDouble", &[]);
+    let min_float = vm.invoke_static(flow, b"minFloat", &[]);
+    let max_float = vm.invoke_static(flow, b"maxFloat", &[]);
+    let min_double = vm.invoke_static(flow, b"minDouble", &[]);
+    let max_double = vm.invoke_static(flow, b"maxDouble", &[]);
+    let signum_float = vm.invoke_static(flow, b"signumFloat", &[]);
+    let signum_double = vm.invoke_static(flow, b"signumDouble", &[]);
+    let copy_sign_float = vm.invoke_static(flow, b"copySignFloat", &[]);
+    let copy_sign_double = vm.invoke_static(flow, b"copySignDouble", &[]);
+    let min_float_nan = vm.invoke_static(flow, b"minFloatNaN", &[]);
+    let min_double_nan = vm.invoke_static(flow, b"minDoubleNaN", &[]);
+    let max_float_zero = vm.invoke_static(flow, b"maxFloatZero", &[]);
+    let nan_cmp = (-1i64) as u64;
+    let ok = abs_float == Ok(0)
+        && abs_double == Ok(0)
+        && min_float == Ok(0)
+        && max_float == Ok(0)
+        && min_double == Ok(0)
+        && max_double == Ok(0)
+        && signum_float == Ok(0)
+        && signum_double == Ok(0)
+        && copy_sign_float == Ok(0)
+        && copy_sign_double == Ok(0)
+        && min_float_nan == Ok(nan_cmp)
+        && min_double_nan == Ok(nan_cmp)
+        && max_float_zero == Ok(0);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Math float/double -- abs(float) cmp {} (expect 0), abs(double) cmp {} (expect 0), min(float) cmp {} (expect 0), max(float) cmp {} (expect 0), min(double) cmp {} (expect 0), max(double) cmp {} (expect 0), signum(float) cmp {} (expect 0), signum(double) cmp {} (expect 0), copySign(float) cmp {} (expect 0), copySign(double) cmp {} (expect 0), min(float,NaN) NaN cmp {} (expect -1), min(double,NaN) NaN cmp {} (expect -1), max(-0.0f,+0.0f) bits {} (expect 0) -- {}",
+        verdict(abs_float == Ok(0)),
+        verdict(abs_double == Ok(0)),
+        verdict(min_float == Ok(0)),
+        verdict(max_float == Ok(0)),
+        verdict(min_double == Ok(0)),
+        verdict(max_double == Ok(0)),
+        verdict(signum_float == Ok(0)),
+        verdict(signum_double == Ok(0)),
+        verdict(copy_sign_float == Ok(0)),
+        verdict(copy_sign_double == Ok(0)),
+        verdict(min_float_nan == Ok(nan_cmp)),
+        verdict(min_double_nan == Ok(nan_cmp)),
+        verdict(max_float_zero == Ok(0)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -1858,6 +1915,7 @@ pub fn run() -> bool {
     let boxedbits_ok = run_boxedbits();
     let rotbits_ok = run_rotbits();
     let boxedtext_ok = run_boxedtext();
+    let mathfp_ok = run_mathfp();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -1895,6 +1953,7 @@ pub fn run() -> bool {
         && boxedbits_ok
         && rotbits_ok
         && boxedtext_ok
+        && mathfp_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -1904,7 +1963,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1934,6 +1993,7 @@ pub fn run() -> bool {
         verdict(boxedbits_ok),
         verdict(rotbits_ok),
         verdict(boxedtext_ok),
+        verdict(mathfp_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),

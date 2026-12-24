@@ -796,12 +796,15 @@ impl<'a> Vm<'a> {
                                 *slot = normalized;
                             }
                             0x2d..=0x31 => {
+                                // 23x: the two compared operands are B and C.
+                                let c = *registers.get(2).ok_or(DalvikError::BadCode)? as usize;
+                                let cv = *regs.get(c).ok_or(DalvikError::BadCode)?;
                                 let cmp = match *opcode {
-                                    0x2d => float_cmp(f32::from_bits(av as u32), f32::from_bits(bv as u32), true),
-                                    0x2e => float_cmp(f32::from_bits(av as u32), f32::from_bits(bv as u32), false),
-                                    0x2f => double_cmp(f64::from_bits(av), f64::from_bits(bv), true),
-                                    0x30 => double_cmp(f64::from_bits(av), f64::from_bits(bv), false),
-                                    _ => (av as i64).cmp(&(bv as i64)) as i64,
+                                    0x2d => float_cmp(f32::from_bits(bv as u32), f32::from_bits(cv as u32), true),
+                                    0x2e => float_cmp(f32::from_bits(bv as u32), f32::from_bits(cv as u32), false),
+                                    0x2f => double_cmp(f64::from_bits(bv), f64::from_bits(cv), true),
+                                    0x30 => double_cmp(f64::from_bits(bv), f64::from_bits(cv), false),
+                                    _ => (bv as i64).cmp(&(cv as i64)) as i64,
                                 };
                                 regs[a] = (cmp as i32) as u32 as u64;
                             }
@@ -2677,6 +2680,23 @@ impl<'a> Vm<'a> {
                 let value = args[0] as i64;
                 return Some(Ok(value.wrapping_abs() as u64));
             }
+            if param0 == b"F" {
+                return Some(Ok(((args[0] as u32) & 0x7fff_ffff) as u64));
+            }
+            if param0 == b"D" {
+                return Some(Ok(args[0] & 0x7fff_ffff_ffff_ffff));
+            }
+            return None;
+        }
+        if method_name == b"signum" && params.len() == 1 && args.len() == 1 {
+            if param0 == b"F" {
+                let value = java_signum_f32(f32::from_bits(args[0] as u32));
+                return Some(Ok(value.to_bits() as u64));
+            }
+            if param0 == b"D" {
+                let value = java_signum_f64(f64::from_bits(args[0]));
+                return Some(Ok(value.to_bits()));
+            }
             return None;
         }
         if params.len() != 2 || args.len() != 2 {
@@ -2715,6 +2735,34 @@ impl<'a> Vm<'a> {
                         r
                     };
                     floor as u32 as u64
+                }
+                _ => return None,
+            };
+            return Some(Ok(result));
+        }
+        if param0 == b"F" && param1 == b"F" {
+            let a = f32::from_bits(args[0] as u32);
+            let b = f32::from_bits(args[1] as u32);
+            let result = match method_name {
+                b"min" => java_min_f32(a, b).to_bits() as u64,
+                b"max" => java_max_f32(a, b).to_bits() as u64,
+                b"copySign" => {
+                    let magnitude = args[0] as u32;
+                    let sign = args[1] as u32;
+                    ((magnitude & 0x7fff_ffff) | (sign & 0x8000_0000)) as u64
+                }
+                _ => return None,
+            };
+            return Some(Ok(result));
+        }
+        if param0 == b"D" && param1 == b"D" {
+            let a = f64::from_bits(args[0]);
+            let b = f64::from_bits(args[1]);
+            let result = match method_name {
+                b"min" => java_min_f64(a, b).to_bits(),
+                b"max" => java_max_f64(a, b).to_bits(),
+                b"copySign" => {
+                    (args[0] & 0x7fff_ffff_ffff_ffff) | (args[1] & 0x8000_0000_0000_0000)
                 }
                 _ => return None,
             };
@@ -4117,6 +4165,102 @@ fn double_cmp(a: f64, b: f64, nan_is_less: bool) -> i64 {
         1
     } else {
         0
+    }
+}
+
+/// Java `Math.signum(float)`: NaN and zeros pass through, other values map
+/// to 1.0 or -1.0.
+fn java_signum_f32(value: f32) -> f32 {
+    if value.is_nan() || value == 0.0 {
+        value
+    } else if value > 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Java `Math.signum(double)`: NaN and zeros pass through, other values map
+/// to 1.0 or -1.0.
+fn java_signum_f64(value: f64) -> f64 {
+    if value.is_nan() || value == 0.0 {
+        value
+    } else if value > 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Java `Math.min(float, float)`: NaN wins, and -0.0 is less than +0.0.
+fn java_min_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            return -0.0;
+        }
+        return 0.0;
+    }
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Java `Math.max(float, float)`: NaN wins, and +0.0 is greater than -0.0.
+fn java_max_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            return 0.0;
+        }
+        return -0.0;
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Java `Math.min(double, double)`: NaN wins, and -0.0 is less than +0.0.
+fn java_min_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            return -0.0;
+        }
+        return 0.0;
+    }
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Java `Math.max(double, double)`: NaN wins, and +0.0 is greater than -0.0.
+fn java_max_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            return 0.0;
+        }
+        return -0.0;
+    }
+    if a > b {
+        a
+    } else {
+        b
     }
 }
 
