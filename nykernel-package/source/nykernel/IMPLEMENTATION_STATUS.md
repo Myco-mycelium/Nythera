@@ -10379,3 +10379,28 @@ proves on every boot: `Math.min(5000000000L, -3L)` == -3,
 -2, `Math.floorDiv(-7000000000L, 3000000000L)` == -3,
 `Math.floorMod(-7000000000L, 3000000000L)` == 2000000000, and
 `Math.floorDiv(1, 0)` caught as `ArithmeticException`.
+
+### Boxed Integer/Long bit operations bridges (2026-12-24)
+
+The boxed wrapper bridge now also serves the static `java.lang.Integer` and
+`java.lang.Long` bit operations: `compare`, `sum`, `signum`, `bitCount`,
+`numberOfLeadingZeros`, `numberOfTrailingZeros`, `highestOneBit` and
+`lowestOneBit`. The results follow the Java rules: `Integer.compare` and
+`Long.compare` return -1, 0 or 1, `sum` wraps on overflow, `signum` returns
+-1, 0 or 1 as an `int`, bit counts and zero counts work over 32 and 64 bits,
+and `highestOneBit`/`lowestOneBit` return zero for zero input. The rest of
+`Integer`/`Long` (string overloads of `valueOf`, `decode`, `toUnsignedString`,
+`rotateLeft`/`rotateRight`, `reverse`, `reverseBytes`, `parseUnsignedInt`,
+`parseUnsignedLong`) remains unsupported.
+
+`userprog/classes_boxedbits.dex` (built by `tools/make_boxedbits_fixture.py`)
+proves on every boot: `Integer.compare(5, 9)` == -1,
+`Long.compare(7000000000L, 3000000000L)` == 1,
+`Long.sum(3000000000L, 4000000000L)` == 7000000000,
+`Integer.sum(Integer.MAX_VALUE, 1)` == `Integer.MIN_VALUE`,
+`Long.signum(-7000000000L)` == -1, `Integer.signum(0)` == 0,
+`Integer.bitCount(0x55555555)` == 16,
+`Long.numberOfLeadingZeros(1L)` == 63,
+`Integer.numberOfTrailingZeros(Integer.MIN_VALUE)` == 31,
+`Long.highestOneBit(5000000000L)` == 4294967296, and
+`Long.lowestOneBit(12L)` == 4.

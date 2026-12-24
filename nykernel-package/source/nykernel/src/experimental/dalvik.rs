@@ -2337,6 +2337,107 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// java.lang.Integer/Long static bit and arithmetic helpers: compare,
+    /// sum, signum, bitCount, numberOfLeadingZeros, numberOfTrailingZeros,
+    /// highestOneBit and lowestOneBit. Kept out of `invoke_external` so the
+    /// unoptimized kernel build does not add these locals to that stack frame.
+    #[inline(never)]
+    fn invoke_boxed_bits(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        let integer = class_descriptor == b"Ljava/lang/Integer;";
+        let long = class_descriptor == b"Ljava/lang/Long;";
+        if !static_call || (!integer && !long) || params.is_empty() {
+            return None;
+        }
+        let expected: &[u8] = if integer { b"I" } else { b"J" };
+        let param0 = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if param0 != expected {
+            return None;
+        }
+        let one_arg = params.len() == 1 && args.len() == 1;
+        let two_args = params.len() == 2 && args.len() == 2;
+        if one_arg {
+            if integer {
+                let value = args[0] as u32 as i32;
+                let result = match method_name {
+                    b"signum" => if value > 0 { 1 } else if value < 0 { -1 } else { 0 },
+                    b"bitCount" => value.count_ones() as i32,
+                    b"numberOfLeadingZeros" => value.leading_zeros() as i32,
+                    b"numberOfTrailingZeros" => value.trailing_zeros() as i32,
+                    b"highestOneBit" => {
+                        let bits = value as u32;
+                        if bits == 0 { 0 } else { (1u32 << (31 - bits.leading_zeros())) as i32 }
+                    }
+                    b"lowestOneBit" => {
+                        let bits = value as u32;
+                        (bits & bits.wrapping_neg()) as i32
+                    }
+                    _ => return None,
+                };
+                return Some(Ok(result as u32 as u64));
+            }
+            let value = args[0] as i64;
+            let result = match method_name {
+                b"signum" => (if value > 0 { 1 } else if value < 0 { -1 } else { 0 }) as u32 as u64,
+                b"bitCount" => (value.count_ones() as i32) as u32 as u64,
+                b"numberOfLeadingZeros" => (value.leading_zeros() as i32) as u32 as u64,
+                b"numberOfTrailingZeros" => (value.trailing_zeros() as i32) as u32 as u64,
+                b"highestOneBit" => {
+                    let bits = value as u64;
+                    let out = if bits == 0 {
+                        0u64
+                    } else {
+                        1u64 << (63 - bits.leading_zeros())
+                    };
+                    out
+                }
+                b"lowestOneBit" => {
+                    let bits = value as u64;
+                    bits & bits.wrapping_neg()
+                }
+                _ => return None,
+            };
+            return Some(Ok(result));
+        }
+        if !two_args {
+            return None;
+        }
+        let param1 = match dex::type_descriptor(self.data, params[1]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if param1 != expected {
+            return None;
+        }
+        if integer {
+            let a = args[0] as u32 as i32;
+            let b = args[1] as u32 as i32;
+            let result = match method_name {
+                b"compare" => if a < b { -1 } else if a > b { 1 } else { 0 },
+                b"sum" => a.wrapping_add(b),
+                _ => return None,
+            };
+            return Some(Ok(result as u32 as u64));
+        }
+        let a = args[0] as i64;
+        let b = args[1] as i64;
+        let result = match method_name {
+            b"compare" => (if a < b { -1 } else if a > b { 1 } else { 0 }) as u32 as u64,
+            b"sum" => a.wrapping_add(b) as u64,
+            _ => return None,
+        };
+        Some(Ok(result))
+    }
+
     /// java.lang.Math integer/long helpers: abs, min, max, floorDiv and
     /// floorMod. Kept out of `invoke_external` so the unoptimized kernel build
     /// does not add these locals to that already-large stack frame.
@@ -2477,6 +2578,15 @@ impl<'a> Vm<'a> {
             params,
             args,
             receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_boxed_bits(
+            class_descriptor,
+            method_name,
+            params,
+            args,
             static_call,
         ) {
             return result;

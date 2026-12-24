@@ -36,6 +36,7 @@ static BUILDER_DEX: &[u8] = include_bytes!("../../userprog/classes_builder.dex")
 static INTEGER_DEX: &[u8] = include_bytes!("../../userprog/classes_integer.dex");
 static MATH_DEX: &[u8] = include_bytes!("../../userprog/classes_math.dex");
 static MATHOPS_DEX: &[u8] = include_bytes!("../../userprog/classes_mathops.dex");
+static BOXEDBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedbits.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
@@ -1377,6 +1378,56 @@ fn run_mathops() -> bool {
     ok
 }
 
+fn run_boxedbits() -> bool {
+    let mut vm = match Vm::new(BOXEDBITS_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_boxedbits.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/BoxedBitsFlow;";
+    let compare_int = vm.invoke_static(flow, b"compareInt", &[]);
+    let compare_long = vm.invoke_static(flow, b"compareLong", &[]);
+    let sum_long = vm.invoke_static(flow, b"sumLong", &[]);
+    let sum_int_wrap = vm.invoke_static(flow, b"sumIntWrap", &[]);
+    let signum_neg = vm.invoke_static(flow, b"signumNeg", &[]);
+    let signum_zero = vm.invoke_static(flow, b"signumZero", &[]);
+    let bit_count = vm.invoke_static(flow, b"bitCountInt", &[]);
+    let leading_zeros = vm.invoke_static(flow, b"leadingZerosLong", &[]);
+    let trailing_zeros = vm.invoke_static(flow, b"trailingZerosInt", &[]);
+    let highest_one = vm.invoke_static(flow, b"highestOneBitLong", &[]);
+    let lowest_one = vm.invoke_static(flow, b"lowestOneBitLong", &[]);
+    let min_int_expected = (i32::MIN as i64) as u64;
+    let ok = compare_int == Ok((-1i64) as u64)
+        && compare_long == Ok(1)
+        && sum_long == Ok(7000000000)
+        && sum_int_wrap == Ok(min_int_expected)
+        && signum_neg == Ok((-1i64) as u64)
+        && signum_zero == Ok(0)
+        && bit_count == Ok(16)
+        && leading_zeros == Ok(63)
+        && trailing_zeros == Ok(31)
+        && highest_one == Ok(4294967296)
+        && lowest_one == Ok(4);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Integer/Long bits -- Integer.compare(5,9) {} (expect -1), Long.compare(7e9,3e9) {} (expect 1), Long.sum(3e9,4e9) {} (expect 7000000000), Integer.sum(MAX,1) {} (expect MIN_VALUE), Long.signum(-7e9) {} (expect -1), Integer.signum(0) {} (expect 0), Integer.bitCount(0x55555555) {} (expect 16), Long.numberOfLeadingZeros(1) {} (expect 63), Integer.numberOfTrailingZeros(MIN) {} (expect 31), Long.highestOneBit(5e9) {} (expect 4294967296), Long.lowestOneBit(12) {} (expect 4) -- {}",
+        verdict(compare_int == Ok((-1i64) as u64)),
+        verdict(compare_long == Ok(1)),
+        verdict(sum_long == Ok(7000000000)),
+        verdict(sum_int_wrap == Ok(min_int_expected)),
+        verdict(signum_neg == Ok((-1i64) as u64)),
+        verdict(signum_zero == Ok(0)),
+        verdict(bit_count == Ok(16)),
+        verdict(leading_zeros == Ok(63)),
+        verdict(trailing_zeros == Ok(31)),
+        verdict(highest_one == Ok(4294967296)),
+        verdict(lowest_one == Ok(4)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -1704,6 +1755,7 @@ pub fn run() -> bool {
     let log_ok = run_log();
     let math_ok = run_math();
     let mathops_ok = run_mathops();
+    let boxedbits_ok = run_boxedbits();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -1738,6 +1790,7 @@ pub fn run() -> bool {
         && log_ok
         && math_ok
         && mathops_ok
+        && boxedbits_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -1747,7 +1800,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1774,6 +1827,7 @@ pub fn run() -> bool {
         verdict(log_ok),
         verdict(math_ok),
         verdict(mathops_ok),
+        verdict(boxedbits_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),
