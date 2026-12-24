@@ -168,6 +168,7 @@ struct Object {
 pub struct Vm<'a> {
     data: &'a [u8],
     class_count: u32,
+    type_count: u32,
     field_count: u32,
     heap: Vec<Object>,
     statics: Vec<u64>,
@@ -188,6 +189,7 @@ impl<'a> Vm<'a> {
         Ok(Vm {
             data,
             class_count: info.class_defs_count,
+            type_count: info.type_ids_count,
             field_count: info.field_ids_count,
             heap: Vec::new(),
             statics: vec![0; info.field_ids_count as usize],
@@ -454,6 +456,17 @@ impl<'a> Vm<'a> {
             let def = dex::class_def(self.data, class_def).ok()?;
             if def.class_idx == type_idx {
                 return Some(class_def);
+            }
+        }
+        None
+    }
+
+    fn type_index_for_descriptor(&self, descriptor: &[u8]) -> Option<u32> {
+        for index in 0..self.type_count {
+            if let Ok(candidate) = dex::type_descriptor(self.data, index) {
+                if candidate == descriptor {
+                    return Some(index);
+                }
             }
         }
         None
@@ -895,6 +908,8 @@ impl<'a> Vm<'a> {
                                 regs[a] = self.allocate(class_def);
                             } else if descriptor == b"Ljava/lang/StringBuilder;" {
                                 regs[a] = self.allocate_string_builder();
+                            } else if descriptor == b"Ljava/lang/String;" {
+                                regs[a] = self.allocate_owned_string(Vec::new());
                             } else if descriptor == b"Ljava/lang/Integer;"
                                 || descriptor == b"Ljava/lang/Long;"
                                 || descriptor == b"Ljava/lang/Boolean;"
@@ -1853,6 +1868,256 @@ impl<'a> Vm<'a> {
         None
     }
 
+    fn array_descriptor(&self, handle: u64) -> Result<&[u8], DalvikError> {
+        let array_type = self
+            .object(handle)?
+            .array_type
+            .ok_or(DalvikError::NotAnArray)?;
+        dex::type_descriptor(self.data, array_type).map_err(|_| DalvikError::BadDex)
+    }
+
+    fn char_array_units(&self, handle: u64) -> Result<Vec<u16>, DalvikError> {
+        if self.array_descriptor(handle)? != b"[C" {
+            return Err(DalvikError::BadArguments);
+        }
+        let array = self.array(handle)?;
+        Ok(array.iter().map(|value| *value as u16).collect())
+    }
+
+    fn byte_array_bytes(&self, handle: u64) -> Result<Vec<u8>, DalvikError> {
+        if self.array_descriptor(handle)? != b"[B" {
+            return Err(DalvikError::BadArguments);
+        }
+        let array = self.array(handle)?;
+        Ok(array.iter().map(|value| *value as u8).collect())
+    }
+
+    /// Synthetic java.lang.String constructors and byte/char conversions:
+    /// `<init>()`, `<init>(String)`, `<init>(char[])`, `<init>(byte[])`,
+    /// `getBytes()`, `toCharArray()`, `compareTo(String)` and
+    /// `String.valueOf(char[])`. This dispatcher stays small and calls
+    /// separate `#[inline(never)]` helpers so the unoptimized kernel build
+    /// does not grow the stack of `invoke_external` callers.
+    #[inline(never)]
+    fn invoke_string_bytes(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor != b"Ljava/lang/String;" {
+            return None;
+        }
+        if static_call {
+            if method_name == b"valueOf" && params.len() == 1 && args.len() == 1 {
+                return self.invoke_string_value_of_chars(params, args);
+            }
+            return None;
+        }
+        if method_name == b"<init>" {
+            return self.invoke_string_init(receiver, params, args);
+        }
+        if params.is_empty() && args.is_empty() {
+            if method_name == b"getBytes" {
+                return match receiver {
+                    Some(handle) => self.invoke_string_get_bytes(handle),
+                    None => Some(Err(DalvikError::BadArguments)),
+                };
+            }
+            if method_name == b"toCharArray" {
+                return match receiver {
+                    Some(handle) => self.invoke_string_to_chars(handle),
+                    None => Some(Err(DalvikError::BadArguments)),
+                };
+            }
+        }
+        if method_name == b"compareTo" && params.len() == 1 && args.len() == 1 {
+            return match receiver {
+                Some(handle) => self.invoke_string_compare_to(handle, params, args),
+                None => Some(Err(DalvikError::BadArguments)),
+            };
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn invoke_string_init(
+        &mut self,
+        receiver: Option<u64>,
+        params: &[u32],
+        args: &[u64],
+    ) -> Option<Result<u64, DalvikError>> {
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        if params.is_empty() && args.is_empty() {
+            let object = match self.object_mut(handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            match object.owned_string.as_mut() {
+                Some(bytes) => bytes.clear(),
+                None => return Some(Err(DalvikError::BadArguments)),
+            }
+            return Some(Ok(0));
+        }
+        if params.len() != 1 || args.len() != 1 {
+            return None;
+        }
+        let param = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        let bytes = match param {
+            b"Ljava/lang/String;" => {
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                match self.string_bytes(args[0]) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                }
+            }
+            b"[C" => {
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let units = match self.char_array_units(args[0]) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
+                mutf8_from_units(&units)
+            }
+            b"[B" => {
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let raw = match self.byte_array_bytes(args[0]) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
+                let units = utf8_bytes_to_utf16_units(&raw);
+                mutf8_from_units(&units)
+            }
+            _ => return None,
+        };
+        let object = match self.object_mut(handle) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        match object.owned_string.as_mut() {
+            Some(slot) => *slot = bytes,
+            None => return Some(Err(DalvikError::BadArguments)),
+        }
+        Some(Ok(0))
+    }
+
+    #[inline(never)]
+    fn invoke_string_get_bytes(&mut self, handle: u64) -> Option<Result<u64, DalvikError>> {
+        let units = match self.string_bytes(handle) {
+            Some(bytes) => mutf8_utf16_units(bytes),
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let utf8 = utf16_units_to_utf8(&units);
+        let type_index = match self.type_index_for_descriptor(b"[B") {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadDex)),
+        };
+        let data: Vec<u64> = utf8
+            .iter()
+            .map(|byte| (*byte as i8 as i64) as u64)
+            .collect();
+        Some(Ok(self.allocate_array_with(data, type_index)))
+    }
+
+    #[inline(never)]
+    fn invoke_string_to_chars(&mut self, handle: u64) -> Option<Result<u64, DalvikError>> {
+        let units = match self.string_bytes(handle) {
+            Some(bytes) => mutf8_utf16_units(bytes),
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let type_index = match self.type_index_for_descriptor(b"[C") {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadDex)),
+        };
+        let data: Vec<u64> = units.iter().map(|unit| *unit as u64).collect();
+        Some(Ok(self.allocate_array_with(data, type_index)))
+    }
+
+    #[inline(never)]
+    fn invoke_string_compare_to(
+        &mut self,
+        handle: u64,
+        params: &[u32],
+        args: &[u64],
+    ) -> Option<Result<u64, DalvikError>> {
+        let param = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if param != b"Ljava/lang/String;" {
+            return None;
+        }
+        if args[0] == 0 {
+            return Some(Err(DalvikError::NullReference));
+        }
+        let other = match self.string_bytes(args[0]) {
+            Some(bytes) => bytes.to_vec(),
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let left = match self.string_bytes(handle) {
+            Some(bytes) => mutf8_utf16_units(bytes),
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let right = mutf8_utf16_units(&other);
+        let shortest = if left.len() < right.len() {
+            left.len()
+        } else {
+            right.len()
+        };
+        let mut index = 0usize;
+        let mut result: i32 = 0;
+        while index < shortest {
+            if left[index] != right[index] {
+                result = left[index] as i32 - right[index] as i32;
+                break;
+            }
+            index += 1;
+        }
+        if result == 0 {
+            result = left.len() as i32 - right.len() as i32;
+        }
+        Some(Ok(result as u32 as u64))
+    }
+
+    #[inline(never)]
+    fn invoke_string_value_of_chars(
+        &mut self,
+        params: &[u32],
+        args: &[u64],
+    ) -> Option<Result<u64, DalvikError>> {
+        let param = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if param != b"[C" {
+            return None;
+        }
+        if args[0] == 0 {
+            return Some(Err(DalvikError::NullReference));
+        }
+        let units = match self.char_array_units(args[0]) {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        let bytes = mutf8_from_units(&units);
+        Some(Ok(self.allocate_owned_string(bytes)))
+    }
+
     /// Returns the real text of a synthetic boxed wrapper handle.
     fn boxed_text(&self, handle: u64) -> Option<Vec<u8>> {
         let object = self.object(handle).ok()?;
@@ -2085,6 +2350,16 @@ impl<'a> Vm<'a> {
         args: &[u64],
         static_call: bool,
     ) -> Result<u64, DalvikError> {
+        if let Some(result) = self.invoke_string_bytes(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
         if let Some(result) = self.invoke_boxed_wrappers(
             class_descriptor,
             method_name,
@@ -2981,6 +3256,111 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
     }
+}
+
+/// Decodes UTF-8 bytes into UTF-16 code units, replacing malformed input
+/// with U+FFFD, as Java's UTF-8 decoder does.
+fn utf8_bytes_to_utf16_units(bytes: &[u8]) -> Vec<u16> {
+    let mut units = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let first = bytes[index];
+        if first < 0x80 {
+            units.push(first as u16);
+            index += 1;
+        } else if first & 0xE0 == 0xC0 && index + 1 < bytes.len() {
+            let second = bytes[index + 1];
+            let value = ((first & 0x1F) as u16) << 6 | (second & 0x3F) as u16;
+            if second & 0xC0 == 0x80 && value >= 0x80 {
+                units.push(value);
+                index += 2;
+            } else {
+                units.push(0xFFFD);
+                index += 1;
+            }
+        } else if first & 0xF0 == 0xE0 && index + 2 < bytes.len() {
+            let second = bytes[index + 1];
+            let third = bytes[index + 2];
+            let value = ((first & 0x0F) as u16) << 12
+                | ((second & 0x3F) as u16) << 6
+                | (third & 0x3F) as u16;
+            if second & 0xC0 == 0x80
+                && third & 0xC0 == 0x80
+                && value >= 0x800
+                && !(0xD800..=0xDFFF).contains(&value)
+            {
+                units.push(value);
+                index += 3;
+            } else {
+                units.push(0xFFFD);
+                index += 1;
+            }
+        } else if first & 0xF8 == 0xF0 && index + 3 < bytes.len() {
+            let second = bytes[index + 1];
+            let third = bytes[index + 2];
+            let fourth = bytes[index + 3];
+            let value = ((first & 0x07) as u32) << 18
+                | ((second & 0x3F) as u32) << 12
+                | ((third & 0x3F) as u32) << 6
+                | (fourth & 0x3F) as u32;
+            if second & 0xC0 == 0x80
+                && third & 0xC0 == 0x80
+                && fourth & 0xC0 == 0x80
+                && (0x10000..=0x10FFFF).contains(&value)
+            {
+                let adjusted = value - 0x10000;
+                units.push((0xD800 + (adjusted >> 10)) as u16);
+                units.push((0xDC00 + (adjusted & 0x3FF)) as u16);
+                index += 4;
+            } else {
+                units.push(0xFFFD);
+                index += 1;
+            }
+        } else {
+            units.push(0xFFFD);
+            index += 1;
+        }
+    }
+    units
+}
+
+/// Encodes UTF-16 code units as UTF-8 bytes, replacing an unpaired surrogate
+/// with `?`, as Java's UTF-8 encoder does.
+fn utf16_units_to_utf8(units: &[u16]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && index + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[index + 1])
+        {
+            let adjusted =
+                (((unit as u32) - 0xD800) << 10) | ((units[index + 1] as u32) - 0xDC00);
+            let value = adjusted + 0x10000;
+            out.push(0xF0 | (value >> 18) as u8);
+            out.push(0x80 | ((value >> 12) & 0x3F) as u8);
+            out.push(0x80 | ((value >> 6) & 0x3F) as u8);
+            out.push(0x80 | (value & 0x3F) as u8);
+            index += 2;
+        } else if (0xD800..=0xDFFF).contains(&unit) {
+            out.push(b'?');
+            index += 1;
+        } else if unit < 0x80 {
+            out.push(unit as u8);
+            index += 1;
+        } else if unit < 0x800 {
+            out.push(0xC0 | (unit >> 6) as u8);
+            out.push(0x80 | (unit & 0x3F) as u8);
+            index += 1;
+        } else {
+            out.push(0xE0 | (unit >> 12) as u8);
+            out.push(0x80 | ((unit >> 6) & 0x3F) as u8);
+            out.push(0x80 | (unit & 0x3F) as u8);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// Decodes MUTF-8 bytes into UTF-16 code units, one per encoded value.

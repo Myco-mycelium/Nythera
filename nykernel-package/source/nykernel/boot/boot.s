@@ -107,7 +107,11 @@ p2_table:
     .skip IDENTITY_PD_COUNT * 4096   # one page directory per 1GiB span
 .align 16
 stack_bottom:
-    .skip 65536   # 64KiB early boot stack -- generous for pre-Rust setup
+    # 256KiB boot stack. The unoptimized dev-profile kernel keeps large
+    # interpreter frames (Dalvik execute and its external bridge), and a
+    # deep DEX call chain in the throw test overflowed the old 64KiB stack
+    # into the page directory below it. 256KiB leaves real headroom.
+    .skip 262144
 stack_top:
 
 # Saved by the 32-bit entry so 64-bit code can pass them to Rust.

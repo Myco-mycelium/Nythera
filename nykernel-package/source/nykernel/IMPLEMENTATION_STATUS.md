@@ -10327,3 +10327,34 @@ and `String.valueOf(Integer.valueOf(42))` equals `"42"`. Other wrapper
 methods (`parse*` on boxed String overloads, `decode`, `toUnsignedString`,
 `Double`/`Float`/`Character` boxes), ART, JNI and the Android framework
 remain unsupported.
+
+### String constructor and byte/char conversion bridges (2026-12-23)
+
+`new-instance` now creates synthetic `java.lang.String` objects, and the
+bridge serves `<init>()` (empty), `<init>(String)`, `<init>(char[])` and
+`<init>(byte[])`. Bytes decode as UTF-8 with U+FFFD replacement for
+malformed input; chars encode as MUTF-8. `getBytes()` encodes UTF-16 code
+units to UTF-8 bytes (unpaired surrogates become `?`) in a real `byte[]`
+array. `toCharArray()` returns a real `char[]` array of UTF-16 code units.
+`String.valueOf(char[])` builds a string from a `char[]`, and
+`compareTo(String)` compares UTF-16 code units with the first differing
+unit difference or length difference. Wrong array types and null arguments
+are typed refusals.
+
+`userprog/classes_strbytes.dex` (built by `tools/make_strbytes_fixture.py`)
+proves on every boot: `new String().length()` == 0, `new
+String(char[]{'a','b','c'}).length()` == 3, `new String("abc")` equals
+`"abc"`, `new String("hi".getBytes())` equals `"hi"`, `new
+String(byte[]{'o','k'})` equals `"ok"`, `"abc".getBytes().length` == 3,
+`new String("xyz".toCharArray())` equals `"xyz"`, `String.valueOf(char[]
+{'a','b'})` equals `"ab"`, `"apple".compareTo("apples")` == -1,
+`"banana".compareTo("apple")` == 1, `"é".getBytes().length` == 2, and the
+UTF-8 byte round trip of `"é"` equals `"é"`. Other `String` constructors
+and methods, ART, JNI and the Android framework remain unsupported.
+
+The boot stack is now 256 KiB instead of 64 KiB (`boot/boot.s`). The
+unoptimized developer-profile build keeps large Dalvik interpreter frames.
+A deep DEX call chain in the throw proof used more than 64 KiB. The old
+stack then wrote below `stack_bottom` into the page directory, which made
+the next call fault. The larger stack keeps the proof and the rest of the
+boot self-tests above the mapped stack region.

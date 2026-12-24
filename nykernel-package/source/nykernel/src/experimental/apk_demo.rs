@@ -47,6 +47,7 @@ static BOOLEAN_DEX: &[u8] = include_bytes!("../../userprog/classes_boolean.dex")
 static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex");
 static LONGRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_longradix.dex");
 static BOXED_DEX: &[u8] = include_bytes!("../../userprog/classes_boxed.dex");
+static STRBYTES_DEX: &[u8] = include_bytes!("../../userprog/classes_strbytes.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -1138,6 +1139,58 @@ fn run_boxed() -> bool {
     ok
 }
 
+fn run_strbytes() -> bool {
+    let mut vm = match Vm::new(STRBYTES_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strbytes.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StrBytesFlow;";
+    let empty_ctor = vm.invoke_static(flow, b"emptyCtor", &[]);
+    let char_array_ctor = vm.invoke_static(flow, b"charArrayCtor", &[]);
+    let string_ctor = vm.invoke_static(flow, b"stringCtor", &[]);
+    let bytes_round_trip = vm.invoke_static(flow, b"bytesRoundTrip", &[]);
+    let bytes_ctor = vm.invoke_static(flow, b"bytesCtor", &[]);
+    let get_bytes_len = vm.invoke_static(flow, b"getBytesLen", &[]);
+    let char_array_text = vm.invoke_static(flow, b"charArrayText", &[]);
+    let value_of_chars = vm.invoke_static(flow, b"valueOfChars", &[]);
+    let compare_prefix = vm.invoke_static(flow, b"comparePrefix", &[]);
+    let compare_diff = vm.invoke_static(flow, b"compareDiff", &[]);
+    let utf8_len = vm.invoke_static(flow, b"utf8Len", &[]);
+    let utf8_round_trip = vm.invoke_static(flow, b"utf8RoundTrip", &[]);
+    let ok = empty_ctor == Ok(0)
+        && char_array_ctor == Ok(3)
+        && string_ctor == Ok(1)
+        && bytes_round_trip == Ok(1)
+        && bytes_ctor == Ok(1)
+        && get_bytes_len == Ok(3)
+        && char_array_text == Ok(1)
+        && value_of_chars == Ok(1)
+        && compare_prefix == Ok((-1i64 as u64))
+        && compare_diff == Ok(1)
+        && utf8_len == Ok(2)
+        && utf8_round_trip == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik String bytes -- empty ctor {} (expect 0), char[] ctor length {} (expect 3), String ctor equals {} (expect 1), byte[] round trip {} (expect 1), byte[] ctor {} (expect 1), getBytes length {} (expect 3), toCharArray round trip {} (expect 1), valueOf char[] {} (expect 1), compareTo prefix {} (expect -1), compareTo diff {} (expect 1), UTF-8 bytes length {} (expect 2), UTF-8 round trip {} (expect 1) -- {}",
+        verdict(empty_ctor == Ok(0)),
+        verdict(char_array_ctor == Ok(3)),
+        verdict(string_ctor == Ok(1)),
+        verdict(bytes_round_trip == Ok(1)),
+        verdict(bytes_ctor == Ok(1)),
+        verdict(get_bytes_len == Ok(3)),
+        verdict(char_array_text == Ok(1)),
+        verdict(value_of_chars == Ok(1)),
+        verdict(compare_prefix == Ok((-1i64 as u64))),
+        verdict(compare_diff == Ok(1)),
+        verdict(utf8_len == Ok(2)),
+        verdict(utf8_round_trip == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_boolean() -> bool {
     let mut vm = match Vm::new(BOOLEAN_DEX) {
         Ok(value) => value,
@@ -1598,6 +1651,7 @@ pub fn run() -> bool {
     let intradix_ok = run_intradix();
     let longradix_ok = run_longradix();
     let boxed_ok = run_boxed();
+    let strbytes_ok = run_strbytes();
     let boolean_ok = run_boolean();
     let log_ok = run_log();
     let math_ok = run_math();
@@ -1630,6 +1684,7 @@ pub fn run() -> bool {
         && intradix_ok
         && longradix_ok
         && boxed_ok
+        && strbytes_ok
         && boolean_ok
         && log_ok
         && math_ok
@@ -1642,7 +1697,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -1664,6 +1719,7 @@ pub fn run() -> bool {
         verdict(intradix_ok),
         verdict(longradix_ok),
         verdict(boxed_ok),
+        verdict(strbytes_ok),
         verdict(boolean_ok),
         verdict(log_ok),
         verdict(math_ok),
