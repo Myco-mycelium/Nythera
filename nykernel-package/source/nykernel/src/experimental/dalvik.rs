@@ -3978,6 +3978,39 @@ impl<'a> Vm<'a> {
                     buffer.clear();
                     return Ok(0);
                 }
+                (b"append", 3, 3) => {
+                    let first = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let second = dex::type_descriptor(self.data, params[1])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let third = dex::type_descriptor(self.data, params[2])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if first != b"[C" || second != b"I" || third != b"I" {
+                        return Err(DalvikError::BadArguments);
+                    }
+                    let bytes = if args[0] == 0 {
+                        b"null".to_vec()
+                    } else {
+                        let units = self.char_array_units(args[0])?;
+                        let offset = args[1] as u32 as i32;
+                        let count = args[2] as u32 as i32;
+                        if offset < 0
+                            || count < 0
+                            || offset as usize > units.len()
+                            || offset as usize + count as usize > units.len()
+                        {
+                            return Err(DalvikError::IndexOutOfBounds);
+                        }
+                        mutf8_from_units(&units[offset as usize..offset as usize + count as usize])
+                    };
+                    let object = self.object_mut(handle)?;
+                    object
+                        .builder_text
+                        .as_mut()
+                        .ok_or(DalvikError::BadArguments)?
+                        .extend_from_slice(&bytes);
+                    return Ok(handle);
+                }
                 (b"append", 1, 1) => {
                     let param = dex::type_descriptor(self.data, params[0])
                         .map_err(|_| DalvikError::BadDex)?;
@@ -3996,6 +4029,16 @@ impl<'a> Vm<'a> {
                             let mut decimal = Vec::new();
                             append_i64_decimal(&mut decimal, args[0] as i64);
                             decimal
+                        }
+                        b"F" => java_float_text(f32::from_bits(args[0] as u32)),
+                        b"D" => java_double_text(f64::from_bits(args[0])),
+                        b"[C" => {
+                            if args[0] == 0 {
+                                b"null".to_vec()
+                            } else {
+                                let units = self.char_array_units(args[0])?;
+                                mutf8_from_units(&units)
+                            }
                         }
                         b"Z" => {
                             if args[0] as u32 != 0 {

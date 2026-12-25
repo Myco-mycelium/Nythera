@@ -53,6 +53,7 @@ static FLOATCONST_DEX: &[u8] = include_bytes!("../../userprog/classes_floatconst
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
+static BUILDER4_DEX: &[u8] = include_bytes!("../../userprog/classes_builder4.dex");
 static LOG_DEX: &[u8] = include_bytes!("../../userprog/classes_log.dex");
 static BOOLEAN_DEX: &[u8] = include_bytes!("../../userprog/classes_boolean.dex");
 static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex");
@@ -973,6 +974,49 @@ fn run_builder3() -> bool {
         verdict(delete_noop == Ok(1)),
         verdict(delete_char_at == Ok(1)),
         verdict(delete_char_bounds == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_builder4() -> bool {
+    let mut vm = match Vm::new(BUILDER4_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_builder4.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/Builder4Flow;";
+    let append_float = vm.invoke_static(flow, b"appendFloat", &[]);
+    let append_double = vm.invoke_static(flow, b"appendDouble", &[]);
+    let append_float_specials = vm.invoke_static(flow, b"appendFloatSpecials", &[]);
+    let append_chars = vm.invoke_static(flow, b"appendChars", &[]);
+    let append_chars_null = vm.invoke_static(flow, b"appendCharsNull", &[]);
+    let append_chars_range = vm.invoke_static(flow, b"appendCharsRange", &[]);
+    let append_chars_range_null = vm.invoke_static(flow, b"appendCharsRangeNull", &[]);
+    let append_chars_range_bounds = vm.invoke_static(flow, b"appendCharsRangeBounds", &[]);
+    let append_chars_range_neg = vm.invoke_static(flow, b"appendCharsRangeNeg", &[]);
+    let ok = append_float == Ok(1)
+        && append_double == Ok(1)
+        && append_float_specials == Ok(1)
+        && append_chars == Ok(1)
+        && append_chars_null == Ok(1)
+        && append_chars_range == Ok(1)
+        && append_chars_range_null == Ok(1)
+        && append_chars_range_bounds == Ok(1)
+        && append_chars_range_neg == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik StringBuilder text overloads -- append float {}, double {}, float specials {}, chars {}, chars null {}, chars range {}, range null {}, range bounds catch {}, range negative catch {} -- {}",
+        verdict(append_float == Ok(1)),
+        verdict(append_double == Ok(1)),
+        verdict(append_float_specials == Ok(1)),
+        verdict(append_chars == Ok(1)),
+        verdict(append_chars_null == Ok(1)),
+        verdict(append_chars_range == Ok(1)),
+        verdict(append_chars_range_null == Ok(1)),
+        verdict(append_chars_range_bounds == Ok(1)),
+        verdict(append_chars_range_neg == Ok(1)),
         verdict(ok)
     );
     ok
@@ -2307,6 +2351,7 @@ pub fn run() -> bool {
     let builder_ok = run_builder();
     let builder2_ok = run_builder2();
     let builder3_ok = run_builder3();
+    let builder4_ok = run_builder4();
     let integer_ok = run_integer();
     let long_ok = run_long();
     let intradix_ok = run_intradix();
@@ -2351,6 +2396,7 @@ pub fn run() -> bool {
         && builder_ok
         && builder2_ok
         && builder3_ok
+        && builder4_ok
         && integer_ok
         && long_ok
         && intradix_ok
@@ -2380,7 +2426,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2397,6 +2443,7 @@ pub fn run() -> bool {
         verdict(builder_ok),
         verdict(builder2_ok),
         verdict(builder3_ok),
+        verdict(builder4_ok),
         verdict(integer_ok),
         verdict(long_ok),
         verdict(intradix_ok),

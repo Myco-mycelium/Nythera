@@ -10573,3 +10573,17 @@ catchable `NumberFormatException`.
 proves on every boot: fourteen constant field reads across the four
 classes, eleven float and double parses (plain, suffix, trim, NaN,
 infinity, exponent, boxed value and two refusals).
+
+### StringBuilder float, double and char[] append (2026-12-25)
+
+`StringBuilder.append(float)` and `append(double)` use the same Java plain
+and scientific text rules as `Float.toString`/`Double.toString`.
+`append(char[])` and `append(char[], int, int)` copy UTF-16 code units from
+a real char array through MUTF-8; a null array appends `"null"`, and an
+out-of-range offset or count raises the catchable
+`IndexOutOfBoundsException`.
+
+`userprog/classes_builder4.dex` (built by `tools/make_builder4_fixture.py`)
+proves on every boot: float and double chains, NaN and Infinity text,
+char array append, null append, range append, range with null, and two
+bounds refusals.
