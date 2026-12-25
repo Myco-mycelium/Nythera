@@ -20,9 +20,10 @@
 #                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
 #                 requires each shell request line plus QEMU exit. It also
 #                 opens the live shell's file console (F2), types the
-#                 status commands, punctuation, history, cursor-edit and a
-#                 no-pause key-burst check, and a save/read/list/delete sequence
-#                 for notes.txt
+#                 status commands, punctuation, history, cursor-edit and
+#                 no-pause key bursts (one over the 96-character input cap,
+#                 two lines back to back), and a save/read/list/delete
+#                 sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
 #                 compares the Notes panel pixels against a baseline to prove
@@ -1374,6 +1375,36 @@ memfs_console_check() {
         wait_serial "memfs: deleted burst.txt" || failure="the key burst cleanup did not delete burst.txt"
     fi
     if [[ -z "$failure" ]]; then
+        # Past the 96-character input cap: a 143-key line followed by a second
+        # line, with Enter after each and no pause between them (more than
+        # two 64-byte scancode waves in all). The input must stop at 96
+        # characters -- leaving 83 characters of text after "save cap.txt "
+        # -- with no lost or reordered letters, and the second line must start
+        # clean with no leftover from the first.
+        send_console_burst "save cap.txt abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+        send_console_burst "save cap2.txt second"
+        wait_serial "memfs: saved cap.txt (83 bytes)" || failure="the capped burst did not stop the line at 96 characters (83 bytes of text)"
+    fi
+    if [[ -z "$failure" ]]; then
+        wait_serial "memfs: saved cap2.txt (6 bytes)" || failure="the second back-to-back line did not save cap2.txt (6 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read cap.txt"
+        wait_serial "memfs: read cap.txt (83 bytes): abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcde" || failure="the capped burst text was corrupted or not cut at 96 characters"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read cap2.txt"
+        wait_serial "memfs: read cap2.txt (6 bytes): second" || failure="the second back-to-back line did not store its text"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete cap.txt"
+        wait_serial "memfs: deleted cap.txt" || failure="the capped burst cleanup did not delete cap.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete cap2.txt"
+        wait_serial "memfs: deleted cap2.txt" || failure="the capped burst cleanup did not delete cap2.txt"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1536,7 +1567,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
