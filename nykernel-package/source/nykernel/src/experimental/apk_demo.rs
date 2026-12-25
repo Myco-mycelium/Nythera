@@ -61,6 +61,7 @@ static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex
 static LONGRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_longradix.dex");
 static BOXED_DEX: &[u8] = include_bytes!("../../userprog/classes_boxed.dex");
 static STRBYTES_DEX: &[u8] = include_bytes!("../../userprog/classes_strbytes.dex");
+static STRBYTES2_DEX: &[u8] = include_bytes!("../../userprog/classes_strbytes2.dex");
 
 const EOCD_OFF: usize = 970;
 // AndroidManifest.xml: local header 0, data 49..265.
@@ -1247,6 +1248,37 @@ fn run_strbytes() -> bool {
     ok
 }
 
+fn run_strbytes2() -> bool {
+    let mut vm = match Vm::new(STRBYTES2_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strbytes2.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StrBytes2Flow;";
+    let ctor_range = vm.invoke_static(flow, b"ctorRange", &[]);
+    let ctor_range_utf8 = vm.invoke_static(flow, b"ctorRangeUtf8", &[]);
+    let ctor_range_null = vm.invoke_static(flow, b"ctorRangeNull", &[]);
+    let ctor_range_bounds = vm.invoke_static(flow, b"ctorRangeBounds", &[]);
+    let ctor_range_negative = vm.invoke_static(flow, b"ctorRangeNegative", &[]);
+    let ok = ctor_range == Ok(1)
+        && ctor_range_utf8 == Ok(1)
+        && ctor_range_null == Ok(1)
+        && ctor_range_bounds == Ok(1)
+        && ctor_range_negative == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik String byte ranges -- ctorRange {}, ctorRangeUtf8 {}, ctorRangeNull catch {}, ctorRangeBounds catch {}, ctorRangeNegative catch {} -- {}",
+        verdict(ctor_range == Ok(1)),
+        verdict(ctor_range_utf8 == Ok(1)),
+        verdict(ctor_range_null == Ok(1)),
+        verdict(ctor_range_bounds == Ok(1)),
+        verdict(ctor_range_negative == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_boolean() -> bool {
     let mut vm = match Vm::new(BOOLEAN_DEX) {
         Ok(value) => value,
@@ -2412,6 +2444,7 @@ pub fn run() -> bool {
     let mathexact_ok = run_mathextact();
     let strregion_ok = run_strregion();
     let strchars_ok = run_strchars();
+    let strbytes2_ok = run_strbytes2();
     let boxedfloat_ok = run_boxedfloat();
     let floatconst_ok = run_floatconst();
     let system_ok = run_system();
@@ -2458,6 +2491,7 @@ pub fn run() -> bool {
         && mathexact_ok
         && strregion_ok
         && strchars_ok
+        && strbytes2_ok
         && boxedfloat_ok
         && floatconst_ok
         && system_ok
@@ -2469,7 +2503,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2506,6 +2540,7 @@ pub fn run() -> bool {
         verdict(mathexact_ok),
         verdict(strregion_ok),
         verdict(strchars_ok),
+        verdict(strbytes2_ok),
         verdict(boxedfloat_ok),
         verdict(floatconst_ok),
         verdict(system_ok),

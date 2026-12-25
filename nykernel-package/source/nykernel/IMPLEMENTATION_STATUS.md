@@ -10599,3 +10599,14 @@ raises the catchable `StringIndexOutOfBoundsException`.
 `userprog/classes_strchars.dex` (built by `tools/make_strchars_fixture.py`)
 proves on every boot: four valid range factories or constructor calls, a null
 array refusal, and three bounds refusals.
+
+### String byte-array range constructor (2026-12-25)
+
+The `String(byte[], int, int)` constructor now decodes the selected UTF-8 range
+through UTF-16 units and MUTF-8. A null array raises the catchable
+`NullPointerException`; an out-of-range offset or count raises the catchable
+`StringIndexOutOfBoundsException`.
+
+`userprog/classes_strbytes2.dex` (built by `tools/make_strbytes2_fixture.py`)
+proves on every boot: an ASCII range, a UTF-8 multibyte range, a null array
+refusal, and two bounds refusals.

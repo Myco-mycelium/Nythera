@@ -2004,26 +2004,57 @@ impl<'a> Vm<'a> {
                 Ok(value) => value,
                 Err(_) => return Some(Err(DalvikError::BadDex)),
             };
-            if array != b"[C" || offset_type != b"I" || count_type != b"I" {
+            if (array != b"[C" && array != b"[B")
+                || offset_type != b"I"
+                || count_type != b"I"
+            {
                 return None;
             }
             if args[0] == 0 {
                 return Some(Err(DalvikError::NullReference));
             }
-            let units = match self.char_array_units(args[0]) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
+            let char_units = if array == b"[C" {
+                match self.char_array_units(args[0]) {
+                    Ok(value) => Some(value),
+                    Err(error) => return Some(Err(error)),
+                }
+            } else {
+                None
+            };
+            let byte_units = if array == b"[B" {
+                match self.byte_array_bytes(args[0]) {
+                    Ok(value) => Some(value),
+                    Err(error) => return Some(Err(error)),
+                }
+            } else {
+                None
+            };
+            let total = match (&char_units, &byte_units) {
+                (Some(units), _) => units.len(),
+                (_, Some(bytes)) => bytes.len(),
+                _ => return Some(Err(DalvikError::BadArguments)),
             };
             let offset = args[1] as u32 as i32;
             let count = args[2] as u32 as i32;
             if offset < 0
                 || count < 0
-                || offset as usize > units.len()
-                || count as usize > units.len() - offset as usize
+                || offset as usize > total
+                || count as usize > total - offset as usize
             {
                 return Some(Err(DalvikError::StringIndexOutOfBounds));
             }
-            let bytes = mutf8_from_units(&units[offset as usize..offset as usize + count as usize]);
+            let bytes = match (&char_units, &byte_units) {
+                (Some(units), _) => {
+                    mutf8_from_units(&units[offset as usize..offset as usize + count as usize])
+                }
+                (_, Some(raw)) => {
+                    let units = utf8_bytes_to_utf16_units(
+                        &raw[offset as usize..offset as usize + count as usize],
+                    );
+                    mutf8_from_units(&units)
+                }
+                _ => return Some(Err(DalvikError::BadArguments)),
+            };
             let object = match self.object_mut(handle) {
                 Ok(value) => value,
                 Err(error) => return Some(Err(error)),
