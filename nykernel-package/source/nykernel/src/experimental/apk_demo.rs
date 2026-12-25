@@ -47,6 +47,7 @@ static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
 static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.dex");
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
 static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
+static STRREGION_DEX: &[u8] = include_bytes!("../../userprog/classes_strregion.dex");
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
@@ -1771,6 +1772,58 @@ fn run_mathextact() -> bool {
     ok
 }
 
+fn run_strregion() -> bool {
+    let mut vm = match Vm::new(STRREGION_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strregion.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StrRegionFlow;";
+    let starts_offset_true = vm.invoke_static(flow, b"startsOffsetTrue", &[]);
+    let starts_offset_false = vm.invoke_static(flow, b"startsOffsetFalse", &[]);
+    let starts_neg_offset = vm.invoke_static(flow, b"startsNegOffset", &[]);
+    let starts_past_end = vm.invoke_static(flow, b"startsPastEnd", &[]);
+    let region_true = vm.invoke_static(flow, b"regionTrue", &[]);
+    let region_false = vm.invoke_static(flow, b"regionFalse", &[]);
+    let region_ignore_true = vm.invoke_static(flow, b"regionIgnoreTrue", &[]);
+    let region_ignore_false = vm.invoke_static(flow, b"regionIgnoreFalse", &[]);
+    let region_bounds = vm.invoke_static(flow, b"regionBounds", &[]);
+    let equals_ignore_true = vm.invoke_static(flow, b"equalsIgnoreTrue", &[]);
+    let equals_ignore_false = vm.invoke_static(flow, b"equalsIgnoreFalse", &[]);
+    let equals_ignore_null = vm.invoke_static(flow, b"equalsIgnoreNull", &[]);
+    let ok = starts_offset_true == Ok(1)
+        && starts_offset_false == Ok(0)
+        && starts_neg_offset == Ok(0)
+        && starts_past_end == Ok(0)
+        && region_true == Ok(1)
+        && region_false == Ok(0)
+        && region_ignore_true == Ok(1)
+        && region_ignore_false == Ok(0)
+        && region_bounds == Ok(0)
+        && equals_ignore_true == Ok(1)
+        && equals_ignore_false == Ok(0)
+        && equals_ignore_null == Ok(0);
+    serial_println!(
+        "  experimental apk-demo: Dalvik String region -- startsOffsetTrue {}, startsOffsetFalse {}, startsNegOffset {}, startsPastEnd {}, regionTrue {}, regionFalse {}, regionIgnoreTrue {}, regionIgnoreFalse {}, regionBounds {}, equalsIgnoreTrue {}, equalsIgnoreFalse {}, equalsIgnoreNull {} -- {}",
+        verdict(starts_offset_true == Ok(1)),
+        verdict(starts_offset_false == Ok(0)),
+        verdict(starts_neg_offset == Ok(0)),
+        verdict(starts_past_end == Ok(0)),
+        verdict(region_true == Ok(1)),
+        verdict(region_false == Ok(0)),
+        verdict(region_ignore_true == Ok(1)),
+        verdict(region_ignore_false == Ok(0)),
+        verdict(region_bounds == Ok(0)),
+        verdict(equals_ignore_true == Ok(1)),
+        verdict(equals_ignore_false == Ok(0)),
+        verdict(equals_ignore_null == Ok(0)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -2105,6 +2158,7 @@ pub fn run() -> bool {
     let mathround_ok = run_mathround();
     let floatbits_ok = run_floatbits();
     let mathexact_ok = run_mathextact();
+    let strregion_ok = run_strregion();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -2146,6 +2200,7 @@ pub fn run() -> bool {
         && mathround_ok
         && floatbits_ok
         && mathexact_ok
+        && strregion_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -2155,7 +2210,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2189,6 +2244,7 @@ pub fn run() -> bool {
         verdict(mathround_ok),
         verdict(floatbits_ok),
         verdict(mathexact_ok),
+        verdict(strregion_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),

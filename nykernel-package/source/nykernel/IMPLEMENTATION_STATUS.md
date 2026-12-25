@@ -10523,3 +10523,18 @@ proves on every boot: exact int add/subtract/multiply/negate/increment/
 decrement/abs, exact long add/subtract/multiply/negate/increment/decrement/
 abs, `toIntExact`, and four overflow refusals (int add, long multiply, long
 to int, and `absExact(int)` of `Integer.MIN_VALUE`).
+
+### String offset, region and case-insensitive methods (2026-12-25)
+
+`java.lang.String` now serves `startsWith(String,int)`, both
+`regionMatches` overloads (`(int,String,int,int)` and
+`(boolean,int,String,int,int)`) and `equalsIgnoreCase(String)` over
+UTF-16 code units. Case folding maps ASCII `A`-`Z` to `a`-`z`; all other
+code units compare exactly. The 5-argument `regionMatches` call uses the
+DEX `invoke-virtual/range` (3rc) form so six register words fit.
+
+`userprog/classes_strregion.dex` (built by `tools/make_strregion_fixture.py`)
+proves on every boot: positive, false, negative and past-end
+`startsWith` offsets, matching and non-matching `regionMatches`,
+case-insensitive `regionMatches` match and mismatch, an out-of-bounds
+region length, and `equalsIgnoreCase` match, mismatch and `null` argument.

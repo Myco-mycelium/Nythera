@@ -2123,6 +2123,146 @@ impl<'a> Vm<'a> {
         Some(Ok(self.allocate_owned_string(bytes)))
     }
 
+    /// String offset and region methods over real MUTF-8 text:
+    /// `startsWith(String, int)`, `regionMatches(int, String, int, int)`,
+    /// `regionMatches(boolean, int, String, int, int)` and
+    /// `equalsIgnoreCase(String)`. Case folding matches ASCII letters; other
+    /// code units compare exactly.
+    #[inline(never)]
+    fn invoke_string_region(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if static_call || class_descriptor != b"Ljava/lang/String;" {
+            return None;
+        }
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        match (method_name, params.len(), args.len()) {
+            (b"equalsIgnoreCase", 1, 1) => {
+                let other = match self.string_bytes(args[0]) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Ok(0)),
+                };
+                let text = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let left = mutf8_utf16_units(&text);
+                let right = mutf8_utf16_units(&other);
+                if left.len() != right.len() {
+                    return Some(Ok(0));
+                }
+                let same = left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(first, second)| fold_unit(*first) == fold_unit(*second));
+                Some(Ok(u64::from(same)))
+            }
+            (b"startsWith", 2, 2) => {
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let prefix_bytes = match self.string_bytes(args[0]) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let text_bytes = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let offset = args[1] as u32 as i32;
+                let units = mutf8_utf16_units(&text_bytes);
+                let prefix = mutf8_utf16_units(&prefix_bytes);
+                if offset < 0 {
+                    return Some(Ok(0));
+                }
+                let start = offset as usize;
+                if start > units.len() || units.len() - start < prefix.len() {
+                    return Some(Ok(0));
+                }
+                let match_prefix = units[start..start + prefix.len()] == prefix[..];
+                Some(Ok(u64::from(match_prefix)))
+            }
+            (b"regionMatches", 4, 4) | (b"regionMatches", 5, 5) => {
+                let (ignore_case, base) = if params.len() == 5 {
+                    let flag = match dex::type_descriptor(self.data, params[0]) {
+                        Ok(b"Z") => args[0] != 0,
+                        Ok(_) => return None,
+                        Err(_) => return Some(Err(DalvikError::BadDex)),
+                    };
+                    let other_type = match dex::type_descriptor(self.data, params[2]) {
+                        Ok(value) => value,
+                        Err(_) => return Some(Err(DalvikError::BadDex)),
+                    };
+                    if other_type != b"Ljava/lang/String;" {
+                        return None;
+                    }
+                    (flag, 1usize)
+                } else {
+                    let other_type = match dex::type_descriptor(self.data, params[1]) {
+                        Ok(value) => value,
+                        Err(_) => return Some(Err(DalvikError::BadDex)),
+                    };
+                    if other_type != b"Ljava/lang/String;" {
+                        return None;
+                    }
+                    (false, 0usize)
+                };
+                let other_handle = args[base + 1];
+                if other_handle == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let other_bytes = match self.string_bytes(other_handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let text_bytes = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let toffset = args[base] as u32 as i32;
+                let ooffset = args[base + 2] as u32 as i32;
+                let length = args[base + 3] as u32 as i32;
+                let units = mutf8_utf16_units(&text_bytes);
+                let other = mutf8_utf16_units(&other_bytes);
+                if toffset < 0 || ooffset < 0 {
+                    return Some(Ok(0));
+                }
+                let to = toffset as i64;
+                let oo = ooffset as i64;
+                let len = length as i64;
+                if to > units.len() as i64 - len || oo > other.len() as i64 - len {
+                    return Some(Ok(0));
+                }
+                if len <= 0 {
+                    return Some(Ok(1));
+                }
+                let start_this = to as usize;
+                let start_other = oo as usize;
+                let count = len as usize;
+                let same = (0..count).all(|index| {
+                    let first = units[start_this + index];
+                    let second = other[start_other + index];
+                    if ignore_case {
+                        fold_unit(first) == fold_unit(second)
+                    } else {
+                        first == second
+                    }
+                });
+                Some(Ok(u64::from(same)))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the real text of a synthetic boxed wrapper handle.
     fn boxed_text(&self, handle: u64) -> Option<Vec<u8>> {
         let object = self.object(handle).ok()?;
@@ -3086,6 +3226,16 @@ impl<'a> Vm<'a> {
         ) {
             return result;
         }
+        if let Some(result) = self.invoke_string_region(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
         if let Some(result) = self.invoke_boxed_wrappers(
             class_descriptor,
             method_name,
@@ -3952,6 +4102,15 @@ impl<'a> Vm<'a> {
             }
         }
         Err(DalvikError::ExternalCall(method_idx))
+    }
+}
+
+/// ASCII case fold for String case-insensitive comparisons.
+fn fold_unit(unit: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+        unit + 32
+    } else {
+        unit
     }
 }
 
