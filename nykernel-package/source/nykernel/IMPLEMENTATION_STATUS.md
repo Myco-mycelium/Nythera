@@ -10538,3 +10538,22 @@ proves on every boot: positive, false, negative and past-end
 `startsWith` offsets, matching and non-matching `regionMatches`,
 case-insensitive `regionMatches` match and mismatch, an out-of-bounds
 region length, and `equalsIgnoreCase` match, mismatch and `null` argument.
+
+### Boxed Float and Double wrappers (2026-12-25)
+
+`java.lang.Float` and `java.lang.Double` now serve `valueOf`, their numeric
+constructors, `floatValue`/`doubleValue`/`intValue`/`longValue`,
+`isNaN`/`isInfinite`, `equals` (canonical NaN, signed zero distinct),
+`hashCode`, `compareTo`, instance `toString` and static `toString`.
+`new-instance` allocates real Float and Double box handles, both boxes are
+assignable to `Number`, and `String.valueOf(Object)` and
+`StringBuilder.append(Object)` render them. Text uses the shortest
+round-trip decimal from core formatting, shaped with Java's plain and
+scientific rules (`0.0`, `-0.0`, `NaN`, `Infinity`, `1.0E7`, `1.0E-4`).
+
+`userprog/classes_boxedfloat.dex` (built by `tools/make_boxedfloat_fixture.py`)
+proves on every boot: float round trip, float and double text cases
+(including zero, negative zero, scientific, NaN and infinity), a Float
+constructor cast to `Number`, NaN box equality, zero vs negative-zero
+inequality, float and double hashes, compareTo, intValue truncation, and
+double round trip, hash, intValue and constructor.

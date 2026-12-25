@@ -48,6 +48,7 @@ static STRSEARCH_DEX: &[u8] = include_bytes!("../../userprog/classes_strsearch.d
 static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex");
 static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
 static STRREGION_DEX: &[u8] = include_bytes!("../../userprog/classes_strregion.dex");
+static BOXEDFLOAT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedfloat.dex");
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
@@ -1824,6 +1825,79 @@ fn run_strregion() -> bool {
     ok
 }
 
+fn run_boxedfloat() -> bool {
+    let mut vm = match Vm::new(BOXEDFLOAT_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_boxedfloat.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/BoxedFloatFlow;";
+    let float_round_trip = vm.invoke_static(flow, b"floatRoundTrip", &[]);
+    let float_text = vm.invoke_static(flow, b"floatText", &[]);
+    let float_text_zero = vm.invoke_static(flow, b"floatTextZero", &[]);
+    let float_text_neg_zero = vm.invoke_static(flow, b"floatTextNegZero", &[]);
+    let float_text_sci = vm.invoke_static(flow, b"floatTextSci", &[]);
+    let double_text_plain = vm.invoke_static(flow, b"doubleTextPlain", &[]);
+    let double_text_small = vm.invoke_static(flow, b"doubleTextSmall", &[]);
+    let double_text_nan = vm.invoke_static(flow, b"doubleTextNaN", &[]);
+    let double_text_inf = vm.invoke_static(flow, b"doubleTextInf", &[]);
+    let float_ctor_number = vm.invoke_static(flow, b"floatCtorNumber", &[]);
+    let float_nan_equals = vm.invoke_static(flow, b"floatNanEquals", &[]);
+    let float_zero_not_equals = vm.invoke_static(flow, b"floatZeroNotEquals", &[]);
+    let float_hash = vm.invoke_static(flow, b"floatHash", &[]);
+    let float_compare = vm.invoke_static(flow, b"floatCompare", &[]);
+    let float_int_value = vm.invoke_static(flow, b"floatIntValue", &[]);
+    let double_round_trip = vm.invoke_static(flow, b"doubleRoundTrip", &[]);
+    let double_hash = vm.invoke_static(flow, b"doubleHash", &[]);
+    let double_int_value = vm.invoke_static(flow, b"doubleIntValue", &[]);
+    let double_ctor = vm.invoke_static(flow, b"doubleCtor", &[]);
+    let ok = float_round_trip == Ok(0x3FC00000)
+        && float_text == Ok(1)
+        && float_text_zero == Ok(1)
+        && float_text_neg_zero == Ok(1)
+        && float_text_sci == Ok(1)
+        && double_text_plain == Ok(1)
+        && double_text_small == Ok(1)
+        && double_text_nan == Ok(1)
+        && double_text_inf == Ok(1)
+        && float_ctor_number == Ok(0x40200000)
+        && float_nan_equals == Ok(1)
+        && float_zero_not_equals == Ok(0)
+        && float_hash == Ok(0x3FC00000)
+        && float_compare == Ok((-1i64) as u64)
+        && float_int_value == Ok((-2i64) as u64)
+        && double_round_trip == Ok(0x4004000000000000)
+        && double_hash == Ok(0x40040000)
+        && double_int_value == Ok(123)
+        && double_ctor == Ok(0x4004000000000000);
+    serial_println!(
+        "  experimental apk-demo: Dalvik boxed Float/Double -- floatRoundTrip {}, floatText {}, floatTextZero {}, floatTextNegZero {}, floatTextSci {}, doubleTextPlain {}, doubleTextSmall {}, doubleTextNaN {}, doubleTextInf {}, floatCtorNumber {}, floatNanEquals {}, floatZeroNotEquals {}, floatHash {}, floatCompare {}, floatIntValue {}, doubleRoundTrip {}, doubleHash {}, doubleIntValue {}, doubleCtor {} -- {}",
+        verdict(float_round_trip == Ok(0x3FC00000)),
+        verdict(float_text == Ok(1)),
+        verdict(float_text_zero == Ok(1)),
+        verdict(float_text_neg_zero == Ok(1)),
+        verdict(float_text_sci == Ok(1)),
+        verdict(double_text_plain == Ok(1)),
+        verdict(double_text_small == Ok(1)),
+        verdict(double_text_nan == Ok(1)),
+        verdict(double_text_inf == Ok(1)),
+        verdict(float_ctor_number == Ok(0x40200000)),
+        verdict(float_nan_equals == Ok(1)),
+        verdict(float_zero_not_equals == Ok(0)),
+        verdict(float_hash == Ok(0x3FC00000)),
+        verdict(float_compare == Ok((-1i64) as u64)),
+        verdict(float_int_value == Ok((-2i64) as u64)),
+        verdict(double_round_trip == Ok(0x4004000000000000)),
+        verdict(double_hash == Ok(0x40040000)),
+        verdict(double_int_value == Ok(123)),
+        verdict(double_ctor == Ok(0x4004000000000000)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -2159,6 +2233,7 @@ pub fn run() -> bool {
     let floatbits_ok = run_floatbits();
     let mathexact_ok = run_mathextact();
     let strregion_ok = run_strregion();
+    let boxedfloat_ok = run_boxedfloat();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -2201,6 +2276,7 @@ pub fn run() -> bool {
         && floatbits_ok
         && mathexact_ok
         && strregion_ok
+        && boxedfloat_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -2210,7 +2286,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik boxed Float/Double {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2245,6 +2321,7 @@ pub fn run() -> bool {
         verdict(floatbits_ok),
         verdict(mathexact_ok),
         verdict(strregion_ok),
+        verdict(boxedfloat_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),

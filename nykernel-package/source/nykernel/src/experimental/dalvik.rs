@@ -60,6 +60,7 @@
 //! return errors or do not exist here; no app is claimed to run on this core
 //! alone.
 
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -918,13 +919,19 @@ impl<'a> Vm<'a> {
                             } else if descriptor == b"Ljava/lang/Integer;"
                                 || descriptor == b"Ljava/lang/Long;"
                                 || descriptor == b"Ljava/lang/Boolean;"
+                                || descriptor == b"Ljava/lang/Float;"
+                                || descriptor == b"Ljava/lang/Double;"
                             {
                                 let boxed: &'static [u8] = if descriptor == b"Ljava/lang/Integer;" {
                                     b"Ljava/lang/Integer;"
                                 } else if descriptor == b"Ljava/lang/Long;" {
                                     b"Ljava/lang/Long;"
-                                } else {
+                                } else if descriptor == b"Ljava/lang/Boolean;" {
                                     b"Ljava/lang/Boolean;"
+                                } else if descriptor == b"Ljava/lang/Float;" {
+                                    b"Ljava/lang/Float;"
+                                } else {
+                                    b"Ljava/lang/Double;"
                                 };
                                 regs[a] = self.allocate_boxed(boxed, 0);
                             } else {
@@ -1406,7 +1413,10 @@ impl<'a> Vm<'a> {
             {
                 return Ok(true);
             }
-            if (descriptor == b"Ljava/lang/Integer;" || descriptor == b"Ljava/lang/Long;")
+            if (descriptor == b"Ljava/lang/Integer;"
+                || descriptor == b"Ljava/lang/Long;"
+                || descriptor == b"Ljava/lang/Float;"
+                || descriptor == b"Ljava/lang/Double;")
                 && target == b"Ljava/lang/Number;"
             {
                 return Ok(true);
@@ -2275,6 +2285,10 @@ impl<'a> Vm<'a> {
             append_i64_decimal(&mut text, value as i64);
         } else if descriptor == b"Ljava/lang/Boolean;" {
             text.extend_from_slice(if value != 0 { b"true" } else { b"false" });
+        } else if descriptor == b"Ljava/lang/Float;" {
+            text.extend_from_slice(&java_float_text(f32::from_bits(value as u32)));
+        } else if descriptor == b"Ljava/lang/Double;" {
+            text.extend_from_slice(&java_double_text(f64::from_bits(value)));
         } else {
             return None;
         }
@@ -2476,6 +2490,247 @@ impl<'a> Vm<'a> {
                 } else {
                     1
                 }
+            };
+            return Some(Ok(order as u32 as u64));
+        }
+        None
+    }
+
+    /// Boxed java.lang.Float and Double wrappers: valueOf, numeric and text
+    /// constructors, Number conversions, NaN/infinite tests, equals,
+    /// hashCode, compareTo, toString and static toString. Kept out of
+    /// `invoke_external` so the unoptimized kernel build does not add these
+    /// locals to that stack frame.
+    #[inline(never)]
+    fn invoke_boxed_float(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        let float = class_descriptor == b"Ljava/lang/Float;";
+        let double = class_descriptor == b"Ljava/lang/Double;";
+        if !float && !double {
+            return None;
+        }
+        let expected: &[u8] = if float { b"F" } else { b"D" };
+        if static_call {
+            if params.len() != 1 || args.len() != 1 {
+                return None;
+            }
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != expected {
+                return None;
+            }
+            if method_name == b"valueOf" {
+                let stored = if float { args[0] as u32 as u64 } else { args[0] };
+                let boxed: &'static [u8] = if float {
+                    b"Ljava/lang/Float;"
+                } else {
+                    b"Ljava/lang/Double;"
+                };
+                return Some(Ok(self.allocate_boxed(boxed, stored)));
+            }
+            if method_name == b"toString" {
+                let text = if float {
+                    java_float_text(f32::from_bits(args[0] as u32))
+                } else {
+                    java_double_text(f64::from_bits(args[0]))
+                };
+                return Some(Ok(self.allocate_owned_string(text)));
+            }
+            return None;
+        }
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let stored = match self.object(handle) {
+            Ok(object) => {
+                if object.external_class != Some(class_descriptor) {
+                    return None;
+                }
+                match object.boxed_value {
+                    Some(value) => value,
+                    None => return Some(Err(DalvikError::BadArguments)),
+                }
+            }
+            Err(error) => return Some(Err(error)),
+        };
+        if method_name == b"<init>" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != expected {
+                return None;
+            }
+            let new_value = if float { args[0] as u32 as u64 } else { args[0] };
+            let object = match self.object_mut(handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            object.boxed_value = Some(new_value);
+            return Some(Ok(0));
+        }
+        if params.is_empty() && args.is_empty() {
+            match method_name {
+                b"floatValue" => {
+                    let bits = if float {
+                        stored as u32
+                    } else {
+                        (f64::from_bits(stored) as f32).to_bits()
+                    };
+                    return Some(Ok(bits as u64));
+                }
+                b"doubleValue" => {
+                    let bits = if float {
+                        (f32::from_bits(stored as u32) as f64).to_bits()
+                    } else {
+                        stored
+                    };
+                    return Some(Ok(bits));
+                }
+                b"intValue" => {
+                    let value = if float {
+                        f32::from_bits(stored as u32) as i32
+                    } else {
+                        f64::from_bits(stored) as i32
+                    };
+                    return Some(Ok(value as u32 as u64));
+                }
+                b"longValue" => {
+                    let value = if float {
+                        f32::from_bits(stored as u32) as i64
+                    } else {
+                        f64::from_bits(stored) as i64
+                    };
+                    return Some(Ok(value as u64));
+                }
+                b"isNaN" => {
+                    let result = if float {
+                        f32::from_bits(stored as u32).is_nan()
+                    } else {
+                        f64::from_bits(stored).is_nan()
+                    };
+                    return Some(Ok(u64::from(result)));
+                }
+                b"isInfinite" => {
+                    let result = if float {
+                        f32::from_bits(stored as u32).is_infinite()
+                    } else {
+                        f64::from_bits(stored).is_infinite()
+                    };
+                    return Some(Ok(u64::from(result)));
+                }
+                b"hashCode" => {
+                    if float {
+                        let bits = if f32::from_bits(stored as u32).is_nan() {
+                            0x7fc0_0000u32
+                        } else {
+                            stored as u32
+                        };
+                        return Some(Ok(bits as u64));
+                    }
+                    let bits = if f64::from_bits(stored).is_nan() {
+                        0x7ff8_0000_0000_0000u64
+                    } else {
+                        stored
+                    };
+                    let hash = ((bits ^ (bits >> 32)) as u32) as u64;
+                    return Some(Ok(hash));
+                }
+                b"toString" => {
+                    let text = match self.boxed_text(handle) {
+                        Some(text) => text,
+                        None => return None,
+                    };
+                    return Some(Ok(self.allocate_owned_string(text)));
+                }
+                _ => return None,
+            }
+        }
+        if method_name == b"equals" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != b"Ljava/lang/Object;" {
+                return None;
+            }
+            if args[0] == 0 {
+                return Some(Ok(0));
+            }
+            let other = match self.object(args[0]) {
+                Ok(object) => object,
+                Err(error) => return Some(Err(error)),
+            };
+            if other.external_class != Some(class_descriptor) {
+                return Some(Ok(0));
+            }
+            let other_value = match other.boxed_value {
+                Some(value) => value,
+                None => return Some(Ok(0)),
+            };
+            let equal = if float {
+                let first = if f32::from_bits(stored as u32).is_nan() {
+                    0x7fc0_0000u32
+                } else {
+                    stored as u32
+                };
+                let second = if f32::from_bits(other_value as u32).is_nan() {
+                    0x7fc0_0000u32
+                } else {
+                    other_value as u32
+                };
+                first == second
+            } else {
+                let first = if f64::from_bits(stored).is_nan() {
+                    0x7ff8_0000_0000_0000u64
+                } else {
+                    stored
+                };
+                let second = if f64::from_bits(other_value).is_nan() {
+                    0x7ff8_0000_0000_0000u64
+                } else {
+                    other_value
+                };
+                first == second
+            };
+            return Some(Ok(u64::from(equal)));
+        }
+        if method_name == b"compareTo" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != class_descriptor {
+                return None;
+            }
+            let other = match self.object(args[0]) {
+                Ok(object) => object,
+                Err(error) => return Some(Err(error)),
+            };
+            if other.external_class != Some(class_descriptor) {
+                return Some(Err(DalvikError::BadArguments));
+            }
+            let other_value = match other.boxed_value {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let order = if float {
+                java_compare_f32(
+                    f32::from_bits(stored as u32),
+                    f32::from_bits(other_value as u32),
+                )
+            } else {
+                java_compare_f64(f64::from_bits(stored), f64::from_bits(other_value))
             };
             return Some(Ok(order as u32 as u64));
         }
@@ -3237,6 +3492,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_boxed_wrappers(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_boxed_float(
             class_descriptor,
             method_name,
             params,
@@ -4103,6 +4368,127 @@ impl<'a> Vm<'a> {
         }
         Err(DalvikError::ExternalCall(method_idx))
     }
+}
+
+/// Java `Float.toString` text from the shortest round-trip decimal that
+/// core formatting produces, shaped with Java's plain and scientific rules.
+fn java_float_text(value: f32) -> Vec<u8> {
+    if value.is_nan() {
+        return b"NaN".to_vec();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            b"-Infinity".to_vec()
+        } else {
+            b"Infinity".to_vec()
+        };
+    }
+    let rendered = format!("{}", value);
+    java_number_text(&rendered)
+}
+
+/// Java `Double.toString` text from the shortest round-trip decimal that
+/// core formatting produces, shaped with Java's plain and scientific rules.
+fn java_double_text(value: f64) -> Vec<u8> {
+    if value.is_nan() {
+        return b"NaN".to_vec();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            b"-Infinity".to_vec()
+        } else {
+            b"Infinity".to_vec()
+        };
+    }
+    let rendered = format!("{}", value);
+    java_number_text(&rendered)
+}
+
+/// Reshapes a Rust decimal rendering into Java's Float/Double text form:
+/// `0.0` and `-0.0` for zero, plain decimal when the exponent is from -3 to
+/// 6, and `d.dddEexp` otherwise.
+fn java_number_text(rendered: &str) -> Vec<u8> {
+    let (negative, unsigned) = match rendered.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, rendered),
+    };
+    if unsigned == "0" {
+        return if negative {
+            b"-0.0".to_vec()
+        } else {
+            b"0.0".to_vec()
+        };
+    }
+    let mut digits = Vec::new();
+    let mut integer_digits = 0usize;
+    let mut in_fraction = false;
+    for byte in unsigned.bytes() {
+        if byte == b'.' {
+            in_fraction = true;
+        } else {
+            if !in_fraction {
+                integer_digits += 1;
+            }
+            digits.push(byte);
+        }
+    }
+    let first_nonzero = digits.iter().position(|byte| *byte != b'0').unwrap_or(0);
+    let exponent = integer_digits as i32 - first_nonzero as i32 - 1;
+    let mut significant = digits[first_nonzero..].to_vec();
+    while significant.len() > 1 && significant[significant.len() - 1] == b'0' {
+        significant.pop();
+    }
+    let mut text = Vec::new();
+    if negative {
+        text.push(b'-');
+    }
+    if (-3..7).contains(&exponent) {
+        if exponent >= 0 {
+            let integer_len = exponent as usize + 1;
+            for index in 0..integer_len {
+                text.push(match significant.get(index) {
+                    Some(byte) => *byte,
+                    None => b'0',
+                });
+            }
+            text.push(b'.');
+            if significant.len() > integer_len {
+                text.extend_from_slice(&significant[integer_len..]);
+            } else {
+                text.push(b'0');
+            }
+        } else {
+            text.extend_from_slice(b"0.");
+            for _ in 0..(-exponent - 1) {
+                text.push(b'0');
+            }
+            text.extend_from_slice(&significant);
+        }
+    } else {
+        text.push(significant[0]);
+        text.push(b'.');
+        if significant.len() > 1 {
+            text.extend_from_slice(&significant[1..]);
+        } else {
+            text.push(b'0');
+        }
+        text.push(b'E');
+        if exponent < 0 {
+            text.push(b'-');
+        }
+        let mut magnitude = exponent.unsigned_abs();
+        let mut power = Vec::new();
+        if magnitude == 0 {
+            power.push(b'0');
+        }
+        while magnitude > 0 {
+            power.push(b'0' + (magnitude % 10) as u8);
+            magnitude /= 10;
+        }
+        power.reverse();
+        text.extend_from_slice(&power);
+    }
+    text
 }
 
 /// ASCII case fold for String case-insensitive comparisons.
