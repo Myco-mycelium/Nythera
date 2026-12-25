@@ -20,8 +20,9 @@
 #                 Ctrl+Alt+Del and Ctrl+Alt+P through the QEMU monitor and
 #                 requires each shell request line plus QEMU exit. It also
 #                 opens the live shell's file console (F2), types the
-#                 status commands, punctuation, history and cursor-edit
-#                 checks, and a save/read/list/delete sequence for notes.txt
+#                 status commands, punctuation, history, cursor-edit and a
+#                 no-pause key-burst check, and a save/read/list/delete sequence
+#                 for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
 #                 compares the Notes panel pixels against a baseline to prove
@@ -838,7 +839,8 @@ panel_spec() {
 # Send one key or line through the QEMU monitor. A short pause between keys
 # lets the IRQ deliver each make/break pair in order. Symbols with a Shift form
 # go through Shift, testing the console's own Shift handling.
-send_console_key() {
+# Map one character to its QEMU sendkey name (space->spc, dot->dot, and so on).
+console_key_name() {
     local ch="$1" key
     case "$ch" in
         " ") key="spc" ;;
@@ -878,7 +880,13 @@ send_console_key() {
         "?") key="shift-slash" ;;
         *) key="$ch" ;;
     esac
-    monitor_sendkey "$key"
+    printf '%s' "$key"
+}
+
+# A short pause between keys lets the IRQ deliver each make/break pair in
+# order.
+send_console_key() {
+    monitor_sendkey "$(console_key_name "$1")"
     sleep 0.15
 }
 
@@ -891,6 +899,17 @@ send_console_text() {
 
 send_console_line() {
     send_console_text "$1"
+    monitor_sendkey ret
+}
+
+# Sends a run of unshifted keys and Enter with no pause between them. The
+# burst arrives faster than the panel can repaint one key at a time, so it
+# covers the shell's drain-then-redraw loop: every character must survive.
+send_console_burst() {
+    local text="$1" pos
+    for ((pos = 0; pos < ${#text}; pos++)); do
+        monitor_sendkey "$(console_key_name "${text:pos:1}")"
+    done
     monitor_sendkey ret
 }
 
@@ -1339,6 +1358,22 @@ memfs_console_check() {
         wait_serial "memfs: deleted lower.txt" || failure="delete did not remove lower.txt"
     fi
     if [[ -z "$failure" ]]; then
+        # Burst 41 line keys plus Enter with no pause: 84 scancode bytes in one
+        # make wave and one break wave. A per-key repaint lets the 64-byte
+        # scancode ring fill and drop keys; draining the whole ring first
+        # saves every character.
+        send_console_burst "save burst.txt abcdefghijklmnopqrstuvwxyz"
+        wait_serial "memfs: saved burst.txt (26 bytes)" || failure="the key burst did not save every lowercase letter (26 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read burst.txt"
+        wait_serial "memfs: read burst.txt (26 bytes): abcdefghijklmnopqrstuvwxyz" || failure="the key burst did not store all 26 characters"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete burst.txt"
+        wait_serial "memfs: deleted burst.txt" || failure="the key burst cleanup did not delete burst.txt"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1501,7 +1536,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
