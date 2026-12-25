@@ -984,12 +984,20 @@ impl<'a> Vm<'a> {
                             // Static instructions may appear inside <clinit>;
                             // the class-state guard makes re-entry harmless.
                             if *opcode <= 0x66 {
-                                regs[a] = self.statics[field];
+                                let value = if *opcode <= 0x62 {
+                                    match self.external_static_constant(*index) {
+                                        Some(constant) => constant,
+                                        None => self.statics[field],
+                                    }
+                                } else {
+                                    self.statics[field]
+                                };
+                                regs[a] = value;
                                 if matches!(*opcode, 0x61) {
                                     if a + 1 >= regs.len() {
                                         return Err(DalvikError::BadCode);
                                     }
-                                    regs[a + 1] = self.statics[field] >> 32;
+                                    regs[a + 1] = value >> 32;
                                 }
                             } else {
                                 self.statics[field] = regs[a];
@@ -2525,6 +2533,32 @@ impl<'a> Vm<'a> {
                 Ok(value) => value,
                 Err(_) => return Some(Err(DalvikError::BadDex)),
             };
+            let wants_parse = (float && method_name == b"parseFloat")
+                || (double && method_name == b"parseDouble");
+            if param == b"Ljava/lang/String;"
+                && (method_name == b"valueOf" || wants_parse)
+            {
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let parsed = match self.string_bytes(args[0]) {
+                    Some(bytes) => parse_java_float_bits(bytes, double),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let bits = match parsed {
+                    Some(value) => value,
+                    None => return Some(Err(DalvikError::NumberFormat)),
+                };
+                if method_name == b"valueOf" {
+                    let boxed: &'static [u8] = if float {
+                        b"Ljava/lang/Float;"
+                    } else {
+                        b"Ljava/lang/Double;"
+                    };
+                    return Some(Ok(self.allocate_boxed(boxed, bits)));
+                }
+                return Some(Ok(bits));
+            }
             if param != expected {
                 return None;
             }
@@ -2832,6 +2866,55 @@ impl<'a> Vm<'a> {
             });
         }
         None
+    }
+
+    /// Constant values of external `static final` primitive fields such as
+    /// `Float.MAX_VALUE` and `Integer.MAX_VALUE`. Fields the bridge does not
+    /// know return `None`, so the normal static slot is read.
+    fn external_static_constant(&self, field_idx: u32) -> Option<u64> {
+        let field = dex::field_id(self.data, field_idx).ok()?;
+        let class_descriptor = dex::type_descriptor(self.data, field.class_idx).ok()?;
+        let name = dex::string(self.data, field.name_idx).ok()?;
+        let value = match (class_descriptor, name) {
+            (b"Ljava/lang/Float;", b"NaN") => f32::NAN.to_bits() as u64,
+            (b"Ljava/lang/Float;", b"POSITIVE_INFINITY") => {
+                f32::INFINITY.to_bits() as u64
+            }
+            (b"Ljava/lang/Float;", b"NEGATIVE_INFINITY") => {
+                f32::NEG_INFINITY.to_bits() as u64
+            }
+            (b"Ljava/lang/Float;", b"MAX_VALUE") => f32::MAX.to_bits() as u64,
+            (b"Ljava/lang/Float;", b"MIN_VALUE") => f32::from_bits(1).to_bits() as u64,
+            (b"Ljava/lang/Float;", b"MIN_NORMAL") => {
+                f32::MIN_POSITIVE.to_bits() as u64
+            }
+            (b"Ljava/lang/Float;", b"MAX_EXPONENT") => 127,
+            (b"Ljava/lang/Float;", b"MIN_EXPONENT") => (-126i32) as u32 as u64,
+            (b"Ljava/lang/Float;", b"SIZE") => 32,
+            (b"Ljava/lang/Float;", b"BYTES") => 4,
+            (b"Ljava/lang/Double;", b"NaN") => f64::NAN.to_bits(),
+            (b"Ljava/lang/Double;", b"POSITIVE_INFINITY") => f64::INFINITY.to_bits(),
+            (b"Ljava/lang/Double;", b"NEGATIVE_INFINITY") => f64::NEG_INFINITY.to_bits(),
+            (b"Ljava/lang/Double;", b"MAX_VALUE") => f64::MAX.to_bits(),
+            (b"Ljava/lang/Double;", b"MIN_VALUE") => f64::from_bits(1).to_bits(),
+            (b"Ljava/lang/Double;", b"MIN_NORMAL") => {
+                f64::MIN_POSITIVE.to_bits()
+            }
+            (b"Ljava/lang/Double;", b"MAX_EXPONENT") => 1023,
+            (b"Ljava/lang/Double;", b"MIN_EXPONENT") => (-1022i32) as u32 as u64,
+            (b"Ljava/lang/Double;", b"SIZE") => 64,
+            (b"Ljava/lang/Double;", b"BYTES") => 8,
+            (b"Ljava/lang/Integer;", b"MAX_VALUE") => i32::MAX as u32 as u64,
+            (b"Ljava/lang/Integer;", b"MIN_VALUE") => i32::MIN as u32 as u64,
+            (b"Ljava/lang/Integer;", b"SIZE") => 32,
+            (b"Ljava/lang/Integer;", b"BYTES") => 4,
+            (b"Ljava/lang/Long;", b"MAX_VALUE") => i64::MAX as u64,
+            (b"Ljava/lang/Long;", b"MIN_VALUE") => i64::MIN as u64,
+            (b"Ljava/lang/Long;", b"SIZE") => 64,
+            (b"Ljava/lang/Long;", b"BYTES") => 8,
+            _ => return None,
+        };
+        Some(value)
     }
 
     /// java.lang.Float/Double static bit helpers: isNaN, isInfinite,
@@ -4489,6 +4572,103 @@ fn java_number_text(rendered: &str) -> Vec<u8> {
         text.extend_from_slice(&power);
     }
     text
+}
+
+/// Java `Float.parseFloat` / `Double.parseDouble` over MUTF-8 text. Trims
+/// spaces, accepts a numeric sign, `NaN`, `Infinity`, a decimal literal and
+/// an optional `f`/`F`/`d`/`D` suffix; invalid text returns `None`.
+fn parse_java_float_bits(bytes: &[u8], double: bool) -> Option<u64> {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start] <= b' ' {
+        start += 1;
+    }
+    while end > start && bytes[end - 1] <= b' ' {
+        end -= 1;
+    }
+    let text = core::str::from_utf8(&bytes[start..end]).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => match text.strip_prefix('+') {
+            Some(rest) => (false, rest),
+            None => (false, text),
+        },
+    };
+    if unsigned == "NaN" {
+        return Some(if double {
+            0x7ff8_0000_0000_0000
+        } else {
+            0x7fc0_0000
+        });
+    }
+    if unsigned == "Infinity" {
+        if double {
+            return Some(if negative {
+                0xfff0_0000_0000_0000
+            } else {
+                0x7ff0_0000_0000_0000
+            });
+        }
+        return Some(if negative { 0xff80_0000 } else { 0x7f80_0000 });
+    }
+    let trimmed = unsigned
+        .strip_suffix('f')
+        .or_else(|| unsigned.strip_suffix('F'))
+        .or_else(|| unsigned.strip_suffix('d'))
+        .or_else(|| unsigned.strip_suffix('D'))
+        .unwrap_or(unsigned);
+    if trimmed.is_empty() || !valid_java_decimal(trimmed) {
+        return None;
+    }
+    if double {
+        let magnitude: f64 = trimmed.parse().ok()?;
+        let value = if negative { -magnitude } else { magnitude };
+        Some(value.to_bits())
+    } else {
+        let magnitude: f32 = trimmed.parse().ok()?;
+        let value = if negative { -magnitude } else { magnitude };
+        Some(value.to_bits() as u64)
+    }
+}
+
+/// True for Java's plain decimal float grammar: digits, an optional point
+/// with more digits, and an optional exponent with at least one digit.
+fn valid_java_decimal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut digits = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        digits += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+        index += 1;
+        if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+            index += 1;
+        }
+        let mut exponent_digits = 0usize;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            exponent_digits += 1;
+        }
+        if exponent_digits == 0 {
+            return false;
+        }
+    }
+    index == bytes.len()
 }
 
 /// ASCII case fold for String case-insensitive comparisons.

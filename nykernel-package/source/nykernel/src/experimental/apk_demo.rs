@@ -49,6 +49,7 @@ static STRCONV_DEX: &[u8] = include_bytes!("../../userprog/classes_strconv.dex")
 static STRFIND_DEX: &[u8] = include_bytes!("../../userprog/classes_strfind.dex");
 static STRREGION_DEX: &[u8] = include_bytes!("../../userprog/classes_strregion.dex");
 static BOXEDFLOAT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedfloat.dex");
+static FLOATCONST_DEX: &[u8] = include_bytes!("../../userprog/classes_floatconst.dex");
 static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex");
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
@@ -1898,6 +1899,97 @@ fn run_boxedfloat() -> bool {
     ok
 }
 
+fn run_floatconst() -> bool {
+    let mut vm = match Vm::new(FLOATCONST_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_floatconst.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/FloatConstFlow;";
+    let float_nan_field = vm.invoke_static(flow, b"floatNaNField", &[]);
+    let float_pos_inf_field = vm.invoke_static(flow, b"floatPosInfField", &[]);
+    let float_max_field = vm.invoke_static(flow, b"floatMaxField", &[]);
+    let float_min_field = vm.invoke_static(flow, b"floatMinField", &[]);
+    let float_min_normal_field = vm.invoke_static(flow, b"floatMinNormalField", &[]);
+    let float_max_exp = vm.invoke_static(flow, b"floatMaxExp", &[]);
+    let float_min_exp = vm.invoke_static(flow, b"floatMinExp", &[]);
+    let double_max_field = vm.invoke_static(flow, b"doubleMaxField", &[]);
+    let double_min_field = vm.invoke_static(flow, b"doubleMinField", &[]);
+    let double_min_normal_field = vm.invoke_static(flow, b"doubleMinNormalField", &[]);
+    let double_neg_inf_field = vm.invoke_static(flow, b"doubleNegInfField", &[]);
+    let double_nan_field = vm.invoke_static(flow, b"doubleNaNField", &[]);
+    let int_max_field = vm.invoke_static(flow, b"intMaxField", &[]);
+    let long_min_field = vm.invoke_static(flow, b"longMinField", &[]);
+    let parse_float_plain = vm.invoke_static(flow, b"parseFloatPlain", &[]);
+    let parse_float_suffix = vm.invoke_static(flow, b"parseFloatSuffix", &[]);
+    let parse_float_trim = vm.invoke_static(flow, b"parseFloatTrim", &[]);
+    let parse_float_nan = vm.invoke_static(flow, b"parseFloatNaN", &[]);
+    let parse_float_neg_inf = vm.invoke_static(flow, b"parseFloatNegInf", &[]);
+    let parse_float_bad = vm.invoke_static(flow, b"parseFloatBad", &[]);
+    let parse_double_plain = vm.invoke_static(flow, b"parseDoublePlain", &[]);
+    let parse_double_exp = vm.invoke_static(flow, b"parseDoubleExp", &[]);
+    let parse_double_suffix = vm.invoke_static(flow, b"parseDoubleSuffix", &[]);
+    let parse_double_bad = vm.invoke_static(flow, b"parseDoubleBad", &[]);
+    let boxed_parse_float = vm.invoke_static(flow, b"boxedParseFloat", &[]);
+    let ok = float_nan_field == Ok(0x7FC00000)
+        && float_pos_inf_field == Ok(0x7F800000)
+        && float_max_field == Ok(0x7F7FFFFF)
+        && float_min_field == Ok(1)
+        && float_min_normal_field == Ok(0x00800000)
+        && float_max_exp == Ok(127)
+        && float_min_exp == Ok((-126i64) as u64)
+        && double_max_field == Ok(0x7FEFFFFFFFFFFFFF)
+        && double_min_field == Ok(1)
+        && double_min_normal_field == Ok(0x0010000000000000)
+        && double_neg_inf_field == Ok(0xFFF0000000000000)
+        && double_nan_field == Ok(0x7FF8000000000000)
+        && int_max_field == Ok(2147483647)
+        && long_min_field == Ok(0x8000000000000000)
+        && parse_float_plain == Ok(0x40200000)
+        && parse_float_suffix == Ok(0xFFFF_FFFF_BFC0_0000)
+        && parse_float_trim == Ok(0x40500000)
+        && parse_float_nan == Ok(0x7FC00000)
+        && parse_float_neg_inf == Ok(0xFFFF_FFFF_FF80_0000)
+        && parse_float_bad == Err(DalvikError::NumberFormat)
+        && parse_double_plain == Ok(0x405EE00000000000)
+        && parse_double_exp == Ok(0x3F1A36E2EB1C432D)
+        && parse_double_suffix == Ok(0x4004000000000000)
+        && parse_double_bad == Err(DalvikError::NumberFormat)
+        && boxed_parse_float == Ok(0x3FC00000);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Float/Double constants -- floatNaNField {}, floatPosInfField {}, floatMaxField {}, floatMinField {}, floatMinNormalField {}, floatMaxExp {}, floatMinExp {}, doubleMaxField {}, doubleMinField {}, doubleMinNormalField {}, doubleNegInfField {}, doubleNaNField {}, intMaxField {}, longMinField {}, parseFloatPlain {}, parseFloatSuffix {}, parseFloatTrim {}, parseFloatNaN {}, parseFloatNegInf {}, parseFloatBad {}, parseDoublePlain {}, parseDoubleExp {}, parseDoubleSuffix {}, parseDoubleBad {}, boxedParseFloat {} -- {}",
+        verdict(float_nan_field == Ok(0x7FC00000)),
+        verdict(float_pos_inf_field == Ok(0x7F800000)),
+        verdict(float_max_field == Ok(0x7F7FFFFF)),
+        verdict(float_min_field == Ok(1)),
+        verdict(float_min_normal_field == Ok(0x00800000)),
+        verdict(float_max_exp == Ok(127)),
+        verdict(float_min_exp == Ok((-126i64) as u64)),
+        verdict(double_max_field == Ok(0x7FEFFFFFFFFFFFFF)),
+        verdict(double_min_field == Ok(1)),
+        verdict(double_min_normal_field == Ok(0x0010000000000000)),
+        verdict(double_neg_inf_field == Ok(0xFFF0000000000000)),
+        verdict(double_nan_field == Ok(0x7FF8000000000000)),
+        verdict(int_max_field == Ok(2147483647)),
+        verdict(long_min_field == Ok(0x8000000000000000)),
+        verdict(parse_float_plain == Ok(0x40200000)),
+        verdict(parse_float_suffix == Ok(0xFFFF_FFFF_BFC0_0000)),
+        verdict(parse_float_trim == Ok(0x40500000)),
+        verdict(parse_float_nan == Ok(0x7FC00000)),
+        verdict(parse_float_neg_inf == Ok(0xFFFF_FFFF_FF80_0000)),
+        verdict(parse_float_bad == Err(DalvikError::NumberFormat)),
+        verdict(parse_double_plain == Ok(0x405EE00000000000)),
+        verdict(parse_double_exp == Ok(0x3F1A36E2EB1C432D)),
+        verdict(parse_double_suffix == Ok(0x4004000000000000)),
+        verdict(parse_double_bad == Err(DalvikError::NumberFormat)),
+        verdict(boxed_parse_float == Ok(0x3FC00000)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_integer() -> bool {
     let mut vm = match Vm::new(INTEGER_DEX) {
         Ok(value) => value,
@@ -2234,6 +2326,7 @@ pub fn run() -> bool {
     let mathexact_ok = run_mathextact();
     let strregion_ok = run_strregion();
     let boxedfloat_ok = run_boxedfloat();
+    let floatconst_ok = run_floatconst();
     let system_ok = run_system();
     let strsearch_ok = run_strsearch();
     let strconv_ok = run_strconv();
@@ -2277,6 +2370,7 @@ pub fn run() -> bool {
         && mathexact_ok
         && strregion_ok
         && boxedfloat_ok
+        && floatconst_ok
         && system_ok
         && strsearch_ok
         && strconv_ok
@@ -2286,7 +2380,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik boxed Float/Double {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2322,6 +2416,7 @@ pub fn run() -> bool {
         verdict(mathexact_ok),
         verdict(strregion_ok),
         verdict(boxedfloat_ok),
+        verdict(floatconst_ok),
         verdict(system_ok),
         verdict(strsearch_ok),
         verdict(strconv_ok),

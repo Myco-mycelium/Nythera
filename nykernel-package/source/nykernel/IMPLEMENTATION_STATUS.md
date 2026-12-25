@@ -10557,3 +10557,19 @@ proves on every boot: float round trip, float and double text cases
 constructor cast to `Number`, NaN box equality, zero vs negative-zero
 inequality, float and double hashes, compareTo, intValue truncation, and
 double round trip, hash, intValue and constructor.
+
+### Float/Double constants and decimal parsers (2026-12-25)
+
+`Float`, `Double`, `Integer` and `Long` static constant fields now resolve
+on `sget`/`sget-wide`: `MAX_VALUE`, `MIN_VALUE`, `MIN_NORMAL`, `NaN`,
+`POSITIVE_INFINITY`, `NEGATIVE_INFINITY`, `MAX_EXPONENT`, `MIN_EXPONENT`,
+`SIZE` and `BYTES` where Java declares them. `Float.parseFloat(String)`,
+`Double.parseDouble(String)` and `Float.valueOf(String)` parse real text:
+leading/trailing spaces, sign, decimal point, exponent, optional
+`f`/`F`/`d`/`D` suffix, `NaN` and `Infinity`; invalid text raises the
+catchable `NumberFormatException`.
+
+`userprog/classes_floatconst.dex` (built by `tools/make_floatconst_fixture.py`)
+proves on every boot: fourteen constant field reads across the four
+classes, eleven float and double parses (plain, suffix, trim, NaN,
+infinity, exponent, boxed value and two refusals).

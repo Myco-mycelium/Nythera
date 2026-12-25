@@ -52,13 +52,13 @@
 //! holding one position for the whole wait -- a boot that looks stopped is
 //! the failure this screen exists to prevent.
 //!
-//! THE MARK, NOT THE WORDMARK. `assets/boot-logo.rgba` is the brand sheet
-//! cropped to the saturated mark: the crop is chosen by colour (the blue
-//! facets hold B far above R; the wordmark under them is grey), so the text
-//! cannot survive it, and alpha comes from brightness so the glow fades into
-//! the backdrop instead of sitting in a visible box. The producer is
-//! `tools/make_logo_asset.ps1` (WIC decode -> saturation crop -> bicubic
-//! scale -> R,G,B,A bytes); the file is 256x243 pixels.
+//! THE OFFICIAL LOGO. `assets/nyrqis-logo.jpeg` is the kernel's official
+//! lychee mark. `assets/boot-logo.rgba` is that image cropped to the
+//! saturated mark, with alpha from brightness so the dark backdrop fades
+//! into the boot screen colour, then scaled to 256 pixels wide with bicubic
+//! filtering. The producer is `tools/make_logo_asset.py` (Pillow decode ->
+//! saturation crop -> brightness alpha -> bicubic scale -> R,G,B,A bytes);
+//! the file is 256x284 pixels.
 //!
 //! COST. The first frame fills the whole screen and blits the mark. Every
 //! later checkpoint repaints ONLY the band that holds the bar and its label:
@@ -73,14 +73,14 @@ use crate::devices::framebuffer::Framebuffer;
 /// The cropped mark: R,G,B,A rows, [`LOGO_W`] pixels each.
 const LOGO: &[u8] = include_bytes!("../assets/boot-logo.rgba");
 const LOGO_W: u32 = 256;
-const LOGO_H: u32 = 243;
+const LOGO_H: u32 = 284;
 /// Each output pixel is the mean of this many source pixels across, so the
 /// mark lands at 1/2 the sheet's size.
 const LOGO_DIV: u32 = 2;
 
-/// The backdrop, sampled from the brand sheet's own corner, so the mark sits
-/// on the colour it was drawn on.
-const BG: u32 = 0x0009_0c17;
+/// The backdrop, sampled from the official logo's own corner, so the mark
+/// sits on the colour it was drawn on.
+const BG: u32 = 0x000a_0e17;
 const TRACK: u32 = 0x0016_2436;
 const ACCENT: u32 = 0x0032_86e6;
 const LABEL: u32 = 0x008f_a8b5;
