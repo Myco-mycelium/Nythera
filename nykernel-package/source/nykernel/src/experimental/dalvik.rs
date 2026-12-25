@@ -1935,7 +1935,10 @@ impl<'a> Vm<'a> {
             return None;
         }
         if static_call {
-            if method_name == b"valueOf" && params.len() == 1 && args.len() == 1 {
+            if (method_name == b"valueOf" || method_name == b"copyValueOf")
+                && ((params.len() == 1 && args.len() == 1)
+                    || (params.len() == 3 && args.len() == 3))
+            {
                 return self.invoke_string_value_of_chars(params, args);
             }
             return None;
@@ -1984,6 +1987,49 @@ impl<'a> Vm<'a> {
             };
             match object.owned_string.as_mut() {
                 Some(bytes) => bytes.clear(),
+                None => return Some(Err(DalvikError::BadArguments)),
+            }
+            return Some(Ok(0));
+        }
+        if params.len() == 3 && args.len() == 3 {
+            let array = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            let offset_type = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            let count_type = match dex::type_descriptor(self.data, params[2]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if array != b"[C" || offset_type != b"I" || count_type != b"I" {
+                return None;
+            }
+            if args[0] == 0 {
+                return Some(Err(DalvikError::NullReference));
+            }
+            let units = match self.char_array_units(args[0]) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let offset = args[1] as u32 as i32;
+            let count = args[2] as u32 as i32;
+            if offset < 0
+                || count < 0
+                || offset as usize > units.len()
+                || count as usize > units.len() - offset as usize
+            {
+                return Some(Err(DalvikError::StringIndexOutOfBounds));
+            }
+            let bytes = mutf8_from_units(&units[offset as usize..offset as usize + count as usize]);
+            let object = match self.object_mut(handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            match object.owned_string.as_mut() {
+                Some(slot) => *slot = bytes,
                 None => return Some(Err(DalvikError::BadArguments)),
             }
             return Some(Ok(0));
@@ -2137,7 +2183,31 @@ impl<'a> Vm<'a> {
             Ok(value) => value,
             Err(error) => return Some(Err(error)),
         };
-        let bytes = mutf8_from_units(&units);
+        let bytes = if params.len() == 3 && args.len() == 3 {
+            let offset_type = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            let count_type = match dex::type_descriptor(self.data, params[2]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if offset_type != b"I" || count_type != b"I" {
+                return None;
+            }
+            let offset = args[1] as u32 as i32;
+            let count = args[2] as u32 as i32;
+            if offset < 0
+                || count < 0
+                || offset as usize > units.len()
+                || count as usize > units.len() - offset as usize
+            {
+                return Some(Err(DalvikError::StringIndexOutOfBounds));
+            }
+            mutf8_from_units(&units[offset as usize..offset as usize + count as usize])
+        } else {
+            mutf8_from_units(&units)
+        };
         Some(Ok(self.allocate_owned_string(bytes)))
     }
 

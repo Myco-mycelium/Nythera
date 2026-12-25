@@ -10587,3 +10587,15 @@ out-of-range offset or count raises the catchable
 proves on every boot: float and double chains, NaN and Infinity text,
 char array append, null append, range append, range with null, and two
 bounds refusals.
+
+### String char-array range constructors and factories (2026-12-25)
+
+`String.valueOf(char[], int, int)`, `String.copyValueOf(char[])`,
+`String.copyValueOf(char[], int, int)` and the `String(char[], int, int)`
+constructor now copy the selected UTF-16 range through MUTF-8. A null array
+raises the catchable `NullPointerException`; an out-of-range offset or count
+raises the catchable `StringIndexOutOfBoundsException`.
+
+`userprog/classes_strchars.dex` (built by `tools/make_strchars_fixture.py`)
+proves on every boot: four valid range factories or constructor calls, a null
+array refusal, and three bounds refusals.
