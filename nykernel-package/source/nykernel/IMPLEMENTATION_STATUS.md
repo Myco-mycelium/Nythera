@@ -10675,3 +10675,19 @@ proves on every boot: character-array copy, length shrink/grow and negative
 refusal, capacity/trim no-ops, BMP and surrogate-pair append, code point
 before/at/count/offset forward and backward, and the bounds and argument
 exceptions.
+
+### Charset-aware String byte constructors and getBytes(charset) (2026-12-26)
+
+`String(byte[],String)` and `String(byte[],int,int,String)` now decode bytes
+with the named charset: UTF-8, US-ASCII, ISO-8859-1, UTF-16, UTF-16BE and
+UTF-16LE (names are case-insensitive). `getBytes(String)` encodes to the same
+charsets. UTF-16 surrogate pairs round-trip, malformed input maps to U+FFFD on
+decode and `?` on encode, a null array or charset name throws
+`NullPointerException`, bad ranges throw `StringIndexOutOfBoundsException`,
+and an unknown charset throws a catchable `UnsupportedEncodingException`.
+`java.nio.charset.Charset` objects are not yet served.
+
+`userprog/classes_strcharset.dex` (built by `tools/make_strcharset_fixture.py`)
+proves on every boot: all six charsets on constructors and `getBytes`,
+case-insensitive names, range decode, surrogate-pair decode and encode, and
+the null, bounds and unknown-charset exceptions.

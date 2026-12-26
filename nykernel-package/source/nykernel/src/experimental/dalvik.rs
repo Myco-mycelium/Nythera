@@ -134,6 +134,8 @@ pub enum DalvikError {
     IndexOutOfBounds,
     /// An argument was outside the range a Java method accepts.
     IllegalArgument,
+    /// A charset name given to a String conversion is not supported.
+    UnsupportedEncoding,
 }
 
 #[derive(Debug)]
@@ -1962,6 +1964,19 @@ impl<'a> Vm<'a> {
                 };
             }
         }
+        if method_name == b"getBytes" && params.len() == 1 && args.len() == 1 {
+            let param = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param != b"Ljava/lang/String;" {
+                return None;
+            }
+            return match receiver {
+                Some(handle) => self.invoke_string_get_bytes_charset(handle, args[0]),
+                None => Some(Err(DalvikError::BadArguments)),
+            };
+        }
         if method_name == b"compareTo" && params.len() == 1 && args.len() == 1 {
             return match receiver {
                 Some(handle) => self.invoke_string_compare_to(handle, params, args),
@@ -2067,6 +2082,87 @@ impl<'a> Vm<'a> {
             }
             return Some(Ok(0));
         }
+        if (params.len() == 2 && args.len() == 2) || (params.len() == 4 && args.len() == 4) {
+            let array_type = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if array_type != b"[B" {
+                return None;
+            }
+            let (offset, count, charset_handle) = if params.len() == 2 {
+                let charset_type = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if charset_type != b"Ljava/lang/String;" {
+                    return None;
+                }
+                (0i32, None, args[1])
+            } else {
+                let offset_type = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                let count_type = match dex::type_descriptor(self.data, params[2]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                let charset_type = match dex::type_descriptor(self.data, params[3]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if offset_type != b"I"
+                    || count_type != b"I"
+                    || charset_type != b"Ljava/lang/String;"
+                {
+                    return None;
+                }
+                (
+                    args[1] as u32 as i32,
+                    Some(args[2] as u32 as i32),
+                    args[3],
+                )
+            };
+            if args[0] == 0 || charset_handle == 0 {
+                return Some(Err(DalvikError::NullReference));
+            }
+            let raw = match self.byte_array_bytes(args[0]) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let (start, length) = match count {
+                None => (0usize, raw.len()),
+                Some(count) => {
+                    if offset < 0
+                        || count < 0
+                        || offset as usize > raw.len()
+                        || count as usize > raw.len() - offset as usize
+                    {
+                        return Some(Err(DalvikError::StringIndexOutOfBounds));
+                    }
+                    (offset as usize, count as usize)
+                }
+            };
+            let name = match self.string_bytes(charset_handle) {
+                Some(value) => value.to_vec(),
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let units = match decode_charset(&name, &raw[start..start + length]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::UnsupportedEncoding)),
+            };
+            let bytes = mutf8_from_units(&units);
+            let object = match self.object_mut(handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            match object.owned_string.as_mut() {
+                Some(slot) => *slot = bytes,
+                None => return Some(Err(DalvikError::BadArguments)),
+            }
+            return Some(Ok(0));
+        }
         if params.len() != 1 || args.len() != 1 {
             return None;
         }
@@ -2125,15 +2221,42 @@ impl<'a> Vm<'a> {
             None => return Some(Err(DalvikError::BadArguments)),
         };
         let utf8 = utf16_units_to_utf8(&units);
-        let type_index = match self.type_index_for_descriptor(b"[B") {
-            Some(value) => value,
-            None => return Some(Err(DalvikError::BadDex)),
+        Some(self.allocate_byte_array_from_raw(&utf8))
+    }
+
+    #[inline(never)]
+    fn invoke_string_get_bytes_charset(
+        &mut self,
+        handle: u64,
+        charset_handle: u64,
+    ) -> Option<Result<u64, DalvikError>> {
+        if charset_handle == 0 {
+            return Some(Err(DalvikError::NullReference));
+        }
+        let name = match self.string_bytes(charset_handle) {
+            Some(bytes) => bytes.to_vec(),
+            None => return Some(Err(DalvikError::BadArguments)),
         };
-        let data: Vec<u64> = utf8
+        let units = match self.string_bytes(handle) {
+            Some(bytes) => mutf8_utf16_units(bytes),
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let raw = match encode_charset(&name, &units) {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::UnsupportedEncoding)),
+        };
+        Some(self.allocate_byte_array_from_raw(&raw))
+    }
+
+    fn allocate_byte_array_from_raw(&mut self, raw: &[u8]) -> Result<u64, DalvikError> {
+        let type_index = self
+            .type_index_for_descriptor(b"[B")
+            .ok_or(DalvikError::BadDex)?;
+        let data: Vec<u64> = raw
             .iter()
             .map(|byte| (*byte as i8 as i64) as u64)
             .collect();
-        Some(Ok(self.allocate_array_with(data, type_index)))
+        Ok(self.allocate_array_with(data, type_index))
     }
 
     #[inline(never)]
@@ -5450,6 +5573,9 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::IllegalArgument => {
                 Some(b"Ljava/lang/IllegalArgumentException;")
             }
+            DalvikError::UnsupportedEncoding => {
+                Some(b"Ljava/io/UnsupportedEncodingException;")
+            }
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
     }
@@ -5558,6 +5684,184 @@ fn utf16_units_to_utf8(units: &[u16]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Charset supported by String byte constructors and `getBytes(String)`.
+#[derive(Clone, Copy)]
+enum CharsetKind {
+    Utf8,
+    Ascii,
+    Latin1,
+    Utf16Be,
+    Utf16Le,
+    Utf16,
+}
+
+fn charset_name_eq(name: &[u8], expected: &[u8]) -> bool {
+    if name.len() != expected.len() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < name.len() {
+        let mut a = name[index];
+        let mut b = expected[index];
+        if (b'A'..=b'Z').contains(&a) {
+            a += 32;
+        }
+        if (b'A'..=b'Z').contains(&b) {
+            b += 32;
+        }
+        if a != b {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn parse_charset_name(name: &[u8]) -> Option<CharsetKind> {
+    if charset_name_eq(name, b"UTF-8") || charset_name_eq(name, b"UTF8") {
+        return Some(CharsetKind::Utf8);
+    }
+    if charset_name_eq(name, b"US-ASCII") || charset_name_eq(name, b"ASCII") {
+        return Some(CharsetKind::Ascii);
+    }
+    if charset_name_eq(name, b"ISO-8859-1")
+        || charset_name_eq(name, b"ISO8859-1")
+        || charset_name_eq(name, b"ISO_8859_1")
+        || charset_name_eq(name, b"LATIN1")
+    {
+        return Some(CharsetKind::Latin1);
+    }
+    if charset_name_eq(name, b"UTF-16BE") || charset_name_eq(name, b"UTF16BE") {
+        return Some(CharsetKind::Utf16Be);
+    }
+    if charset_name_eq(name, b"UTF-16LE") || charset_name_eq(name, b"UTF16LE") {
+        return Some(CharsetKind::Utf16Le);
+    }
+    if charset_name_eq(name, b"UTF-16") || charset_name_eq(name, b"UTF16") {
+        return Some(CharsetKind::Utf16);
+    }
+    None
+}
+
+/// Decodes UTF-16 byte pairs, replacing unpaired surrogates and a trailing odd
+/// byte with U+FFFD, as Java's UTF-16 decoders do.
+fn utf16_units_from_bytes(bytes: &[u8], big_endian: bool) -> Vec<u16> {
+    let mut pairs = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        let unit = if big_endian {
+            ((bytes[index] as u16) << 8) | bytes[index + 1] as u16
+        } else {
+            ((bytes[index + 1] as u16) << 8) | bytes[index] as u16
+        };
+        pairs.push(unit);
+        index += 2;
+    }
+    let mut units = Vec::new();
+    let mut at = 0usize;
+    while at < pairs.len() {
+        let unit = pairs[at];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && at + 1 < pairs.len()
+            && (0xDC00..=0xDFFF).contains(&pairs[at + 1])
+        {
+            units.push(unit);
+            units.push(pairs[at + 1]);
+            at += 2;
+        } else if (0xD800..=0xDFFF).contains(&unit) {
+            units.push(0xFFFD);
+            at += 1;
+        } else {
+            units.push(unit);
+            at += 1;
+        }
+    }
+    if index < bytes.len() {
+        units.push(0xFFFD);
+    }
+    units
+}
+
+fn decode_charset(name: &[u8], bytes: &[u8]) -> Option<Vec<u16>> {
+    let kind = parse_charset_name(name)?;
+    let units = match kind {
+        CharsetKind::Utf8 => utf8_bytes_to_utf16_units(bytes),
+        CharsetKind::Ascii => bytes
+            .iter()
+            .map(|byte| if *byte < 0x80 { *byte as u16 } else { 0xFFFD })
+            .collect(),
+        CharsetKind::Latin1 => bytes.iter().map(|byte| *byte as u16).collect(),
+        CharsetKind::Utf16Be => utf16_units_from_bytes(bytes, true),
+        CharsetKind::Utf16Le => utf16_units_from_bytes(bytes, false),
+        CharsetKind::Utf16 => {
+            if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                utf16_units_from_bytes(&bytes[2..], true)
+            } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                utf16_units_from_bytes(&bytes[2..], false)
+            } else {
+                utf16_units_from_bytes(bytes, true)
+            }
+        }
+    };
+    Some(units)
+}
+
+fn push_utf16_unit(out: &mut Vec<u8>, unit: u16, big_endian: bool) {
+    if big_endian {
+        out.push((unit >> 8) as u8);
+        out.push(unit as u8);
+    } else {
+        out.push(unit as u8);
+        out.push((unit >> 8) as u8);
+    }
+}
+
+fn encode_charset(name: &[u8], units: &[u16]) -> Option<Vec<u8>> {
+    let kind = parse_charset_name(name)?;
+    if matches!(kind, CharsetKind::Utf8) {
+        return Some(utf16_units_to_utf8(units));
+    }
+    let mut out = Vec::new();
+    match kind {
+        CharsetKind::Utf8 => {}
+        CharsetKind::Ascii => {
+            for unit in units {
+                out.push(if *unit < 0x80 { *unit as u8 } else { b'?' });
+            }
+        }
+        CharsetKind::Latin1 => {
+            for unit in units {
+                out.push(if *unit <= 0xFF { *unit as u8 } else { b'?' });
+            }
+        }
+        CharsetKind::Utf16Be | CharsetKind::Utf16Le | CharsetKind::Utf16 => {
+            if matches!(kind, CharsetKind::Utf16) {
+                out.extend_from_slice(&[0xFE, 0xFF]);
+            }
+            let big_endian = !matches!(kind, CharsetKind::Utf16Le);
+            let mut index = 0usize;
+            while index < units.len() {
+                let unit = units[index];
+                if (0xD800..=0xDBFF).contains(&unit)
+                    && index + 1 < units.len()
+                    && (0xDC00..=0xDFFF).contains(&units[index + 1])
+                {
+                    push_utf16_unit(&mut out, unit, big_endian);
+                    push_utf16_unit(&mut out, units[index + 1], big_endian);
+                    index += 2;
+                } else if (0xD800..=0xDFFF).contains(&unit) {
+                    push_utf16_unit(&mut out, b'?' as u16, big_endian);
+                    index += 1;
+                } else {
+                    push_utf16_unit(&mut out, unit, big_endian);
+                    index += 1;
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Decodes MUTF-8 bytes into UTF-16 code units, one per encoded value.
