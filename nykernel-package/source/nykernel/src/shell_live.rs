@@ -242,6 +242,8 @@ const CONSOLE_FG: u32 = 0x00e6_edf3;
 const CONSOLE_MAX_INPUT: usize = 96;
 const CONSOLE_MAX_OUTPUT_LINES: usize = 6;
 const CONSOLE_MAX_HISTORY: usize = 16;
+/// Largest count `fill NAME COUNT` builds; memfs still checks its own limits.
+const FILL_MAX_COUNT: usize = 64 * 1024;
 
 /// State of the file console overlaid on the live shell. `saved` holds the
 /// pixels under the panel so closing it restores the chrome underneath
@@ -485,6 +487,38 @@ fn run_console_command(console: &mut Console) {
                 ),
             }
         }
+    } else if cmd == b"fill" {
+        let (name, count_text) = take_word(rest);
+        let (count_word, _) = take_word(count_text);
+        let name_str = core::str::from_utf8(name).unwrap_or("?");
+        if name.is_empty() {
+            push_output(&mut console.output, b"fill needs a name and count");
+            crate::serial_println!("memfs: fill failed: file name is empty");
+        } else {
+            let count = core::str::from_utf8(count_word)
+                .ok()
+                .and_then(|text| text.parse::<usize>().ok())
+                .filter(|&count| count >= 1 && count <= FILL_MAX_COUNT);
+            match count {
+                Some(count) => match crate::memfs::write(name, &alloc::vec![b'x'; count]) {
+                    Ok(bytes) => {
+                        console.files_changed = true;
+                        report(console, &format!("filled {} ({} bytes)", name_str, bytes));
+                    }
+                    Err(err) => report(
+                        console,
+                        &format!("fill {} failed: {}", name_str, err.as_str()),
+                    ),
+                },
+                None => {
+                    push_output(&mut console.output, b"fill needs a count from 1 to 65536");
+                    crate::serial_println!(
+                        "memfs: fill {} failed: count must be 1 to 65536",
+                        name_str
+                    );
+                }
+            }
+        }
     } else if cmd == b"read" {
         let (name, _) = take_word(rest);
         let name_str = core::str::from_utf8(name).unwrap_or("?");
@@ -547,7 +581,7 @@ fn run_console_command(console: &mut Console) {
             ),
         );
     } else if cmd == b"help" {
-        push_output(&mut console.output, b"commands -- save NAME TEXT, read NAME, list, delete NAME");
+        push_output(&mut console.output, b"commands -- save NAME TEXT, fill NAME COUNT, read NAME, list, delete NAME");
         push_output(&mut console.output, b"clock -- date, time, uptime");
         push_output(&mut console.output, b"system -- mem, identity, mode");
         push_output(&mut console.output, b"console -- clear, help");

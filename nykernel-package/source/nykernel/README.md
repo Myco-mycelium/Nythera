@@ -278,7 +278,8 @@ The shell reads these keys:
 
 * `1..5` switch the platform identity (see below) and repaint the chrome.
 * `F2` opens the file console. Its commands are `save NAME TEXT`,
-  `read NAME`, `list`, `delete NAME`, `help`, `time`, `date`, `uptime`,
+  `fill NAME COUNT` (writes COUNT copies of `x`), `read NAME`, `list`,
+  `delete NAME`, `help`, `time`, `date`, `uptime`,
   `mem`, `identity`, `mode` and `clear`. Keys cover letters, digits and all
   printable ASCII punctuation; hold `Shift` for capitals and upper symbols
   such as `_`, `?`, `/` and `*`. A key with no character prints a short

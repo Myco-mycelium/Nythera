@@ -23,7 +23,8 @@
 #                 status commands, punctuation, history, cursor-edit and
 #                 no-pause key bursts (one over the 96-character input cap,
 #                 two lines back to back), the error and limit paths (unknown
-#                 command, save with no text, overwrite, long file name), and
+#                 command, save with no text, overwrite, long file name, full 16-file
+#                 table, fill to 4096 bytes and 4097 refused), and
 #                 a save/read/list/delete sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
@@ -1459,6 +1460,49 @@ memfs_console_check() {
         wait_serial "memfs: save abcdefghijklmnopqrstuvwxyzabcdefg failed: file name is too long" || failure="a 33-byte file name was not refused as too long"
     fi
     if [[ -z "$failure" ]]; then
+        # memfs holds at most 16 files: 16 saves succeed and the 17th is refused.
+        local i
+        for i in $(seq 1 16); do
+            send_console_line "save f$i x"
+            wait_serial "memfs: saved f$i (1 bytes)" || { failure="save did not store file f$i of the 16-file table"; break; }
+        done
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save f17 x"
+        wait_serial "memfs: save f17 failed: file table is full" || failure="a 17th file was not refused when the file table was full"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 16 file(s), 16 bytes, names: f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16" || failure="the full file table did not list 16 files"
+    fi
+    if [[ -z "$failure" ]]; then
+        for i in $(seq 1 16); do
+            send_console_line "delete f$i"
+            wait_serial "memfs: deleted f$i" || { failure="the file table cleanup did not delete f$i"; break; }
+        done
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 0 file(s), 0 bytes, names: none" || failure="the file table was not empty after cleanup"
+    fi
+    if [[ -z "$failure" ]]; then
+        # A file holds at most 4096 bytes: 4096 is accepted and 4097 is refused.
+        send_console_line "fill big 4096"
+        wait_serial "memfs: filled big (4096 bytes)" || failure="a 4096-byte file was not accepted at the size limit"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill big 4097"
+        wait_serial "memfs: fill big failed: file is too large" || failure="a 4097-byte file was not refused as too large"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 4096 bytes, names: big" || failure="the refused 4097-byte fill did not keep the 4096-byte file"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete big"
+        wait_serial "memfs: deleted big" || failure="the size limit check did not delete big"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1621,7 +1665,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
