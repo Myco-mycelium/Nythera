@@ -10634,3 +10634,15 @@ the catchable `NullPointerException`; a negative capacity raises the catchable
 proves on every boot: String, CharSequence and capacity constructors, null and
 negative-capacity refusals, builder-to-builder append and null CharSequence
 append.
+
+### StringBuilder insert overloads (2026-12-26)
+
+`insert(int, int)`, `insert(int, long)`, `insert(int, float)`,
+`insert(int, double)`, `insert(int, boolean)`, `insert(int, char[])`,
+`insert(int, char[], int, int)`, `insert(int, CharSequence)`,
+`insert(int, CharSequence, int, int)` and `insert(int, Object)` now insert at
+the character offset with Java null text and bounds refusals.
+
+`userprog/classes_builder6.dex` (built by `tools/make_builder6_fixture.py`)
+proves on every boot: all insert value types, char-array and CharSequence
+ranges, null text, builder text by Object, and the two bounds exceptions.

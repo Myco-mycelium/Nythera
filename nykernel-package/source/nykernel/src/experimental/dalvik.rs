@@ -4311,6 +4311,67 @@ impl<'a> Vm<'a> {
                             }
                         }
                         b"C" => mutf8_from_units(&[args[1] as u16]),
+                        b"Z" => {
+                            if args[1] as u32 != 0 {
+                                b"true".to_vec()
+                            } else {
+                                b"false".to_vec()
+                            }
+                        }
+                        b"I" => {
+                            let mut decimal = Vec::new();
+                            append_i32_decimal(&mut decimal, args[1] as u32 as i32);
+                            decimal
+                        }
+                        b"J" => {
+                            let mut decimal = Vec::new();
+                            append_i64_decimal(&mut decimal, args[1] as i64);
+                            decimal
+                        }
+                        b"F" => java_float_text(f32::from_bits(args[1] as u32)),
+                        b"D" => java_double_text(f64::from_bits(args[1])),
+                        b"[C" => {
+                            if args[1] == 0 {
+                                b"null".to_vec()
+                            } else {
+                                let units = self.char_array_units(args[1])?;
+                                mutf8_from_units(&units)
+                            }
+                        }
+                        b"Ljava/lang/CharSequence;" => {
+                            if args[1] == 0 {
+                                b"null".to_vec()
+                            } else if let Some(bytes) = self.string_bytes(args[1]) {
+                                bytes.to_vec()
+                            } else if let Some(text) = self
+                                .object(args[1])
+                                .ok()
+                                .and_then(|object| object.builder_text.as_ref())
+                                .cloned()
+                            {
+                                text
+                            } else {
+                                return Err(DalvikError::BadArguments);
+                            }
+                        }
+                        b"Ljava/lang/Object;" => {
+                            if args[1] == 0 {
+                                b"null".to_vec()
+                            } else if let Some(bytes) = self.string_bytes(args[1]) {
+                                bytes.to_vec()
+                            } else if let Some(text) = self.boxed_text(args[1]) {
+                                text
+                            } else if let Some(text) = self
+                                .object(args[1])
+                                .ok()
+                                .and_then(|object| object.builder_text.as_ref())
+                                .cloned()
+                            {
+                                text
+                            } else {
+                                return Err(DalvikError::BadArguments);
+                            }
+                        }
                         _ => return Err(DalvikError::BadArguments),
                     };
                     let mut units = {
@@ -4328,6 +4389,86 @@ impl<'a> Vm<'a> {
                     let needle_units = mutf8_utf16_units(&needle);
                     let at = offset as usize;
                     units.splice(at..at, needle_units);
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
+                }
+                (b"insert", 4, 4) => {
+                    let first = dex::type_descriptor(self.data, params[1])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let second = dex::type_descriptor(self.data, params[2])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let third = dex::type_descriptor(self.data, params[3])
+                        .map_err(|_| DalvikError::BadDex)?;
+
+                    if second != b"I" || third != b"I" {
+                        return Err(DalvikError::BadArguments);
+                    }
+                    let source_units: Vec<u16>;
+                    let source_offset: usize;
+                    let source_count: usize;
+                    if first == b"[C" {
+                        if args[1] == 0 {
+                            source_units = vec![b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16];
+                            source_offset = 0;
+                            source_count = 4;
+                        } else {
+                            source_units = self.char_array_units(args[1])?;
+                            let offset = args[2] as u32 as i32;
+                            let count = args[3] as u32 as i32;
+                            if offset < 0
+                                || count < 0
+                                || offset as usize > source_units.len()
+                                || count as usize > source_units.len() - offset as usize
+                            {
+                                return Err(DalvikError::StringIndexOutOfBounds);
+                            }
+                            source_offset = offset as usize;
+                            source_count = count as usize;
+                        }
+                    } else if first == b"Ljava/lang/CharSequence;" {
+                        let whole = if args[1] == 0 {
+                            vec![b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16]
+                        } else if let Some(bytes) = self.string_bytes(args[1]) {
+                            mutf8_utf16_units(bytes)
+                        } else if let Some(text) = self
+                            .object(args[1])
+                            .ok()
+                            .and_then(|object| object.builder_text.as_ref())
+                        {
+                            mutf8_utf16_units(text)
+                        } else {
+                            return Err(DalvikError::BadArguments);
+                        };
+                        let start = args[2] as u32 as i32;
+                        let end = args[3] as u32 as i32;
+                        if start < 0 || end < 0 || end as usize > whole.len() || start > end {
+                            return Err(DalvikError::IndexOutOfBounds);
+                        }
+                        source_units = whole;
+                        source_offset = start as usize;
+                        source_count = (end - start) as usize;
+                    } else {
+                        return Err(DalvikError::BadArguments);
+                    }
+                    let needle: Vec<u16> = source_units
+                        [source_offset..source_offset + source_count]
+                        .to_vec();
+                    let mut units = {
+                        let bytes = self
+                            .object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?;
+                        mutf8_utf16_units(bytes)
+                    };
+                    let offset = args[0] as u32 as i32;
+                    if offset < 0 || offset as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let at = offset as usize;
+                    units.splice(at..at, needle);
                     let bytes = mutf8_from_units(&units);
                     let object = self.object_mut(handle)?;
                     *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
