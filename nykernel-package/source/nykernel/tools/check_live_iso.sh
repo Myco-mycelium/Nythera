@@ -24,7 +24,7 @@
 #                 no-pause key bursts (one over the 96-character input cap,
 #                 two lines back to back), the error and limit paths (unknown
 #                 command, save with no text, overwrite, long file name, full 16-file
-#                 table, fill to 4096 bytes and 4097 refused), and
+#                 table, fill to 4096 bytes and 4097 refused, 32 KiB total full), and
 #                 a save/read/list/delete sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
@@ -1503,6 +1503,31 @@ memfs_console_check() {
         wait_serial "memfs: deleted big" || failure="the size limit check did not delete big"
     fi
     if [[ -z "$failure" ]]; then
+        # Total space is 32 KiB: eight 4096-byte files fill it and a ninth fails.
+        for i in $(seq 1 8); do
+            send_console_line "fill sp$i 4096"
+            wait_serial "memfs: filled sp$i (4096 bytes)" || { failure="fill did not store 4096 bytes in file sp$i of the 32 KiB total"; break; }
+        done
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill sp9 1"
+        wait_serial "memfs: fill sp9 failed: filesystem has no space" || failure="a file was not refused when the 32 KiB filesystem was full"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 8 file(s), 32768 bytes, names: sp1, sp2, sp3, sp4, sp5, sp6, sp7, sp8" || failure="the full filesystem did not list eight 4096-byte files"
+    fi
+    if [[ -z "$failure" ]]; then
+        for i in $(seq 1 8); do
+            send_console_line "delete sp$i"
+            wait_serial "memfs: deleted sp$i" || { failure="the total-space cleanup did not delete sp$i"; break; }
+        done
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial_count "memfs: list -- 0 file(s), 0 bytes, names: none" 2 || failure="the filesystem was not empty after the total-space cleanup"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1665,7 +1690,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, eight 4096-byte files filling the 32 KiB total and a ninth refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
