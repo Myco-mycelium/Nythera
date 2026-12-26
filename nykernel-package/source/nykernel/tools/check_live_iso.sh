@@ -22,8 +22,9 @@
 #                 opens the live shell's file console (F2), types the
 #                 status commands, punctuation, history, cursor-edit and
 #                 no-pause key bursts (one over the 96-character input cap,
-#                 two lines back to back), and a save/read/list/delete
-#                 sequence for notes.txt
+#                 two lines back to back), the error and limit paths (unknown
+#                 command, save with no text, overwrite, long file name), and
+#                 a save/read/list/delete sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
 #                 compares the Notes panel pixels against a baseline to prove
@@ -1405,6 +1406,59 @@ memfs_console_check() {
         wait_serial "memfs: deleted cap2.txt" || failure="the capped burst cleanup did not delete cap2.txt"
     fi
     if [[ -z "$failure" ]]; then
+        send_console_line "frobnicate"
+        wait_serial "memfs: unknown command frobnicate" || failure="an unknown command gave no error"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save"
+        wait_serial "memfs: save failed: file name is empty" || failure="save with no name or text gave no error"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save empty.txt"
+        wait_serial "memfs: saved empty.txt (0 bytes)" || failure="save with no text did not store a 0-byte file"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read empty.txt"
+        wait_serial "memfs: read empty.txt (0 bytes):" || failure="read did not return the empty file"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete empty.txt"
+        wait_serial "memfs: deleted empty.txt" || failure="delete did not remove empty.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save over.txt one"
+        wait_serial "memfs: saved over.txt (3 bytes)" || failure="save did not store over.txt (3 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save over.txt two-updated"
+        wait_serial "memfs: saved over.txt (11 bytes)" || failure="saving over an existing file did not replace it (11 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 11 bytes, names: over.txt" || failure="overwrite left a duplicate or old size in the list"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read over.txt"
+        wait_serial "memfs: read over.txt (11 bytes): two-updated" || failure="overwrite did not replace the file text"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete over.txt"
+        wait_serial "memfs: deleted over.txt" || failure="delete did not remove over.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        # 32 bytes is the longest name memfs accepts; 33 is refused.
+        send_console_line "save abcdefghijklmnopqrstuvwxyzabcdef x"
+        wait_serial "memfs: saved abcdefghijklmnopqrstuvwxyzabcdef (1 bytes)" || failure="save did not accept a 32-byte file name"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete abcdefghijklmnopqrstuvwxyzabcdef"
+        wait_serial "memfs: deleted abcdefghijklmnopqrstuvwxyzabcdef" || failure="delete did not remove the 32-byte named file"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save abcdefghijklmnopqrstuvwxyzabcdefg x"
+        wait_serial "memfs: save abcdefghijklmnopqrstuvwxyzabcdefg failed: file name is too long" || failure="a 33-byte file name was not refused as too long"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1567,7 +1621,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
