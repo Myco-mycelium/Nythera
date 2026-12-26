@@ -3500,6 +3500,17 @@ impl<'a> Vm<'a> {
             }
             return None;
         }
+        if method_name == b"sqrt" && params.len() == 1 && args.len() == 1 {
+            if param0 == b"F" {
+                let value = java_sqrt_f32(f32::from_bits(args[0] as u32));
+                return Some(Ok(value.to_bits() as u64));
+            }
+            if param0 == b"D" {
+                let value = java_sqrt_f64(f64::from_bits(args[0]));
+                return Some(Ok(value.to_bits()));
+            }
+            return None;
+        }
         if (method_name == b"floor" || method_name == b"ceil")
             && params.len() == 1
             && args.len() == 1
@@ -5365,6 +5376,136 @@ fn java_compare_f64(left: f64, right: f64) -> i32 {
     } else {
         -1
     }
+}
+
+/// Exact floor square root of a 128-bit unsigned integer.
+fn isqrt_u128(mut n: u128) -> u128 {
+    let mut result = 0u128;
+    let mut bit = 1u128 << 126;
+    while bit > n {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if n >= result + bit {
+            n -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+        bit >>= 2;
+    }
+    result
+}
+
+/// Java `Math.sqrt(double)` with exact integer rounding, so it does not
+/// depend on SSE or the kernel's soft-float helpers.
+fn java_sqrt_f64(value: f64) -> f64 {
+    let bits = value.to_bits();
+    let sign = bits >> 63;
+    let exp_field = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp_field == 0x7ff {
+        if frac != 0 {
+            return f64::NAN;
+        }
+        return f64::INFINITY;
+    }
+    if sign != 0 {
+        if exp_field == 0 && frac == 0 {
+            return -0.0;
+        }
+        return f64::NAN;
+    }
+    if exp_field == 0 && frac == 0 {
+        return 0.0;
+    }
+    let mut m: u64;
+    let mut e: i32;
+    if exp_field == 0 {
+        m = frac;
+        e = -1074;
+    } else {
+        m = (1u64 << 52) | frac;
+        e = exp_field as i32 - 1023 - 52;
+    }
+    if (e & 1) != 0 {
+        m <<= 1;
+        e -= 1;
+    }
+    let nbits = 64 - m.leading_zeros();
+    let lm = (nbits + 1) / 2;
+    let k = (56 - lm) as i32;
+    let input = (m as u128) << ((2 * k) as u32);
+    let root = isqrt_u128(input);
+    let mut c = root >> 3;
+    let midpoint = 2 * c + 1;
+    let threshold = midpoint * midpoint << 4;
+    if input > threshold || (input == threshold && (c & 1) != 0) {
+        c += 1;
+        if c == (1u128 << 53) {
+            c >>= 1;
+            e += 2;
+        }
+    }
+    let unbiased = e / 2 - k + 55;
+    let biased = (unbiased + 1023) as u64;
+    let out = (biased << 52) | ((c as u64) & 0x000f_ffff_ffff_ffff);
+    f64::from_bits(out)
+}
+
+/// Java `Math.sqrt(float)` with exact integer rounding.
+fn java_sqrt_f32(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let sign = bits >> 31;
+    let exp_field = (bits >> 23) & 0xff;
+    let frac = bits & 0x007f_ffff;
+    if exp_field == 0xff {
+        if frac != 0 {
+            return f32::NAN;
+        }
+        return f32::INFINITY;
+    }
+    if sign != 0 {
+        if exp_field == 0 && frac == 0 {
+            return -0.0;
+        }
+        return f32::NAN;
+    }
+    if exp_field == 0 && frac == 0 {
+        return 0.0;
+    }
+    let mut m: u64;
+    let mut e: i32;
+    if exp_field == 0 {
+        m = frac as u64;
+        e = -149;
+    } else {
+        m = ((1u32 << 23) | frac) as u64;
+        e = exp_field as i32 - 127 - 23;
+    }
+    if (e & 1) != 0 {
+        m <<= 1;
+        e -= 1;
+    }
+    let nbits = 64 - m.leading_zeros();
+    let lm = (nbits + 1) / 2;
+    let k = (56 - lm) as i32;
+    let input = (m as u128) << ((2 * k) as u32);
+    let root = isqrt_u128(input);
+    let mut c = root >> 32;
+    let midpoint = 2 * c + 1;
+    let threshold = midpoint * midpoint << 62;
+    if input > threshold || (input == threshold && (c & 1) != 0) {
+        c += 1;
+        if c == (1u128 << 24) {
+            c >>= 1;
+            e += 2;
+        }
+    }
+    let unbiased = e / 2 - k + 55;
+    let biased = (unbiased + 127) as u32;
+    let out = (biased << 23) | ((c as u32) & 0x007f_ffff);
+    f32::from_bits(out)
 }
 
 /// Java `Math.floor(double)`: NaN, infinity and zeros pass through;

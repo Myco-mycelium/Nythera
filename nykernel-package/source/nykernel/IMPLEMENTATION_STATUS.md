@@ -10610,3 +10610,14 @@ through UTF-16 units and MUTF-8. A null array raises the catchable
 `userprog/classes_strbytes2.dex` (built by `tools/make_strbytes2_fixture.py`)
 proves on every boot: an ASCII range, a UTF-8 multibyte range, a null array
 refusal, and two bounds refusals.
+
+### Math sqrt float/double (2026-12-25)
+
+`Math.sqrt(float)` and `Math.sqrt(double)` now compute the result with exact
+integer square root and round-to-nearest-even. They handle NaN, negative
+values, infinity, signed zero, normal values and subnormal values without
+SSE or the kernel soft-float helpers.
+
+`userprog/classes_mathsqrt.dex` (built by `tools/make_mathsqrt_fixture.py`)
+proves on every boot: double and float square roots, negative NaN results,
+negative zero bits, and the infinity result.

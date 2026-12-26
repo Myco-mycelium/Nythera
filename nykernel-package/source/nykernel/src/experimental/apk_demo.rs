@@ -41,6 +41,7 @@ static ROTBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_rotbits.dex")
 static BOXEDTEXT_DEX: &[u8] = include_bytes!("../../userprog/classes_boxedtext.dex");
 static MATHFP_DEX: &[u8] = include_bytes!("../../userprog/classes_mathfp.dex");
 static MATHROUND_DEX: &[u8] = include_bytes!("../../userprog/classes_mathround.dex");
+static MATHSQRT_DEX: &[u8] = include_bytes!("../../userprog/classes_mathsqrt.dex");
 static FLOATBITS_DEX: &[u8] = include_bytes!("../../userprog/classes_floatbits.dex");
 static MATHACT_DEX: &[u8] = include_bytes!("../../userprog/classes_mathexact.dex");
 static SYSTEM_DEX: &[u8] = include_bytes!("../../userprog/classes_system.dex");
@@ -1714,6 +1715,40 @@ fn run_mathround() -> bool {
     ok
 }
 
+fn run_mathsqrt() -> bool {
+    let mut vm = match Vm::new(MATHSQRT_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_mathsqrt.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/MathSqrtFlow;";
+    let sqrt_double = vm.invoke_static(flow, b"sqrtDouble", &[]);
+    let sqrt_float = vm.invoke_static(flow, b"sqrtFloat", &[]);
+    let sqrt_neg = vm.invoke_static(flow, b"sqrtNeg", &[]);
+    let sqrt_neg_zero = vm.invoke_static(flow, b"sqrtNegZero", &[]);
+    let sqrt_inf = vm.invoke_static(flow, b"sqrtInf", &[]);
+    let sqrt_float_neg = vm.invoke_static(flow, b"sqrtFloatNeg", &[]);
+    let ok = sqrt_double == Ok(0)
+        && sqrt_float == Ok(0)
+        && sqrt_neg == Ok((-1i64) as u64)
+        && sqrt_neg_zero == Ok(0x8000000000000000)
+        && sqrt_inf == Ok(0)
+        && sqrt_float_neg == Ok((-1i64) as u64);
+    serial_println!(
+        "  experimental apk-demo: Dalvik Math sqrt -- sqrt(2.0) cmp {} (expect 0), sqrt(9.0f) cmp {} (expect 0), sqrt(-1.0) cmpl {} (expect -1), sqrt(-0.0) bits {} (expect 0x8000000000000000), sqrt(Infinity) cmp {} (expect 0), sqrt(-4.0f) cmpl {} (expect -1) -- {}",
+        verdict(sqrt_double == Ok(0)),
+        verdict(sqrt_float == Ok(0)),
+        verdict(sqrt_neg == Ok((-1i64) as u64)),
+        verdict(sqrt_neg_zero == Ok(0x8000000000000000)),
+        verdict(sqrt_inf == Ok(0)),
+        verdict(sqrt_float_neg == Ok((-1i64) as u64)),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_floatbits() -> bool {
     let mut vm = match Vm::new(FLOATBITS_DEX) {
         Ok(value) => value,
@@ -2440,6 +2475,7 @@ pub fn run() -> bool {
     let boxedtext_ok = run_boxedtext();
     let mathfp_ok = run_mathfp();
     let mathround_ok = run_mathround();
+    let mathsqrt_ok = run_mathsqrt();
     let floatbits_ok = run_floatbits();
     let mathexact_ok = run_mathextact();
     let strregion_ok = run_strregion();
@@ -2487,6 +2523,7 @@ pub fn run() -> bool {
         && boxedtext_ok
         && mathfp_ok
         && mathround_ok
+        && mathsqrt_ok
         && floatbits_ok
         && mathexact_ok
         && strregion_ok
@@ -2503,7 +2540,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2536,6 +2573,7 @@ pub fn run() -> bool {
         verdict(boxedtext_ok),
         verdict(mathfp_ok),
         verdict(mathround_ok),
+        verdict(mathsqrt_ok),
         verdict(floatbits_ok),
         verdict(mathexact_ok),
         verdict(strregion_ok),
