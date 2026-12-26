@@ -56,6 +56,7 @@ static BUILDER2_DEX: &[u8] = include_bytes!("../../userprog/classes_builder2.dex
 static LONG_DEX: &[u8] = include_bytes!("../../userprog/classes_long.dex");
 static BUILDER3_DEX: &[u8] = include_bytes!("../../userprog/classes_builder3.dex");
 static BUILDER4_DEX: &[u8] = include_bytes!("../../userprog/classes_builder4.dex");
+static BUILDER5_DEX: &[u8] = include_bytes!("../../userprog/classes_builder5.dex");
 static LOG_DEX: &[u8] = include_bytes!("../../userprog/classes_log.dex");
 static BOOLEAN_DEX: &[u8] = include_bytes!("../../userprog/classes_boolean.dex");
 static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex");
@@ -1020,6 +1021,46 @@ fn run_builder4() -> bool {
         verdict(append_chars_range_null == Ok(1)),
         verdict(append_chars_range_bounds == Ok(1)),
         verdict(append_chars_range_neg == Ok(1)),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_builder5() -> bool {
+    let mut vm = match Vm::new(BUILDER5_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_builder5.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/Builder5Flow;";
+    let ctor_string = vm.invoke_static(flow, b"ctorString", &[]);
+    let ctor_char_seq = vm.invoke_static(flow, b"ctorCharSeq", &[]);
+    let ctor_capacity = vm.invoke_static(flow, b"ctorCapacity", &[]);
+    let ctor_null = vm.invoke_static(flow, b"ctorNull", &[]);
+    let ctor_negative = vm.invoke_static(flow, b"ctorNegative", &[]);
+    let append_builder = vm.invoke_static(flow, b"appendBuilder", &[]);
+    let append_builder_obj = vm.invoke_static(flow, b"appendBuilderObj", &[]);
+    let append_seq_null = vm.invoke_static(flow, b"appendSeqNull", &[]);
+    let ok = ctor_string == Ok(1)
+        && ctor_char_seq == Ok(1)
+        && ctor_capacity == Ok(1)
+        && ctor_null == Ok(1)
+        && ctor_negative == Ok(1)
+        && append_builder == Ok(1)
+        && append_builder_obj == Ok(1)
+        && append_seq_null == Ok(1);
+    serial_println!(
+        "  experimental apk-demo: Dalvik StringBuilder constructors -- ctor String {}, ctor CharSequence {}, ctor capacity {}, ctor null catch {}, ctor negative catch {}, append builder {}, append builder Object {}, append null CharSequence {} -- {}",
+        verdict(ctor_string == Ok(1)),
+        verdict(ctor_char_seq == Ok(1)),
+        verdict(ctor_capacity == Ok(1)),
+        verdict(ctor_null == Ok(1)),
+        verdict(ctor_negative == Ok(1)),
+        verdict(append_builder == Ok(1)),
+        verdict(append_builder_obj == Ok(1)),
+        verdict(append_seq_null == Ok(1)),
         verdict(ok)
     );
     ok
@@ -2460,6 +2501,7 @@ pub fn run() -> bool {
     let builder2_ok = run_builder2();
     let builder3_ok = run_builder3();
     let builder4_ok = run_builder4();
+    let builder5_ok = run_builder5();
     let integer_ok = run_integer();
     let long_ok = run_long();
     let intradix_ok = run_intradix();
@@ -2508,6 +2550,7 @@ pub fn run() -> bool {
         && builder2_ok
         && builder3_ok
         && builder4_ok
+        && builder5_ok
         && integer_ok
         && long_ok
         && intradix_ok
@@ -2540,7 +2583,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2558,6 +2601,7 @@ pub fn run() -> bool {
         verdict(builder2_ok),
         verdict(builder3_ok),
         verdict(builder4_ok),
+        verdict(builder5_ok),
         verdict(integer_ok),
         verdict(long_ok),
         verdict(intradix_ok),

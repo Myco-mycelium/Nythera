@@ -4090,6 +4090,47 @@ impl<'a> Vm<'a> {
                     buffer.clear();
                     return Ok(0);
                 }
+                (b"<init>", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let bytes = match param {
+                        b"Ljava/lang/String;" => {
+                            if args[0] == 0 {
+                                return Err(DalvikError::NullReference);
+                            }
+                            self.string_bytes(args[0])
+                                .ok_or(DalvikError::BadArguments)?
+                                .to_vec()
+                        }
+                        b"Ljava/lang/CharSequence;" => {
+                            if args[0] == 0 {
+                                return Err(DalvikError::NullReference);
+                            }
+                            if let Some(bytes) = self.string_bytes(args[0]) {
+                                bytes.to_vec()
+                            } else if let Some(text) = self
+                                .object(args[0])
+                                .ok()
+                                .and_then(|object| object.builder_text.as_ref())
+                                .cloned()
+                            {
+                                text
+                            } else {
+                                return Err(DalvikError::BadArguments);
+                            }
+                        }
+                        b"I" => {
+                            if (args[0] as u32 as i32) < 0 {
+                                return Err(DalvikError::NegativeArrayLength);
+                            }
+                            Vec::new()
+                        }
+                        _ => return Err(DalvikError::BadArguments),
+                    };
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(0);
+                }
                 (b"append", 3, 3) => {
                     let first = dex::type_descriptor(self.data, params[0])
                         .map_err(|_| DalvikError::BadDex)?;
@@ -4152,6 +4193,22 @@ impl<'a> Vm<'a> {
                                 mutf8_from_units(&units)
                             }
                         }
+                        b"Ljava/lang/CharSequence;" => {
+                            if args[0] == 0 {
+                                b"null".to_vec()
+                            } else if let Some(bytes) = self.string_bytes(args[0]) {
+                                bytes.to_vec()
+                            } else if let Some(text) = self
+                                .object(args[0])
+                                .ok()
+                                .and_then(|object| object.builder_text.as_ref())
+                                .cloned()
+                            {
+                                text
+                            } else {
+                                return Err(DalvikError::BadArguments);
+                            }
+                        }
                         b"Z" => {
                             if args[0] as u32 != 0 {
                                 b"true".to_vec()
@@ -4165,6 +4222,13 @@ impl<'a> Vm<'a> {
                             } else if let Some(bytes) = self.string_bytes(args[0]) {
                                 bytes.to_vec()
                             } else if let Some(text) = self.boxed_text(args[0]) {
+                                text
+                            } else if let Some(text) = self
+                                .object(args[0])
+                                .ok()
+                                .and_then(|object| object.builder_text.as_ref())
+                                .cloned()
+                            {
                                 text
                             } else {
                                 return Err(DalvikError::BadArguments);

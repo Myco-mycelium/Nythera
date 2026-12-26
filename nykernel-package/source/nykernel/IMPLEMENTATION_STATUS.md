@@ -10621,3 +10621,16 @@ SSE or the kernel soft-float helpers.
 `userprog/classes_mathsqrt.dex` (built by `tools/make_mathsqrt_fixture.py`)
 proves on every boot: double and float square roots, negative NaN results,
 negative zero bits, and the infinity result.
+
+### StringBuilder constructors and CharSequence append (2026-12-26)
+
+`StringBuilder(String)`, `StringBuilder(CharSequence)` and
+`StringBuilder(int)` now set the builder text or capacity. A null text raises
+the catchable `NullPointerException`; a negative capacity raises the catchable
+`NegativeArraySizeException`. `append(CharSequence)` and builder arguments to
+`append(Object)` now copy the builder text.
+
+`userprog/classes_builder5.dex` (built by `tools/make_builder5_fixture.py`)
+proves on every boot: String, CharSequence and capacity constructors, null and
+negative-capacity refusals, builder-to-builder append and null CharSequence
+append.
