@@ -10658,3 +10658,20 @@ exceptions.
 `userprog/classes_builder7.dex` (built by `tools/make_builder7_fixture.py`)
 proves on every boot: both search families, both substring forms,
 `subSequence`, replace, end clamping, and null/bounds exceptions.
+
+### StringBuilder range, length and code point methods (2026-12-26)
+
+`getChars(int,int,char[],int)`, `setLength(int)`, `ensureCapacity(int)`,
+`trimToSize()`, `appendCodePoint(int)`, `codePointAt(int)`,
+`codePointBefore(int)`, `codePointCount(int,int)` and
+`offsetByCodePoints(int,int)` now work on the builder text. `getChars` writes
+into a real `char[]` with null and bounds refusals, `setLength` truncates or
+pads with NUL units, and the code point methods decode and encode UTF-16
+surrogate pairs. A bad `appendCodePoint` value throws a catchable
+`IllegalArgumentException`.
+
+`userprog/classes_builder8.dex` (built by `tools/make_builder8_fixture.py`)
+proves on every boot: character-array copy, length shrink/grow and negative
+refusal, capacity/trim no-ops, BMP and surrogate-pair append, code point
+before/at/count/offset forward and backward, and the bounds and argument
+exceptions.

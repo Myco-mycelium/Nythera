@@ -132,6 +132,8 @@ pub enum DalvikError {
     NumberFormat,
     /// A `StringBuilder` index was outside its UTF-16 buffer.
     IndexOutOfBounds,
+    /// An argument was outside the range a Java method accepts.
+    IllegalArgument,
 }
 
 #[derive(Debug)]
@@ -4782,6 +4784,148 @@ impl<'a> Vm<'a> {
                     *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
                     return Ok(handle);
                 }
+                (b"getChars", 4, 4) => {
+                    if args[2] == 0 {
+                        return Err(DalvikError::NullReference);
+                    }
+                    if self.array_descriptor(args[2])? != b"[C" {
+                        return Err(DalvikError::BadArguments);
+                    }
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let start = args[0] as u32 as i32;
+                    let end = args[1] as u32 as i32;
+                    let dst_begin = args[3] as u32 as i32;
+                    if start < 0 || end < start || end as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let count = (end - start) as usize;
+                    let dst_len = self.array(args[2])?.len();
+                    if dst_begin < 0 || dst_begin as usize + count > dst_len {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    let dst = self.array_mut(args[2])?;
+                    for offset in 0..count {
+                        dst[dst_begin as usize + offset] = units[start as usize + offset] as u64;
+                    }
+                    return Ok(0);
+                }
+                (b"setLength", 1, 1) => {
+                    let mut units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let new_len = args[0] as u32 as i32;
+                    if new_len < 0 {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let new_len = new_len as usize;
+                    if new_len < units.len() {
+                        units.truncate(new_len);
+                    } else {
+                        units.resize(new_len, 0);
+                    }
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(0);
+                }
+                (b"ensureCapacity", 1, 1) | (b"trimToSize", 0, 0) => {
+                    // The buffer is an exact byte vector, so capacity requests
+                    // and trimming do not change its text.
+                    return Ok(0);
+                }
+                (b"appendCodePoint", 1, 1) => {
+                    let code_point = args[0] as u32 as i32;
+                    if code_point < 0 || code_point > 0x10FFFF {
+                        return Err(DalvikError::IllegalArgument);
+                    }
+                    let mut units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    if code_point <= 0xFFFF {
+                        units.push(code_point as u16);
+                    } else {
+                        let value = (code_point - 0x10000) as u32;
+                        units.push((0xD800 + (value >> 10)) as u16);
+                        units.push((0xDC00 + (value & 0x3FF)) as u16);
+                    }
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
+                }
+                (b"codePointAt", 1, 1) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let index = args[0] as u32 as i32;
+                    if index < 0 || index as usize >= units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let code_point = code_point_at_units(&units, index as usize)
+                        .ok_or(DalvikError::StringIndexOutOfBounds)?;
+                    return Ok(code_point as u32 as u64);
+                }
+                (b"codePointBefore", 1, 1) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let index = args[0] as u32 as i32;
+                    if index < 1 || index as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let code_point = code_point_before_units(&units, index as usize)
+                        .ok_or(DalvikError::StringIndexOutOfBounds)?;
+                    return Ok(code_point as u32 as u64);
+                }
+                (b"codePointCount", 2, 2) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let begin = args[0] as u32 as i32;
+                    let end = args[1] as u32 as i32;
+                    if begin < 0 || end < begin || end as usize > units.len() {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    let count = code_point_count_units(&units, begin as usize, end as usize)
+                        .ok_or(DalvikError::IndexOutOfBounds)?;
+                    return Ok(count as u32 as u64);
+                }
+                (b"offsetByCodePoints", 2, 2) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let index = args[0] as u32 as i32;
+                    let offset = args[1] as u32 as i32;
+                    if index < 0 || index as usize > units.len() {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    let moved = offset_by_code_points_units(&units, index as usize, offset)
+                        .ok_or(DalvikError::IndexOutOfBounds)?;
+                    return Ok(moved as u32 as u64);
+                }
                 _ => {}
             }
         }
@@ -5303,6 +5447,9 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::IndexOutOfBounds => {
                 Some(b"Ljava/lang/IndexOutOfBoundsException;")
             }
+            DalvikError::IllegalArgument => {
+                Some(b"Ljava/lang/IllegalArgumentException;")
+            }
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
     }
@@ -5441,6 +5588,100 @@ fn mutf8_utf16_units(bytes: &[u8]) -> Vec<u16> {
         }
     }
     units
+}
+
+/// Java `String.codePointAt` over UTF-16 code units. Returns `None` when the
+/// index is out of range.
+fn code_point_at_units(units: &[u16], index: usize) -> Option<i32> {
+    if index >= units.len() {
+        return None;
+    }
+    let first = units[index] as u32;
+    if (0xD800..=0xDBFF).contains(&first) && index + 1 < units.len() {
+        let second = units[index + 1] as u32;
+        if (0xDC00..=0xDFFF).contains(&second) {
+            return Some((0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)) as i32);
+        }
+    }
+    Some(first as i32)
+}
+
+/// Java `String.codePointBefore` over UTF-16 code units.
+fn code_point_before_units(units: &[u16], index: usize) -> Option<i32> {
+    if index == 0 || index > units.len() {
+        return None;
+    }
+    let second = units[index - 1] as u32;
+    if (0xDC00..=0xDFFF).contains(&second) && index >= 2 {
+        let first = units[index - 2] as u32;
+        if (0xD800..=0xDBFF).contains(&first) {
+            return Some((0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)) as i32);
+        }
+    }
+    Some(second as i32)
+}
+
+/// Counts code points in the UTF-16 range `begin..end`.
+fn code_point_count_units(units: &[u16], begin: usize, end: usize) -> Option<i32> {
+    if begin > end || end > units.len() {
+        return None;
+    }
+    let mut count = 0i32;
+    let mut index = begin;
+    while index < end {
+        let unit = units[index] as u32;
+        if (0xD800..=0xDBFF).contains(&unit) && index + 1 < end {
+            let low = units[index + 1] as u32;
+            if (0xDC00..=0xDFFF).contains(&low) {
+                index += 2;
+                count += 1;
+                continue;
+            }
+        }
+        index += 1;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Moves a UTF-16 index by a signed number of code points.
+fn offset_by_code_points_units(units: &[u16], index: usize, offset: i32) -> Option<i32> {
+    if index > units.len() {
+        return None;
+    }
+    let mut at = index;
+    let mut remaining = offset;
+    while remaining > 0 {
+        if at >= units.len() {
+            return None;
+        }
+        let unit = units[at] as u32;
+        if (0xD800..=0xDBFF).contains(&unit) && at + 1 < units.len() {
+            let low = units[at + 1] as u32;
+            if (0xDC00..=0xDFFF).contains(&low) {
+                at += 2;
+                remaining -= 1;
+                continue;
+            }
+        }
+        at += 1;
+        remaining -= 1;
+    }
+    while remaining < 0 {
+        if at == 0 {
+            return None;
+        }
+        at -= 1;
+        let unit = units[at] as u32;
+        if (0xDC00..=0xDFFF).contains(&unit) && at > 0 {
+            let high = units[at - 1] as u32;
+            if (0xD800..=0xDBFF).contains(&high) {
+                at -= 1;
+            }
+        }
+        remaining += 1;
+    }
+    Some(at as i32)
 }
 
 /// Finds a Unicode code point in UTF-16 code units, returning -1 if absent.
