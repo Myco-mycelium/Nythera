@@ -10646,3 +10646,15 @@ the character offset with Java null text and bounds refusals.
 `userprog/classes_builder6.dex` (built by `tools/make_builder6_fixture.py`)
 proves on every boot: all insert value types, char-array and CharSequence
 ranges, null text, builder text by Object, and the two bounds exceptions.
+
+### StringBuilder search and range methods (2026-12-26)
+
+`indexOf` and `lastIndexOf` for String and int, with from-index variants,
+`substring(int)` and `substring(int,int)`, `subSequence` and
+`replace(int,int,String)` now read and change the builder text. `replace`
+clamps the end to the length, and null text and bad bounds throw catchable
+exceptions.
+
+`userprog/classes_builder7.dex` (built by `tools/make_builder7_fixture.py`)
+proves on every boot: both search families, both substring forms,
+`subSequence`, replace, end clamping, and null/bounds exceptions.

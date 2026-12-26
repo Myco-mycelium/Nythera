@@ -4542,6 +4542,246 @@ impl<'a> Vm<'a> {
                     *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
                     return Ok(handle);
                 }
+                (b"indexOf", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        let index = match find_units(&units, &needle, 0) {
+                            Some(value) => value as i32,
+                            None => -1,
+                        };
+                        return Ok(index as u32 as u64);
+                    }
+                    if param == b"I" {
+                        let index = find_code_point(&units, args[0] as u32 as i32, false);
+                        return Ok(index as u32 as u64);
+                    }
+                    return Err(DalvikError::BadArguments);
+                }
+                (b"indexOf", 2, 2) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let from = args[1] as u32 as i32;
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        let start = if from < 0 {
+                            0usize
+                        } else if from as usize > units.len() {
+                            units.len()
+                        } else {
+                            from as usize
+                        };
+                        let index = match find_units(&units, &needle, start) {
+                            Some(value) => value as i32,
+                            None => -1,
+                        };
+                        return Ok(index as u32 as u64);
+                    }
+                    if param == b"I" {
+                        let start = if from < 0 {
+                            0usize
+                        } else if from as usize > units.len() {
+                            return Ok((-1i64) as u64);
+                        } else {
+                            from as usize
+                        };
+                        let index = find_code_point(&units[start..], args[0] as u32 as i32, false);
+                        if index < 0 {
+                            return Ok((-1i64) as u64);
+                        }
+                        return Ok((start as i32 + index) as u32 as u64);
+                    }
+                    return Err(DalvikError::BadArguments);
+                }
+                (b"lastIndexOf", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        let index = match find_units_rev(&units, &needle, units.len()) {
+                            Some(value) => value as i32,
+                            None => -1,
+                        };
+                        return Ok(index as u32 as u64);
+                    }
+                    if param == b"I" {
+                        let index = find_code_point(&units, args[0] as u32 as i32, true);
+                        return Ok(index as u32 as u64);
+                    }
+                    return Err(DalvikError::BadArguments);
+                }
+                (b"lastIndexOf", 2, 2) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let from = args[1] as u32 as i32;
+                    if param == b"Ljava/lang/String;" {
+                        if args[0] == 0 {
+                            return Err(DalvikError::NullReference);
+                        }
+                        let needle_bytes = self
+                            .string_bytes(args[0])
+                            .ok_or(DalvikError::BadArguments)?
+                            .to_vec();
+                        let needle = mutf8_utf16_units(&needle_bytes);
+                        if from < 0 {
+                            return Ok((-1i64) as u64);
+                        }
+                        let start = if from as usize > units.len() {
+                            units.len()
+                        } else {
+                            from as usize
+                        };
+                        let index = match find_units_rev(&units, &needle, start) {
+                            Some(value) => value as i32,
+                            None => -1,
+                        };
+                        return Ok(index as u32 as u64);
+                    }
+                    if param == b"I" {
+                        if from < 0 {
+                            return Ok((-1i64) as u64);
+                        }
+                        let start = if from as usize >= units.len() {
+                            units.len().saturating_sub(1)
+                        } else {
+                            from as usize
+                        };
+                        let code_point = args[0] as u32 as i32;
+                        if code_point < 0 || code_point > 0x10FFFF {
+                            return Ok((-1i64) as u64);
+                        }
+                        if code_point <= 0xFFFF {
+                            let target = code_point as u16;
+                            for index in (0..=start).rev() {
+                                if units[index] == target {
+                                    return Ok(index as u32 as u64);
+                                }
+                            }
+                        } else if units.len() >= 2 {
+                            let value = (code_point - 0x10000) as u32;
+                            let high = (0xD800 + (value >> 10)) as u16;
+                            let low = (0xDC00 + (value & 0x3FF)) as u16;
+                            let max = if start + 1 < units.len() {
+                                start
+                            } else {
+                                units.len() - 2
+                            };
+                            for index in (0..=max).rev() {
+                                if units[index] == high && units[index + 1] == low {
+                                    return Ok(index as u32 as u64);
+                                }
+                            }
+                        }
+                        return Ok((-1i64) as u64);
+                    }
+                    return Err(DalvikError::BadArguments);
+                }
+                (b"substring", 1, 1) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let start = args[0] as u32 as i32;
+                    if start < 0 || start as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let slice = mutf8_from_units(&units[start as usize..]);
+                    return Ok(self.allocate_owned_string(slice));
+                }
+                (b"substring", 2, 2) | (b"subSequence", 2, 2) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let start = args[0] as u32 as i32;
+                    let end = args[1] as u32 as i32;
+                    if start < 0 || end < start || end as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let slice = mutf8_from_units(&units[start as usize..end as usize]);
+                    return Ok(self.allocate_owned_string(slice));
+                }
+                (b"replace", 3, 3) => {
+                    let mut units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    let start = args[0] as u32 as i32;
+                    let end = args[1] as u32 as i32;
+                    if start < 0 || start as usize > units.len() || start > end {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    if args[2] == 0 {
+                        return Err(DalvikError::NullReference);
+                    }
+                    let needle_bytes = self
+                        .string_bytes(args[2])
+                        .ok_or(DalvikError::BadArguments)?
+                        .to_vec();
+                    let needle = mutf8_utf16_units(&needle_bytes);
+                    let clamp_end = if end as usize > units.len() {
+                        units.len()
+                    } else {
+                        end as usize
+                    };
+                    units.splice(start as usize..clamp_end, needle);
+                    let bytes = mutf8_from_units(&units);
+                    let object = self.object_mut(handle)?;
+                    *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    return Ok(handle);
+                }
                 _ => {}
             }
         }
