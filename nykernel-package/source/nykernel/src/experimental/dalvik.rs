@@ -4498,23 +4498,49 @@ impl<'a> Vm<'a> {
                         .map_err(|_| DalvikError::BadDex)?;
                     let third = dex::type_descriptor(self.data, params[2])
                         .map_err(|_| DalvikError::BadDex)?;
-                    if first != b"[C" || second != b"I" || third != b"I" {
+                    if second != b"I" || third != b"I" {
                         return Err(DalvikError::BadArguments);
                     }
-                    let bytes = if args[0] == 0 {
-                        b"null".to_vec()
-                    } else {
-                        let units = self.char_array_units(args[0])?;
-                        let offset = args[1] as u32 as i32;
-                        let count = args[2] as u32 as i32;
-                        if offset < 0
-                            || count < 0
-                            || offset as usize > units.len()
-                            || offset as usize + count as usize > units.len()
+                    let bytes = if first == b"[C" {
+                        if args[0] == 0 {
+                            b"null".to_vec()
+                        } else {
+                            let units = self.char_array_units(args[0])?;
+                            let offset = args[1] as u32 as i32;
+                            let count = args[2] as u32 as i32;
+                            if offset < 0
+                                || count < 0
+                                || offset as usize > units.len()
+                                || offset as usize + count as usize > units.len()
+                            {
+                                return Err(DalvikError::IndexOutOfBounds);
+                            }
+                            mutf8_from_units(&units[offset as usize..offset as usize + count as usize])
+                        }
+                    } else if first == b"Ljava/lang/CharSequence;" {
+                        let units = if args[0] == 0 {
+                            let mut null_units = Vec::with_capacity(4);
+                            null_units.extend_from_slice(&[b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16]);
+                            null_units
+                        } else if let Some(text) = self.string_bytes(args[0]) {
+                            mutf8_utf16_units(text)
+                        } else if let Some(text) = self
+                            .object(args[0])
+                            .ok()
+                            .and_then(|object| object.builder_text.as_ref())
                         {
+                            mutf8_utf16_units(text)
+                        } else {
+                            return Err(DalvikError::BadArguments);
+                        };
+                        let start = args[1] as u32 as i32;
+                        let end = args[2] as u32 as i32;
+                        if start < 0 || end < start || end as usize > units.len() {
                             return Err(DalvikError::IndexOutOfBounds);
                         }
-                        mutf8_from_units(&units[offset as usize..offset as usize + count as usize])
+                        mutf8_from_units(&units[start as usize..end as usize])
+                    } else {
+                        return Err(DalvikError::BadArguments);
                     };
                     let object = self.object_mut(handle)?;
                     object
@@ -4624,6 +4650,14 @@ impl<'a> Vm<'a> {
                         .filter(|byte| (**byte & 0xC0) != 0x80)
                         .count();
                     return Ok(units as u64);
+                }
+                (b"isEmpty", 0, 0) => {
+                    let bytes = self
+                        .object(handle)?
+                        .builder_text
+                        .as_ref()
+                        .ok_or(DalvikError::BadArguments)?;
+                    return Ok(u64::from(bytes.is_empty()));
                 }
                 (b"charAt", 1, 1) => {
                     let bytes = self

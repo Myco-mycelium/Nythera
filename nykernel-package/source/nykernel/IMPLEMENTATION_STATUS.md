@@ -10777,3 +10777,18 @@ trigonometric and inverse trigonometric values, hyperbolic values, `expm1`
 and `log1p`, cube roots including a negative input, radian/degree constants,
 `pow` with integer, fractional and negative bases, `atan2` quadrants, and
 `hypot`.
+
+### StringBuilder range append and isEmpty (2026-12-27)
+
+`StringBuilder.append(CharSequence,int,int)` now appends the real UTF-16 range
+`[start, end)` from a `String`, another synthetic `StringBuilder` or a null
+sequence treated as `"null"`. It throws a catchable
+`IndexOutOfBoundsException` for a negative start, start after end or end past
+the sequence length, and it returns the same builder handle for chaining.
+`StringBuilder.isEmpty()` reports whether the real text buffer is empty.
+
+`userprog/classes_builder9.dex` (built by `tools/make_builder9_fixture.py`)
+proves on every boot: String range append, builder range append, null
+CharSequence range append, Unicode range append, empty range append, three
+bounds exceptions, empty and non-empty `isEmpty`, `isEmpty` after deleting the
+last character, and chained `append` returning the same builder.
