@@ -2369,9 +2369,10 @@ impl<'a> Vm<'a> {
 
     /// String offset and region methods over real MUTF-8 text:
     /// `startsWith(String, int)`, `regionMatches(int, String, int, int)`,
-    /// `regionMatches(boolean, int, String, int, int)` and
-    /// `equalsIgnoreCase(String)`. Case folding matches ASCII letters; other
-    /// code units compare exactly.
+    /// `regionMatches(boolean, int, String, int, int)`, `equalsIgnoreCase(String)`,
+    /// and the no-locale `toUpperCase()`/`toLowerCase()` full Unicode case
+    /// conversion (BMP and supplementary planes). Locale-sensitive rules such
+    /// as Turkish dotted I and Greek final sigma are not applied.
     #[inline(never)]
     fn invoke_string_region(
         &mut self,
@@ -2409,6 +2410,14 @@ impl<'a> Vm<'a> {
                     .zip(right.iter())
                     .all(|(first, second)| fold_unit(*first) == fold_unit(*second));
                 Some(Ok(u64::from(same)))
+            }
+            (b"toUpperCase", 0, 0) | (b"toLowerCase", 0, 0) => {
+                let text = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let converted = case_convert_text(&text, method_name == b"toUpperCase");
+                Some(Ok(self.allocate_owned_string(converted)))
             }
             (b"startsWith", 2, 2) => {
                 if args[0] == 0 {
@@ -5538,13 +5547,59 @@ fn valid_java_decimal(text: &str) -> bool {
     index == bytes.len()
 }
 
-/// ASCII case fold for String case-insensitive comparisons.
+/// Case fold for String case-insensitive comparisons. Uses the Unicode
+/// lowercase mapping when it stays inside one UTF-16 code unit.
 fn fold_unit(unit: u16) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&unit) {
-        unit + 32
-    } else {
-        unit
+    match crate::experimental::case_map::lower(unit as u32) {
+        Some(mapped) if mapped.len == 1 && mapped.units[0] <= 0xFFFF => mapped.units[0] as u16,
+        _ => unit,
     }
+}
+
+/// Appends one Unicode code point as UTF-16 code units.
+fn push_code_point(units: &mut Vec<u16>, cp: u32) {
+    if cp <= 0xFFFF {
+        units.push(cp as u16);
+    } else {
+        let adjusted = cp - 0x10000;
+        units.push((0xD800 + (adjusted >> 10)) as u16);
+        units.push((0xDC00 + (adjusted & 0x3FF)) as u16);
+    }
+}
+
+/// Converts MUTF-8 text with full Unicode case mapping (no locale rules).
+fn case_convert_text(bytes: &[u8], upper: bool) -> Vec<u8> {
+    let units = mutf8_utf16_units(bytes);
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < units.len() {
+        let first = units[index] as u32;
+        let (cp, advance) = if (0xD800..=0xDBFF).contains(&first) && index + 1 < units.len() {
+            let second = units[index + 1] as u32;
+            if (0xDC00..=0xDFFF).contains(&second) {
+                (0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00), 2)
+            } else {
+                (first, 1)
+            }
+        } else {
+            (first, 1)
+        };
+        let mapped = if upper {
+            crate::experimental::case_map::upper(cp)
+        } else {
+            crate::experimental::case_map::lower(cp)
+        };
+        match mapped {
+            Some(mapped) => {
+                for slot in 0..mapped.len as usize {
+                    push_code_point(&mut out, mapped.units[slot]);
+                }
+            }
+            None => out.extend_from_slice(&units[index..index + advance]),
+        }
+        index += advance;
+    }
+    mutf8_from_units(&out)
 }
 
 /// The descriptor a runtime fault would have as a Java exception, or `None`

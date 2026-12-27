@@ -36,6 +36,7 @@ pub mod address_space;
 pub mod caps;
 pub mod chain;
 pub mod crypto;
+pub mod case_map;
 pub mod apk;
 pub mod apk_demo;
 pub mod dalvik;
