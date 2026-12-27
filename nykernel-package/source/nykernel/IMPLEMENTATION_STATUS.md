@@ -10745,3 +10745,17 @@ every boot: ASCII padding, ideographic and em space padding, control
 whitespace, NBSP and figure/narrow NBSP kept, leading and trailing only, an
 all-whitespace strip to empty, and `isBlank` for empty, whitespace-only, text
 and NBSP strings.
+
+### String.valueOf(float) and String.valueOf(double) (2026-12-27)
+
+`String.valueOf(float)` and `String.valueOf(double)` now build real runtime
+strings with Java `Float.toString` / `Double.toString` text. They use the same
+shortest round-trip decimal formatter as `Float.toString`, `Double.toString`
+and `StringBuilder.append(float/double)`: plain decimal text for exponents
+from -3 through 6, `d.dddEexp` otherwise, `0.0` / `-0.0` for signed zeros,
+and `NaN`, `Infinity` and `-Infinity` for special values.
+
+`userprog/classes_strvalueof.dex` (built by `tools/make_strvalueof_fixture.py`)
+proves on every boot: float and double values in plain, scientific, negative
+zero, NaN, positive infinity, negative infinity, small and precision forms,
+including pi and a 17-digit round-trip double.

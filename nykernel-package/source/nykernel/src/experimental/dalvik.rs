@@ -4323,6 +4323,14 @@ impl<'a> Vm<'a> {
                         append_i64_decimal(&mut decimal, args[0] as i64);
                         return Ok(self.allocate_owned_string(decimal));
                     }
+                    b"F" => {
+                        let text = java_float_text(f32::from_bits(args[0] as u32));
+                        return Ok(self.allocate_owned_string(text));
+                    }
+                    b"D" => {
+                        let text = java_double_text(f64::from_bits(args[0]));
+                        return Ok(self.allocate_owned_string(text));
+                    }
                     b"C" => {
                         let text = mutf8_from_units(&[args[0] as u16]);
                         return Ok(self.allocate_owned_string(text));
