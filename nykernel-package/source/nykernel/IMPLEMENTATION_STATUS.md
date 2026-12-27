@@ -10711,3 +10711,22 @@ and lower conversion, the `\u00df` to `SS` expansion, surrogate-pair
 supplementary conversion (Deseret U+10428 to U+10400), Unicode
 `equalsIgnoreCase` for Latin and Greek, the non-expansion `Stra\u00dfe` vs
 `STRASSE` false case, Unicode `regionMatches`, and `equalsIgnoreCase(null)`.
+
+### String case-insensitive compare, contentEquals, repeat and join (2026-12-27)
+
+`String.compareToIgnoreCase(String)` now compares UTF-16 text with the Unicode
+lowercase fold that `equalsIgnoreCase` already uses. `contentEquals(CharSequence)`
+compares text with a `String` or synthetic `StringBuilder` handle and throws a
+catchable `NullPointerException` for null. `String.repeat(int)` repeats the
+real MUTF-8 text, returns an empty string for zero, throws
+`IllegalArgumentException` for a negative count, and throws a catchable
+`OutOfMemoryError` when the result would exceed the 1 MiB runtime string
+limit. Static `String.join(CharSequence, CharSequence...)` reads a real
+`CharSequence[]` array (String and builder elements), uses a String or builder
+delimiter, and throws a catchable `NullPointerException` for a null delimiter,
+null array or null element.
+
+`userprog/classes_strjoin.dex` (built by `tools/make_strjoin_fixture.py`)
+proves on every boot: ASCII, Unicode and length-difference compare,
+`contentEquals` true/false/builder/null, repeat zero/three/Unicode/negative,
+and join basic, empty array, empty element, null delimiter and null element.

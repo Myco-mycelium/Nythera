@@ -72,6 +72,8 @@ pub const MAX_STEPS: u32 = 1_000_000;
 pub const MAX_DEPTH: u32 = 64;
 /// Maximum number of elements one array allocation may request.
 pub const MAX_ARRAY_LENGTH: usize = 65_536;
+/// Maximum bytes one repeated string may allocate.
+pub const MAX_STRING_BYTES: usize = 1_048_576;
 
 const ACC_STATIC: u32 = 0x0000_0008;
 const NO_TYPE: u32 = u32::MAX;
@@ -136,6 +138,8 @@ pub enum DalvikError {
     IllegalArgument,
     /// A charset name given to a String conversion is not supported.
     UnsupportedEncoding,
+    /// A string operation would allocate more than the runtime limit.
+    OutOfMemory,
 }
 
 #[derive(Debug)]
@@ -456,6 +460,17 @@ impl<'a> Vm<'a> {
         }
         let index = object.string_index?;
         dex::string(self.data, index).ok()
+    }
+
+    /// Returns the real UTF-16 text of a String or synthetic StringBuilder
+    /// handle (`CharSequence`), or `None` when the handle has no text.
+    fn char_sequence_units(&self, handle: u64) -> Option<Vec<u16>> {
+        if let Some(bytes) = self.string_bytes(handle) {
+            return Some(mutf8_utf16_units(bytes));
+        }
+        let object = self.object(handle).ok()?;
+        let bytes = object.builder_text.as_ref()?;
+        Some(mutf8_utf16_units(bytes))
     }
 
     fn class_def_index_for_type(&self, type_idx: u32) -> Option<u32> {
@@ -2419,6 +2434,90 @@ impl<'a> Vm<'a> {
                 let converted = case_convert_text(&text, method_name == b"toUpperCase");
                 Some(Ok(self.allocate_owned_string(converted)))
             }
+            (b"compareToIgnoreCase", 1, 1) => {
+                let param = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param != b"Ljava/lang/String;" {
+                    return None;
+                }
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let other_bytes = match self.string_bytes(args[0]) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let text = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let left = mutf8_utf16_units(&text);
+                let right = mutf8_utf16_units(&other_bytes);
+                let shortest = if left.len() < right.len() {
+                    left.len()
+                } else {
+                    right.len()
+                };
+                let mut result: i32 = 0;
+                for index in 0..shortest {
+                    let first = fold_unit(left[index]) as i32;
+                    let second = fold_unit(right[index]) as i32;
+                    if first != second {
+                        result = first - second;
+                        break;
+                    }
+                }
+                if result == 0 {
+                    result = left.len() as i32 - right.len() as i32;
+                }
+                Some(Ok(result as u32 as u64))
+            }
+            (b"contentEquals", 1, 1) => {
+                let param = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param != b"Ljava/lang/CharSequence;" {
+                    return None;
+                }
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let other = match self.char_sequence_units(args[0]) {
+                    Some(value) => value,
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let text = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let units = mutf8_utf16_units(&text);
+                Some(Ok(u64::from(units == other)))
+            }
+            (b"repeat", 1, 1) => {
+                let count = args[0] as u32 as i32;
+                if count < 0 {
+                    return Some(Err(DalvikError::IllegalArgument));
+                }
+                let text = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                if count == 0 || text.is_empty() {
+                    return Some(Ok(self.allocate_owned_string(Vec::new())));
+                }
+                let total = match text.len().checked_mul(count as usize) {
+                    Some(value) if value <= MAX_STRING_BYTES => value,
+                    _ => return Some(Err(DalvikError::OutOfMemory)),
+                };
+                let mut repeated = Vec::with_capacity(total);
+                for _ in 0..count {
+                    repeated.extend_from_slice(&text);
+                }
+                Some(Ok(self.allocate_owned_string(repeated)))
+            }
             (b"startsWith", 2, 2) => {
                 if args[0] == 0 {
                     return Some(Err(DalvikError::NullReference));
@@ -4165,6 +4264,51 @@ impl<'a> Vm<'a> {
         }
         // java.lang.String static factories build real runtime strings.
         if static_call && class_descriptor == b"Ljava/lang/String;" {
+            if method_name == b"join" && params.len() == 2 && args.len() == 2 {
+                let delimiter_type = dex::type_descriptor(self.data, params[0])
+                    .map_err(|_| DalvikError::BadDex)?;
+                let elements_type = dex::type_descriptor(self.data, params[1])
+                    .map_err(|_| DalvikError::BadDex)?;
+                if delimiter_type != b"Ljava/lang/CharSequence;"
+                    || elements_type != b"[Ljava/lang/CharSequence;"
+                {
+                    return Err(DalvikError::ExternalCall(method_idx));
+                }
+                if args[0] == 0 || args[1] == 0 {
+                    return Err(DalvikError::NullReference);
+                }
+                let delimiter = match self.char_sequence_units(args[0]) {
+                    Some(value) => value,
+                    None => return Err(DalvikError::BadArguments),
+                };
+                let (array_type, elements) = match self.object(args[1]) {
+                    Ok(object) => (object.array_type, object.array.clone()),
+                    Err(error) => return Err(error),
+                };
+                let array_type = array_type.ok_or(DalvikError::NotAnArray)?;
+                let descriptor = dex::type_descriptor(self.data, array_type)
+                    .map_err(|_| DalvikError::BadDex)?;
+                if descriptor != b"[Ljava/lang/CharSequence;" {
+                    return Err(DalvikError::BadArguments);
+                }
+                let elements = elements.ok_or(DalvikError::NotAnArray)?;
+                let mut units = Vec::new();
+                for (index, element) in elements.iter().enumerate() {
+                    if *element == 0 {
+                        return Err(DalvikError::NullReference);
+                    }
+                    if index > 0 {
+                        units.extend_from_slice(&delimiter);
+                    }
+                    let text = match self.char_sequence_units(*element) {
+                        Some(value) => value,
+                        None => return Err(DalvikError::BadArguments),
+                    };
+                    units.extend_from_slice(&text);
+                }
+                let bytes = mutf8_from_units(&units);
+                return Ok(self.allocate_owned_string(bytes));
+            }
             if method_name == b"valueOf" && params.len() == 1 && args.len() == 1 {
                 let param = dex::type_descriptor(self.data, params[0])
                     .map_err(|_| DalvikError::BadDex)?;
@@ -5631,6 +5775,7 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::UnsupportedEncoding => {
                 Some(b"Ljava/io/UnsupportedEncodingException;")
             }
+            DalvikError::OutOfMemory => Some(b"Ljava/lang/OutOfMemoryError;"),
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
     }
