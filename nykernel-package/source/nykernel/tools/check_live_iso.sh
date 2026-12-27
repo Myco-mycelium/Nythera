@@ -25,7 +25,8 @@
 #                 two lines back to back), the error and limit paths (unknown
 #                 command, save with no text, overwrite, long file name, full 16-file
 #                 table, fill to 4096 bytes and 4097 refused, fill with no name, count 0
-#                 and count 65537 refused, 32 KiB total full), and
+#                 and count 65537 refused, 32 KiB total full, a filled file read
+#                 back with the mem counters showing its file count and bytes), and
 #                 a save/read/list/delete sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
@@ -850,20 +851,6 @@ wait_serial() {
     return 1
 }
 
-# Counts matches in the whole log; use inside wait_serial_only_new for a
-# repeated line instead.
-wait_serial_count() {
-    local want="$1" n="$2" spins=240 got
-    while [[ $spins -gt 0 ]]; do
-        got="$(grep -aFc "$want" "$QEMU_LOG" 2>/dev/null || true)"
-        [[ "${got:-0}" -ge "$n" ]] && return 0
-        kill -0 "$QEMU_PID" 2>/dev/null || return 1
-        sleep 0.25
-        spins=$((spins - 1))
-    done
-    return 1
-}
-
 # Read the last live panels line from the serial log and return one panel
 # token (name=x,y,w,h or name=none).
 panel_spec() {
@@ -1575,6 +1562,28 @@ memfs_console_check() {
         wait_serial "memfs: list -- 0 file(s), 0 bytes, names: none" || failure="the filesystem was not empty after the total-space cleanup"
     fi
     if [[ -z "$failure" ]]; then
+        # A filled file reads back as its 'x' text, and the mem counters show
+        # its file count and bytes until it is deleted.
+        send_console_line "fill probe 32"
+        wait_serial "memfs: filled probe (32 bytes)" || failure="fill did not store probe (32 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read probe"
+        wait_serial "memfs: read probe (32 bytes): xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" || failure="read did not return the 32 filled bytes of probe"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 1 (32 bytes), tasks " || failure="mem did not show the 1 file and 32 bytes of probe"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete probe"
+        wait_serial "memfs: deleted probe" || failure="delete did not remove probe"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 0 (0 bytes), tasks " || failure="mem did not show 0 files and 0 bytes after deleting probe"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1738,7 +1747,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
