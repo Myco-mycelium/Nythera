@@ -816,10 +816,42 @@ qemu_select_tablet() {
     qemu_wait_log "device-mode: tablet (source: kernel cmdline)" 300
 }
 
-wait_serial() {
-    qemu_wait_log "$1" 60
+# Serial-wait mode. By default wait_serial looks at the whole serial log.
+# After wait_serial_only_new it starts at SERIAL_OFFSET, the byte just past
+# the newline of the last matched line, so old identical lines cannot pass a
+# later check. wait_serial_all returns to the whole-log mode.
+SERIAL_OFFSET=""
+wait_serial_all() {
+    SERIAL_OFFSET=""
+}
+wait_serial_only_new() {
+    SERIAL_OFFSET=0
 }
 
+wait_serial() {
+    if [[ -z "$SERIAL_OFFSET" ]]; then
+        qemu_wait_log "$1" 60
+        return
+    fi
+    local want="$1" spins=240 rel abs rest
+    while [[ $spins -gt 0 ]]; do
+        rel="$(tail -c "+$((SERIAL_OFFSET + 1))" "$QEMU_LOG" 2>/dev/null | grep -aboF -m1 -- "$want" 2>/dev/null | head -n 1 | cut -d: -f1)"
+        if [[ -n "$rel" ]]; then
+            abs=$((SERIAL_OFFSET + rel))
+            rest="$(tail -c "+$((abs + 1))" "$QEMU_LOG" 2>/dev/null | head -n 1 | wc -c)"
+            rest="${rest// /}"
+            SERIAL_OFFSET=$((abs + rest))
+            return 0
+        fi
+        kill -0 "$QEMU_PID" 2>/dev/null || return 1
+        sleep 0.25
+        spins=$((spins - 1))
+    done
+    return 1
+}
+
+# Counts matches in the whole log; use inside wait_serial_only_new for a
+# repeated line instead.
 wait_serial_count() {
     local want="$1" n="$2" spins=240 got
     while [[ $spins -gt 0 ]]; do
@@ -1248,6 +1280,7 @@ memfs_console_check() {
         bad "the filesystem check: QEMU exited before F2 was sent (see $qlog)"
         return 1
     fi
+    wait_serial_only_new
 
     local failure="" notes_spec saved_diff="" cleared_diff=""
     notes_spec="$(panel_spec notes 2>/dev/null || true)"
@@ -1299,7 +1332,7 @@ memfs_console_check() {
     fi
     if [[ -z "$failure" ]]; then
         monitor_sendkey f3
-        wait_serial_count "memfs: key has no character in this console" 2 || failure="a second unsupported key gave no console message"
+        wait_serial "memfs: key has no character in this console" || failure="a second unsupported key gave no console message"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "save sym?1.txt A/B*C'D\\E"
@@ -1539,7 +1572,7 @@ memfs_console_check() {
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "list"
-        wait_serial_count "memfs: list -- 0 file(s), 0 bytes, names: none" 2 || failure="the filesystem was not empty after the total-space cleanup"
+        wait_serial "memfs: list -- 0 file(s), 0 bytes, names: none" || failure="the filesystem was not empty after the total-space cleanup"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
@@ -1616,7 +1649,7 @@ memfs_console_check() {
         monitor_sendkey down
         sleep 0.2
         monitor_sendkey ret
-        wait_serial_count "memfs: saved h2.txt (3 bytes)" 2 || failure="Up/Up/Down history did not recall save h2.txt"
+        wait_serial "memfs: saved h2.txt (3 bytes)" || failure="Up/Up/Down history did not recall save h2.txt"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "delete h1.txt"
@@ -1642,7 +1675,7 @@ memfs_console_check() {
         monitor_sendkey up
         sleep 0.2
         monitor_sendkey ret
-        wait_serial_count "memfs: read notes.txt (13 bytes): Hello_world-1" 2 || failure="Up did not recall the last command"
+        wait_serial "memfs: read notes.txt (13 bytes): Hello_world-1" || failure="Up did not recall the last command"
     fi
     if [[ -z "$failure" ]]; then
         send_console_text "save notes.txt Hello_world-X"
@@ -1653,7 +1686,7 @@ memfs_console_check() {
         monitor_sendkey 1
         sleep 0.2
         monitor_sendkey ret
-        wait_serial_count "memfs: saved notes.txt (13 bytes)" 2 || failure="Left/Delete editing did not save notes.txt (13 bytes)"
+        wait_serial "memfs: saved notes.txt (13 bytes)" || failure="Left/Delete editing did not save notes.txt (13 bytes)"
     fi
     if [[ -z "$failure" ]]; then
         monitor_sendkey esc
@@ -1674,7 +1707,7 @@ memfs_console_check() {
     fi
     if [[ -z "$failure" ]]; then
         monitor_sendkey f2
-        wait_serial_count "shell: file console opened" 2 || failure="sendkey f2 did not reopen the file console"
+        wait_serial "shell: file console opened" || failure="sendkey f2 did not reopen the file console"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "delete notes.txt"
@@ -1700,6 +1733,7 @@ memfs_console_check() {
     fi
 
     qemu_monitor_stop
+    wait_serial_all
     if [[ -n "$failure" ]]; then
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
@@ -1738,6 +1772,7 @@ memfs_recents_check() {
         bad "the recents check: QEMU exited before F2 was sent (see $qlog)"
         return 1
     fi
+    wait_serial_only_new
 
     local failure="" recents_spec saved_diff="" cleared_diff=""
     recents_spec="$(panel_spec recents 2>/dev/null || true)"
@@ -1774,7 +1809,7 @@ memfs_recents_check() {
     fi
     if [[ -z "$failure" ]]; then
         monitor_sendkey f2
-        wait_serial_count "shell: file console opened" 2 || failure="sendkey f2 did not reopen the file console"
+        wait_serial "shell: file console opened" || failure="sendkey f2 did not reopen the file console"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "delete notes.txt"
@@ -1796,6 +1831,7 @@ memfs_recents_check() {
     fi
 
     qemu_monitor_stop
+    wait_serial_all
     if [[ -n "$failure" ]]; then
         bad "the recent files check failed: $failure (log $log, qemu log $qlog)"
         return 1
