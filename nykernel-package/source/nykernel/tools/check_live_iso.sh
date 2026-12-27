@@ -1498,6 +1498,31 @@ memfs_console_check() {
         wait_serial "memfs: delete abcdefghijklmnopqrstuvwxyzabcdefg failed: file name is too long" || failure="delete refused a 33-byte name with the wrong error"
     fi
     if [[ -z "$failure" ]]; then
+        # Names match exactly: different case is a different, missing file.
+        send_console_line "save Big.txt Case"
+        wait_serial "memfs: saved Big.txt (4 bytes)" || failure="save did not store Big.txt (4 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read big.txt"
+        wait_serial "memfs: read big.txt failed: not found" || failure="read of big.txt did not report not found"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete big.txt"
+        wait_serial "memfs: delete big.txt failed: not found" || failure="delete of big.txt did not report not found"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 4 bytes, names: Big.txt" || failure="list after the big.txt refusals did not show only Big.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read Big.txt"
+        wait_serial "memfs: read Big.txt (4 bytes): Case" || failure="read did not return Big.txt by its exact name"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete Big.txt"
+        wait_serial "memfs: deleted Big.txt" || failure="the case check did not delete Big.txt"
+    fi
+    if [[ -z "$failure" ]]; then
         # memfs holds at most 16 files: 16 saves succeed and the 17th is refused.
         local i
         for i in $(seq 1 16); do
@@ -1785,7 +1810,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, empty-name read and delete refused, a 33-byte name refused on read and delete, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
