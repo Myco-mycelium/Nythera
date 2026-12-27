@@ -63,6 +63,7 @@ static BUILDER8_DEX: &[u8] = include_bytes!("../../userprog/classes_builder8.dex
 static STRCHARSET_DEX: &[u8] = include_bytes!("../../userprog/classes_strcharset.dex");
 static STRCASE_DEX: &[u8] = include_bytes!("../../userprog/classes_strcase.dex");
 static STRJOIN_DEX: &[u8] = include_bytes!("../../userprog/classes_strjoin.dex");
+static STRIP_DEX: &[u8] = include_bytes!("../../userprog/classes_strip.dex");
 static LOG_DEX: &[u8] = include_bytes!("../../userprog/classes_log.dex");
 static BOOLEAN_DEX: &[u8] = include_bytes!("../../userprog/classes_boolean.dex");
 static INTRADIX_DEX: &[u8] = include_bytes!("../../userprog/classes_intradix.dex");
@@ -1372,6 +1373,53 @@ fn run_strjoin() -> bool {
     let ok = passed == cases.len();
     serial_println!(
         "  experimental apk-demo: Dalvik String join -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_strstrip() -> bool {
+    let mut vm = match Vm::new(STRIP_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strip.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StripFlow;";
+    let cases: [(&[u8], u64); 13] = [
+        (b"stripBasic", 1),
+        (b"stripUnicode", 1),
+        (b"stripControls", 1),
+        (b"stripNbsp", 1),
+        (b"stripFigureNbsp", 1),
+        (b"stripLeadingCase", 1),
+        (b"stripTrailingCase", 1),
+        (b"stripAll", 1),
+        (b"isBlankEmpty", 1),
+        (b"isBlankSpaces", 1),
+        (b"isBlankText", 0),
+        (b"isBlankNbsp", 0),
+        (b"isBlankSpacesOnly", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: String strip case {} FAILED: {:?}",
+                text,
+                result
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik String strip -- {}/{} cases passed -- {}",
         passed,
         cases.len(),
         verdict(ok)
@@ -2821,6 +2869,7 @@ pub fn run() -> bool {
     let strcharset_ok = run_strcharset();
     let strcase_ok = run_strcase();
     let strjoin_ok = run_strjoin();
+    let strstrip_ok = run_strstrip();
     let integer_ok = run_integer();
     let long_ok = run_long();
     let intradix_ok = run_intradix();
@@ -2876,6 +2925,7 @@ pub fn run() -> bool {
         && strcharset_ok
         && strcase_ok
         && strjoin_ok
+        && strstrip_ok
         && integer_ok
         && long_ok
         && intradix_ok
@@ -2908,7 +2958,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik String charset {}, Dalvik String case {}, Dalvik String join {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik String charset {}, Dalvik String case {}, Dalvik String join {}, Dalvik String strip {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -2933,6 +2983,7 @@ pub fn run() -> bool {
         verdict(strcharset_ok),
         verdict(strcase_ok),
         verdict(strjoin_ok),
+        verdict(strstrip_ok),
         verdict(integer_ok),
         verdict(long_ok),
         verdict(intradix_ok),

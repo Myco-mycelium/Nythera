@@ -10730,3 +10730,18 @@ null array or null element.
 proves on every boot: ASCII, Unicode and length-difference compare,
 `contentEquals` true/false/builder/null, repeat zero/three/Unicode/negative,
 and join basic, empty array, empty element, null delimiter and null element.
+
+### Whitespace-aware String strip and isBlank (2026-12-27)
+
+`String.strip()`, `stripLeading()`, `stripTrailing()` and `isBlank()` now
+follow Java's `Character.isWhitespace` rules over UTF-16 text: the control
+whitespace characters (`\t` through `\r`, U+001C through U+001F), the Unicode
+space separators except the three non-breaking spaces (U+00A0, U+2007,
+U+202F), and the line and paragraph separators (U+2028, U+2029). `trim()`
+keeps its Java <= U+0020 rule.
+
+`userprog/classes_strip.dex` (built by `tools/make_strip_fixture.py`) proves on
+every boot: ASCII padding, ideographic and em space padding, control
+whitespace, NBSP and figure/narrow NBSP kept, leading and trailing only, an
+all-whitespace strip to empty, and `isBlank` for empty, whitespace-only, text
+and NBSP strings.

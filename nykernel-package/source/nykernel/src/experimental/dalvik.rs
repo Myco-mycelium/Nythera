@@ -5424,6 +5424,29 @@ impl<'a> Vm<'a> {
                     let text = mutf8_from_units(&units[start..end]);
                     return Ok(self.allocate_owned_string(text));
                 }
+                (b"strip", 0, 0) | (b"stripLeading", 0, 0) | (b"stripTrailing", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let mut start = 0usize;
+                    let mut end = units.len();
+                    if method_name != b"stripTrailing" {
+                        while start < end && is_java_whitespace(units[start]) {
+                            start += 1;
+                        }
+                    }
+                    if method_name != b"stripLeading" {
+                        while end > start && is_java_whitespace(units[end - 1]) {
+                            end -= 1;
+                        }
+                    }
+                    let text = mutf8_from_units(&units[start..end]);
+                    return Ok(self.allocate_owned_string(text));
+                }
+                (b"isBlank", 0, 0) => {
+                    let blank = mutf8_utf16_units(&bytes)
+                        .into_iter()
+                        .all(is_java_whitespace);
+                    return Ok(if blank { 1 } else { 0 });
+                }
                 (b"replace", 2, 2) => {
                     let param0 = dex::type_descriptor(self.data, params[0])
                         .map_err(|_| DalvikError::BadDex)?;
@@ -5689,6 +5712,27 @@ fn valid_java_decimal(text: &str) -> bool {
         }
     }
     index == bytes.len()
+}
+
+/// Java's `Character.isWhitespace(int)` for one UTF-16 code unit: the control
+/// whitespace characters, the Unicode space separators except the three
+/// non-breaking spaces (U+00A0, U+2007, U+202F), and the line and paragraph
+/// separators. Used by `String.strip`, `stripLeading`, `stripTrailing` and
+/// `isBlank`.
+fn is_java_whitespace(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0009..=0x000D
+            | 0x001C..=0x001F
+            | 0x0020
+            | 0x1680
+            | 0x2000..=0x2006
+            | 0x2008..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x205F
+            | 0x3000
+    )
 }
 
 /// Case fold for String case-insensitive comparisons. Uses the Unicode
