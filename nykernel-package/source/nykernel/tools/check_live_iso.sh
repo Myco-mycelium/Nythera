@@ -26,7 +26,8 @@
 #                 command, save with no text, overwrite, long file name, full 16-file
 #                 table, fill to 4096 bytes and 4097 refused, fill with no name, count 0
 #                 and count 65537 refused, 32 KiB total full, a filled file read
-#                 back with the mem counters showing its file count and bytes), and
+#                 back with the mem counters showing its file count and bytes,
+#                 remaining refusals and their order), and
 #                 a save/read/list/delete sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
 #                 line. It closes the console while notes.txt exists and
@@ -1436,6 +1437,14 @@ memfs_console_check() {
         wait_serial "memfs: save failed: file name is empty" || failure="save with no name or text gave no error"
     fi
     if [[ -z "$failure" ]]; then
+        send_console_line "read"
+        wait_serial "memfs: read failed: file name is empty" || failure="read with no name gave no error"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete"
+        wait_serial "memfs: delete failed: file name is empty" || failure="delete with no name gave no error"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save empty.txt"
         wait_serial "memfs: saved empty.txt (0 bytes)" || failure="save with no text did not store a 0-byte file"
     fi
@@ -1481,6 +1490,14 @@ memfs_console_check() {
         wait_serial "memfs: save abcdefghijklmnopqrstuvwxyzabcdefg failed: file name is too long" || failure="a 33-byte file name was not refused as too long"
     fi
     if [[ -z "$failure" ]]; then
+        send_console_line "read abcdefghijklmnopqrstuvwxyzabcdefg"
+        wait_serial "memfs: read abcdefghijklmnopqrstuvwxyzabcdefg failed: file name is too long" || failure="read refused a 33-byte name with the wrong error"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete abcdefghijklmnopqrstuvwxyzabcdefg"
+        wait_serial "memfs: delete abcdefghijklmnopqrstuvwxyzabcdefg failed: file name is too long" || failure="delete refused a 33-byte name with the wrong error"
+    fi
+    if [[ -z "$failure" ]]; then
         # memfs holds at most 16 files: 16 saves succeed and the 17th is refused.
         local i
         for i in $(seq 1 16); do
@@ -1491,6 +1508,17 @@ memfs_console_check() {
     if [[ -z "$failure" ]]; then
         send_console_line "save f17 x"
         wait_serial "memfs: save f17 failed: file table is full" || failure="a 17th file was not refused when the file table was full"
+    fi
+    if [[ -z "$failure" ]]; then
+        # Size is checked before the table: a too-large fill into a full table
+        # names the size, not the table.
+        send_console_line "fill f17 4097"
+        wait_serial "memfs: fill f17 failed: file is too large" || failure="size was not refused before the file table on a full table"
+    fi
+    if [[ -z "$failure" ]]; then
+        # Replacing an existing file still works when the table is full.
+        send_console_line "save f1 y"
+        wait_serial "memfs: saved f1 (1 bytes)" || failure="replacing f1 was refused when the file table was full"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "list"
@@ -1546,6 +1574,12 @@ memfs_console_check() {
     if [[ -z "$failure" ]]; then
         send_console_line "fill sp9 1"
         wait_serial "memfs: fill sp9 failed: filesystem has no space" || failure="a file was not refused when the 32 KiB filesystem was full"
+    fi
+    if [[ -z "$failure" ]]; then
+        # Size is checked before total space: a too-large fill into a full
+        # filesystem names the size, not the space.
+        send_console_line "fill sp9 4097"
+        wait_serial "memfs: fill sp9 failed: file is too large" || failure="size was not refused before total space on a full filesystem"
     fi
     if [[ -z "$failure" ]]; then
         send_console_line "list"
@@ -1727,6 +1761,10 @@ memfs_console_check() {
         wait_serial "memfs: read notes.txt failed: not found" || failure="read after delete did not report not found"
     fi
     if [[ -z "$failure" ]]; then
+        send_console_line "delete notes.txt"
+        wait_serial "memfs: delete notes.txt failed: not found" || failure="delete of a missing file did not report not found"
+    fi
+    if [[ -z "$failure" ]]; then
         monitor_sendkey esc
         wait_serial "shell: panels refreshed (targeted; notes:none; recents:none)" || failure="closing the console after delete did not refresh the panels"
     fi
@@ -1747,7 +1785,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, empty-name read and delete refused, a 33-byte name refused on read and delete, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
