@@ -511,10 +511,12 @@ fn run_console_command(console: &mut Console) {
                     ),
                 },
                 None => {
-                    push_output(&mut console.output, b"fill needs a count from 1 to 65536");
+                    let msg = format!("fill needs a count from 1 to {}", FILL_MAX_COUNT);
+                    push_output(&mut console.output, msg.as_bytes());
                     crate::serial_println!(
-                        "memfs: fill {} failed: count must be 1 to 65536",
-                        name_str
+                        "memfs: fill {} failed: count must be 1 to {}",
+                        name_str,
+                        FILL_MAX_COUNT
                     );
                 }
             }
