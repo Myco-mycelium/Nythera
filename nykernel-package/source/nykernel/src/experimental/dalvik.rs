@@ -65,6 +65,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::experimental::dex::{self, DecodedCode, Instruction, IndexSpace};
+use crate::experimental::math_soft;
 
 /// Maximum instructions one method activation may execute.
 pub const MAX_STEPS: u32 = 1_000_000;
@@ -3886,6 +3887,74 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// java.lang.Math double transcendental helpers backed by pure software
+    /// arithmetic in `math_soft`. Kept out of `invoke_external` so the
+    /// unoptimized kernel build does not add these locals to that frame.
+    #[inline(never)]
+    fn invoke_math_soft(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if !static_call || class_descriptor != b"Ljava/lang/Math;" || params.len() != args.len()
+        {
+            return None;
+        }
+        if params.is_empty() {
+            return None;
+        }
+        let param0 = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if params.len() == 1 && param0 == b"D" {
+            let x = f64::from_bits(args[0]);
+            let result = match method_name {
+                b"exp" => math_soft::exp(x),
+                b"log" => math_soft::log(x),
+                b"log10" => math_soft::log10(x),
+                b"sin" => math_soft::sin(x),
+                b"cos" => math_soft::cos(x),
+                b"tan" => math_soft::tan(x),
+                b"asin" => math_soft::asin(x),
+                b"acos" => math_soft::acos(x),
+                b"atan" => math_soft::atan(x),
+                b"sinh" => math_soft::sinh(x),
+                b"cosh" => math_soft::cosh(x),
+                b"tanh" => math_soft::tanh(x),
+                b"expm1" => math_soft::expm1(x),
+                b"log1p" => math_soft::log1p(x),
+                b"cbrt" => math_soft::cbrt(x),
+                b"toRadians" => math_soft::to_radians(x),
+                b"toDegrees" => math_soft::to_degrees(x),
+                _ => return None,
+            };
+            return Some(Ok(result.to_bits()));
+        }
+        if params.len() == 2 && param0 == b"D" {
+            let param1 = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if param1 != b"D" {
+                return None;
+            }
+            let x = f64::from_bits(args[0]);
+            let y = f64::from_bits(args[1]);
+            let result = match method_name {
+                b"pow" => math_soft::pow(x, y),
+                b"atan2" => math_soft::atan2(x, y),
+                b"hypot" => math_soft::hypot(x, y),
+                _ => return None,
+            };
+            return Some(Ok(result.to_bits()));
+        }
+        None
+    }
+
     /// The kernel's small native method bridge. Only methods whose effect the
     /// kernel can really perform are served; everything else is refused.
     #[allow(clippy::too_many_arguments)]
@@ -3969,6 +4038,11 @@ impl<'a> Vm<'a> {
         }
         if let Some(result) =
             self.invoke_math(class_descriptor, method_name, params, args, static_call)
+        {
+            return result;
+        }
+        if let Some(result) =
+            self.invoke_math_soft(class_descriptor, method_name, params, args, static_call)
         {
             return result;
         }

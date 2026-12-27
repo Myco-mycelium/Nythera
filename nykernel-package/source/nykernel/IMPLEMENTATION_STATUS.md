@@ -10759,3 +10759,21 @@ and `NaN`, `Infinity` and `-Infinity` for special values.
 proves on every boot: float and double values in plain, scientific, negative
 zero, NaN, positive infinity, negative infinity, small and precision forms,
 including pi and a 17-digit round-trip double.
+
+### Pure software Math transcendentals (2026-12-27)
+
+`Math.exp`, `log`, `log10`, `pow`, `sin`, `cos`, `tan`, `asin`, `acos`,
+`atan`, `atan2`, `sinh`, `cosh`, `tanh`, `expm1`, `log1p`, `cbrt`, `hypot`,
+`toRadians` and `toDegrees` now run in the Dalvik core without SSE, libm or
+hardware math instructions. The new `src/experimental/math_soft.rs` module
+uses double-double intermediate values (about 106 bits) over the kernel's
+soft-float `f64` arithmetic: range reduction against truncated `pi/2` and
+`ln 2` constants, Taylor series for the reduced arguments, and exact integer
+rounding for the square root path.
+
+`userprog/classes_mathsoft.dex` (built by `tools/make_mathsoft_fixture.py`)
+proves on every boot: exponential and logarithm values, base-10 logarithms,
+trigonometric and inverse trigonometric values, hyperbolic values, `expm1`
+and `log1p`, cube roots including a negative input, radian/degree constants,
+`pow` with integer, fractional and negative bases, `atan2` quadrants, and
+`hypot`.

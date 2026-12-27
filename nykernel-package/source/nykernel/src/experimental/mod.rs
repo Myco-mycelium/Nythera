@@ -40,6 +40,7 @@ pub mod case_map;
 pub mod apk;
 pub mod apk_demo;
 pub mod dalvik;
+pub mod math_soft;
 pub mod dex;
 pub mod dex_demo;
 pub mod elf;
