@@ -10792,3 +10792,28 @@ proves on every boot: String range append, builder range append, null
 CharSequence range append, Unicode range append, empty range append, three
 bounds exceptions, empty and non-empty `isEmpty`, `isEmpty` after deleting the
 last character, and chained `append` returning the same builder.
+
+### Locale-sensitive String case and java.util.Locale (2026-12-27)
+
+`String.toUpperCase(Locale)` and `String.toLowerCase(Locale)` now apply the
+real locale rules for the default `Java` mappings. Turkish and Azeri (`tr`,
+`az`) map `i` to `İ`, `I` to `ı`, and remove the combining dot above after
+`I`. Greek (`el`) lowercases `Σ` to final sigma `ς` only when a cased letter
+precedes it and no cased letter follows, skipping case-ignorable marks.
+Lithuanian (`lt`) inserts the dot above after `I`/`J` before an accent and
+expands precomposed `Ì`, `Í`, `Ĩ`. Other locales use the full Unicode
+mapping.
+
+A synthetic `java.util.Locale` now supports the `ROOT`, `US`, `ENGLISH` and
+other common static constants, `forLanguageTag(String)` including empty and
+invalid tags, `getDefault()` (fixed to `en-US`), the `(String)` and
+`(String, String)` constructors, `getLanguage()`, `getCountry()`,
+`toString()`, `toLanguageTag()` and `equals(Object)`.
+
+`userprog/classes_strlocale.dex` (built by `tools/make_strlocale_fixture.py`)
+proves 31 cases on every boot: Turkish and Azeri dotted/dotless I in single
+characters and words, Turkish dot-above removal, Greek final sigma at the end,
+middle, alone, doubled and before punctuation, Greek uppercase, Lithuanian
+dot insertion with accents and precomposed characters, root/US/English
+fallbacks, locale tag parsing, constructors, default locale, equality, root
+language and invalid tag handling.

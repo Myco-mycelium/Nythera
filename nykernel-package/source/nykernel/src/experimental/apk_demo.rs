@@ -62,6 +62,7 @@ static BUILDER6_DEX: &[u8] = include_bytes!("../../userprog/classes_builder6.dex
 static BUILDER7_DEX: &[u8] = include_bytes!("../../userprog/classes_builder7.dex");
 static BUILDER8_DEX: &[u8] = include_bytes!("../../userprog/classes_builder8.dex");
 static BUILDER9_DEX: &[u8] = include_bytes!("../../userprog/classes_builder9.dex");
+static STRLOCALE_DEX: &[u8] = include_bytes!("../../userprog/classes_strlocale.dex");
 static STRCHARSET_DEX: &[u8] = include_bytes!("../../userprog/classes_strcharset.dex");
 static STRCASE_DEX: &[u8] = include_bytes!("../../userprog/classes_strcase.dex");
 static STRJOIN_DEX: &[u8] = include_bytes!("../../userprog/classes_strjoin.dex");
@@ -1264,6 +1265,71 @@ fn run_builder9() -> bool {
     let ok = passed == cases.len();
     serial_println!(
         "  experimental apk-demo: Dalvik StringBuilder append range -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_strlocale() -> bool {
+    let mut vm = match Vm::new(STRLOCALE_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!("  experimental apk-demo: FAILED to load classes_strlocale.dex: {:?}", error);
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StrLocaleFlow;";
+    let cases: [(&[u8], u64); 31] = [
+        (b"turkishLowerDotless", 1),
+        (b"turkishUpperDotted", 1),
+        (b"turkishLowerDotted", 1),
+        (b"turkishUpperDotless", 1),
+        (b"turkishWordLower", 1),
+        (b"turkishWordUpper", 1),
+        (b"turkishLowerDotAbove", 1),
+        (b"azeriLowerDotless", 1),
+        (b"azeriUpperDotted", 1),
+        (b"greekFinalSigmaEnd", 1),
+        (b"greekFinalSigmaMiddle", 1),
+        (b"greekSigmaAlone", 1),
+        (b"greekDoubleSigma", 1),
+        (b"greekSigmaPunct", 1),
+        (b"greekUpper", 1),
+        (b"lithuanianLowerIDot", 1),
+        (b"lithuanianLowerJDot", 1),
+        (b"lithuanianLowerIgrave", 1),
+        (b"lithuanianLowerPlain", 1),
+        (b"rootLowerI", 1),
+        (b"usUpperSharp", 1),
+        (b"englishLower", 1),
+        (b"localeTagParsing", 1),
+        (b"localeConstructorRegion", 1),
+        (b"localeConstructorLanguage", 1),
+        (b"localeDefault", 1),
+        (b"localeEquals", 1),
+        (b"localeRootNotEqual", 0),
+        (b"localeEmptyTag", 1),
+        (b"localeRootLanguageEmpty", 1),
+        (b"localeInvalidTag", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: String locale case {} FAILED: {:?}",
+                text,
+                result
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik String locale case -- {}/{} cases passed -- {}",
         passed,
         cases.len(),
         verdict(ok)
@@ -3038,6 +3104,7 @@ pub fn run() -> bool {
     let builder7_ok = run_builder7();
     let builder8_ok = run_builder8();
     let builder9_ok = run_builder9();
+    let strlocale_ok = run_strlocale();
     let strcharset_ok = run_strcharset();
     let strcase_ok = run_strcase();
     let strjoin_ok = run_strjoin();
@@ -3097,6 +3164,7 @@ pub fn run() -> bool {
         && builder7_ok
         && builder8_ok
         && builder9_ok
+        && strlocale_ok
         && strcharset_ok
         && strcase_ok
         && strjoin_ok
@@ -3135,7 +3203,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik String case {}, Dalvik String join {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -3158,6 +3226,7 @@ pub fn run() -> bool {
         verdict(builder7_ok),
         verdict(builder8_ok),
         verdict(builder9_ok),
+        verdict(strlocale_ok),
         verdict(strcharset_ok),
         verdict(strcase_ok),
         verdict(strjoin_ok),

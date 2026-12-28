@@ -155,6 +155,9 @@ struct Object {
     owned_string: Option<Vec<u8>>,
     /// Set for a synthetic `java.lang.StringBuilder` handle: its byte buffer.
     builder_text: Option<Vec<u8>>,
+    /// Set for a synthetic `java.util.Locale` handle: its normalized language tag
+    /// (empty for the root locale, for example `tr` or `en-US`).
+    locale_tag: Option<Vec<u8>>,
     /// Set for a synthetic external-class handle (not defined in the DEX).
     external_class: Option<&'static [u8]>,
     /// Set for a boxed wrapper handle (Integer/Long/Boolean): its raw value.
@@ -300,6 +303,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            locale_tag: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -318,6 +322,7 @@ impl<'a> Vm<'a> {
             string_index: Some(string_index),
             owned_string: None,
             builder_text: None,
+            locale_tag: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -336,7 +341,27 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: Some(Vec::new()),
+            locale_tag: None,
             external_class: Some(b"Ljava/lang/StringBuilder;"),
+            boxed_value: None,
+            array: None,
+            array_type: None,
+            class_object: None,
+            exception_descriptor: None,
+            monitor_depth: 0,
+        });
+        self.heap.len() as u64
+    }
+
+    fn allocate_locale(&mut self, tag: Vec<u8>) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            owned_string: None,
+            builder_text: None,
+            locale_tag: Some(tag),
+            external_class: Some(b"Ljava/util/Locale;"),
             boxed_value: None,
             array: None,
             array_type: None,
@@ -354,6 +379,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            locale_tag: None,
             external_class: Some(descriptor),
             boxed_value: Some(value),
             array: None,
@@ -372,6 +398,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: Some(bytes),
             builder_text: None,
+            locale_tag: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -394,6 +421,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            locale_tag: None,
             external_class: None,
             boxed_value: None,
             array: Some(data),
@@ -412,6 +440,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            locale_tag: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -936,6 +965,8 @@ impl<'a> Vm<'a> {
                                 regs[a] = self.allocate_string_builder();
                             } else if descriptor == b"Ljava/lang/String;" {
                                 regs[a] = self.allocate_owned_string(Vec::new());
+                            } else if descriptor == b"Ljava/util/Locale;" {
+                                regs[a] = self.allocate_locale(Vec::new());
                             } else if descriptor == b"Ljava/lang/Integer;"
                                 || descriptor == b"Ljava/lang/Long;"
                                 || descriptor == b"Ljava/lang/Boolean;"
@@ -1328,6 +1359,7 @@ impl<'a> Vm<'a> {
                     string_index: None,
                     owned_string: None,
                     builder_text: None,
+                    locale_tag: None,
                     external_class: None,
                     boxed_value: None,
                     array: None,
@@ -2386,9 +2418,10 @@ impl<'a> Vm<'a> {
     /// String offset and region methods over real MUTF-8 text:
     /// `startsWith(String, int)`, `regionMatches(int, String, int, int)`,
     /// `regionMatches(boolean, int, String, int, int)`, `equalsIgnoreCase(String)`,
-    /// and the no-locale `toUpperCase()`/`toLowerCase()` full Unicode case
-    /// conversion (BMP and supplementary planes). Locale-sensitive rules such
-    /// as Turkish dotted I and Greek final sigma are not applied.
+    /// the no-locale `toUpperCase()`/`toLowerCase()` full Unicode case
+    /// conversion (BMP and supplementary planes), and the `Locale` overloads
+    /// with Turkish/Azeri dotted and dotless I, Greek final sigma and
+    /// Lithuanian dot-above rules.
     #[inline(never)]
     fn invoke_string_region(
         &mut self,
@@ -2433,6 +2466,35 @@ impl<'a> Vm<'a> {
                     None => return Some(Err(DalvikError::BadArguments)),
                 };
                 let converted = case_convert_text(&text, method_name == b"toUpperCase");
+                Some(Ok(self.allocate_owned_string(converted)))
+            }
+            (b"toUpperCase", 1, 1) | (b"toLowerCase", 1, 1) => {
+                let param = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param != b"Ljava/util/Locale;" {
+                    return None;
+                }
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let tag = match self.object(args[0]) {
+                    Ok(object) => match &object.locale_tag {
+                        Some(tag) => tag.clone(),
+                        None => return Some(Err(DalvikError::BadArguments)),
+                    },
+                    Err(error) => return Some(Err(error)),
+                };
+                let text = match self.string_bytes(handle) {
+                    Some(value) => value.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let converted = case_convert_text_locale(
+                    &text,
+                    method_name == b"toUpperCase",
+                    &locale_language(&tag),
+                );
                 Some(Ok(self.allocate_owned_string(converted)))
             }
             (b"compareToIgnoreCase", 1, 1) => {
@@ -3206,10 +3268,14 @@ impl<'a> Vm<'a> {
     /// Constant values of external `static final` primitive fields such as
     /// `Float.MAX_VALUE` and `Integer.MAX_VALUE`. Fields the bridge does not
     /// know return `None`, so the normal static slot is read.
-    fn external_static_constant(&self, field_idx: u32) -> Option<u64> {
+    fn external_static_constant(&mut self, field_idx: u32) -> Option<u64> {
         let field = dex::field_id(self.data, field_idx).ok()?;
         let class_descriptor = dex::type_descriptor(self.data, field.class_idx).ok()?;
         let name = dex::string(self.data, field.name_idx).ok()?;
+        if class_descriptor == b"Ljava/util/Locale;" {
+            let tag = locale_static_tag(name)?;
+            return Some(self.allocate_locale(tag.to_vec()));
+        }
         let value = match (class_descriptor, name) {
             (b"Ljava/lang/Float;", b"NaN") => f32::NAN.to_bits() as u64,
             (b"Ljava/lang/Float;", b"POSITIVE_INFINITY") => {
@@ -3957,6 +4023,129 @@ impl<'a> Vm<'a> {
 
     /// The kernel's small native method bridge. Only methods whose effect the
     /// kernel can really perform are served; everything else is refused.
+    /// Synthetic `java.util.Locale`: `forLanguageTag`, `getDefault`, the
+    /// `(String)` and `(String, String)` constructors, `getLanguage`,
+    /// `getCountry`, `toString`, `toLanguageTag` and `equals`. Kept out of
+    /// `invoke_external` so the unoptimized kernel build does not add more
+    /// locals to that stack frame.
+    #[inline(never)]
+    fn invoke_locale(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor != b"Ljava/util/Locale;" {
+            return None;
+        }
+        if static_call {
+            if method_name == b"getDefault" && params.is_empty() && args.is_empty() {
+                return Some(Ok(self.allocate_locale(b"en-US".to_vec())));
+            }
+            if method_name == b"forLanguageTag" && params.len() == 1 && args.len() == 1 {
+                let param = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param != b"Ljava/lang/String;" {
+                    return None;
+                }
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let raw = match self.string_bytes(args[0]) {
+                    Some(bytes) => bytes.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                return Some(Ok(self.allocate_locale(parse_language_tag(&raw))));
+            }
+            return None;
+        }
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let tag = match self.object(handle) {
+            Ok(object) => match &object.locale_tag {
+                Some(tag) => tag.clone(),
+                None => return Some(Err(DalvikError::BadArguments)),
+            },
+            Err(error) => return Some(Err(error)),
+        };
+        match (method_name, params.len(), args.len()) {
+            (b"<init>", 1, 1) | (b"<init>", 2, 2) => {
+                for param in params {
+                    let descriptor = match dex::type_descriptor(self.data, *param) {
+                        Ok(value) => value,
+                        Err(_) => return Some(Err(DalvikError::BadDex)),
+                    };
+                    if descriptor != b"Ljava/lang/String;" {
+                        return None;
+                    }
+                }
+                if args.iter().any(|value| *value == 0) {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let language = match self.string_bytes(args[0]) {
+                    Some(bytes) => bytes.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                let country = if args.len() == 2 {
+                    match self.string_bytes(args[1]) {
+                        Some(bytes) => bytes.to_vec(),
+                        None => return Some(Err(DalvikError::BadArguments)),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let normalized = normalize_locale_tag(&language, &country);
+                if let Ok(object) = self.object_mut(handle) {
+                    object.locale_tag = Some(normalized);
+                    return Some(Ok(0));
+                }
+                return Some(Err(DalvikError::BadArguments));
+            }
+            (b"getLanguage", 0, 0) => {
+                return Some(Ok(self.allocate_owned_string(locale_language(&tag))));
+            }
+            (b"getCountry", 0, 0) => {
+                let country = tag
+                    .iter()
+                    .position(|byte| *byte == b'-')
+                    .map(|at| tag[at + 1..].to_vec())
+                    .unwrap_or_default();
+                return Some(Ok(self.allocate_owned_string(country)));
+            }
+            (b"toString", 0, 0) => {
+                let mut text = tag.clone();
+                for byte in text.iter_mut() {
+                    if *byte == b'-' {
+                        *byte = b'_';
+                    }
+                }
+                return Some(Ok(self.allocate_owned_string(text)));
+            }
+            (b"toLanguageTag", 0, 0) => {
+                return Some(Ok(self.allocate_owned_string(tag.clone())));
+            }
+            (b"equals", 1, 1) => {
+                if args[0] == 0 {
+                    return Some(Ok(0));
+                }
+                let other = match self.object(args[0]) {
+                    Ok(object) => object.locale_tag.as_ref().map(|value| value == &tag),
+                    Err(_) => return Some(Ok(0)),
+                };
+                return Some(Ok(u64::from(other.unwrap_or(false))));
+            }
+            _ => {}
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke_external(
         &mut self,
@@ -3979,6 +4168,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_string_region(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_locale(
             class_descriptor,
             method_name,
             params,
@@ -5902,6 +6101,525 @@ fn case_convert_text(bytes: &[u8], upper: bool) -> Vec<u8> {
             None => out.extend_from_slice(&units[index..index + advance]),
         }
         index += advance;
+    }
+    mutf8_from_units(&out)
+}
+
+/// Returns the normalized language subtag of a Locale tag (`en-US` -> `en`).
+fn locale_language(tag: &[u8]) -> Vec<u8> {
+    let end = tag.iter().position(|byte| *byte == b'-').unwrap_or(tag.len());
+    tag[..end].to_vec()
+}
+
+/// Builds a normalized Locale tag from a language and an optional country.
+/// Language is lowercase, country is uppercase, and an empty country is
+/// omitted (root is the empty tag).
+fn normalize_locale_tag(language: &[u8], country: &[u8]) -> Vec<u8> {
+    let mut tag = Vec::new();
+    for byte in language {
+        if byte.is_ascii_alphabetic() {
+            tag.push(byte.to_ascii_lowercase());
+        }
+    }
+    let mut region = Vec::new();
+    for byte in country {
+        if byte.is_ascii_alphanumeric() {
+            region.push(byte.to_ascii_uppercase());
+        }
+    }
+    if locale_language(&tag) == b"und" && tag.len() == 3 && region.is_empty() {
+        return tag;
+    }
+    if !region.is_empty() {
+        if !tag.is_empty() {
+            tag.push(b'-');
+        }
+        tag.extend_from_slice(&region);
+    }
+    tag
+}
+
+/// Parses a BCP 47-style language tag for `Locale.forLanguageTag`.
+fn parse_language_tag(input: &[u8]) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = input.split(|byte| *byte == b'-');
+    let language = parts.next().unwrap_or(b"");
+    let valid_language = (language.len() == 2 || language.len() == 3)
+        && language.iter().all(|byte| byte.is_ascii_alphabetic());
+    if !valid_language {
+        return b"und".to_vec();
+    }
+    let mut lower = Vec::new();
+    for byte in language {
+        lower.push(byte.to_ascii_lowercase());
+    }
+    let mut region = Vec::new();
+    for part in parts {
+        if part.len() == 2 && part.iter().all(|byte| byte.is_ascii_alphabetic()) {
+            region.clear();
+            for byte in part {
+                region.push(byte.to_ascii_uppercase());
+            }
+            break;
+        }
+    }
+    normalize_locale_tag(&lower, &region)
+}
+
+/// Static `java.util.Locale` constants served by the bridge.
+fn locale_static_tag(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match name {
+        b"ROOT" => b"".as_slice(),
+        b"ENGLISH" => b"en".as_slice(),
+        b"FRENCH" => b"fr".as_slice(),
+        b"GERMAN" => b"de".as_slice(),
+        b"ITALIAN" => b"it".as_slice(),
+        b"JAPANESE" => b"ja".as_slice(),
+        b"KOREAN" => b"ko".as_slice(),
+        b"CHINESE" => b"zh".as_slice(),
+        b"SIMPLIFIED_CHINESE" | b"CHINA" | b"PRC" => b"zh-CN".as_slice(),
+        b"TRADITIONAL_CHINESE" | b"TAIWAN" => b"zh-TW".as_slice(),
+        b"FRANCE" => b"fr-FR".as_slice(),
+        b"GERMANY" => b"de-DE".as_slice(),
+        b"ITALY" => b"it-IT".as_slice(),
+        b"JAPAN" => b"ja-JP".as_slice(),
+        b"KOREA" => b"ko-KR".as_slice(),
+        b"UK" => b"en-GB".as_slice(),
+        b"US" => b"en-US".as_slice(),
+        b"CANADA" => b"en-CA".as_slice(),
+        b"CANADA_FRENCH" => b"fr-CA".as_slice(),
+        _ => return None,
+    })
+}
+
+/// True when Unicode gives the code point a case mapping, which is the
+/// practical approximation of the Cased property used by the Greek final
+/// sigma rule.
+fn is_cased_cp(cp: u32) -> bool {
+    for mapped in [
+        crate::experimental::case_map::lower(cp),
+        crate::experimental::case_map::upper(cp),
+    ] {
+        if let Some(mapped) = mapped {
+            for slot in 0..mapped.len as usize {
+                if mapped.units[slot] != cp {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Approximate Unicode Case_Ignorable for the contextual Greek final sigma
+/// rule: combining marks, format characters, modifier letters and modifier
+/// symbols.
+fn is_case_ignorable_cp(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0027
+            | 0x00AD
+            | 0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x08D3..=0x08E1
+            | 0x08E3..=0x0903
+            | 0x093A..=0x093C
+            | 0x093E..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC
+            | 0x09BE..=0x09C4
+            | 0x09C7..=0x09C8
+            | 0x09CB..=0x09CD
+            | 0x09D7
+            | 0x09E2..=0x09E3
+            | 0x0A01..=0x0A03
+            | 0x0A3C
+            | 0x0A3E..=0x0A42
+            | 0x0A47..=0x0A48
+            | 0x0A4B..=0x0A4D
+            | 0x0A51
+            | 0x0A70..=0x0A71
+            | 0x0A75
+            | 0x0A81..=0x0A83
+            | 0x0ABC
+            | 0x0ABE..=0x0AC5
+            | 0x0AC7..=0x0AC9
+            | 0x0ACB..=0x0ACD
+            | 0x0AE2..=0x0AE3
+            | 0x0B01..=0x0B03
+            | 0x0B3C
+            | 0x0B3E..=0x0B44
+            | 0x0B47..=0x0B48
+            | 0x0B4B..=0x0B4D
+            | 0x0B56..=0x0B57
+            | 0x0B62..=0x0B63
+            | 0x0B82
+            | 0x0BBE..=0x0BC2
+            | 0x0BC6..=0x0BC8
+            | 0x0BCA..=0x0BCD
+            | 0x0BD7
+            | 0x0C00..=0x0C04
+            | 0x0C3E..=0x0C44
+            | 0x0C46..=0x0C48
+            | 0x0C4A..=0x0C4D
+            | 0x0C55..=0x0C56
+            | 0x0C62..=0x0C63
+            | 0x0C81..=0x0C83
+            | 0x0CBC
+            | 0x0CBE..=0x0CC4
+            | 0x0CC6..=0x0CC8
+            | 0x0CCA..=0x0CCD
+            | 0x0CD5..=0x0CD6
+            | 0x0CE2..=0x0CE3
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D3C
+            | 0x0D3E..=0x0D44
+            | 0x0D46..=0x0D48
+            | 0x0D4A..=0x0D4D
+            | 0x0D57
+            | 0x0D62..=0x0D63
+            | 0x0D82..=0x0D83
+            | 0x0DCA
+            | 0x0DCF..=0x0DD4
+            | 0x0DD6
+            | 0x0DD8..=0x0DDF
+            | 0x0DF2..=0x0DF3
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECD
+            | 0x0F18..=0x0F19
+            | 0x0F35
+            | 0x0F37
+            | 0x0F39
+            | 0x0F3E..=0x0F3F
+            | 0x0F71..=0x0F84
+            | 0x0F86..=0x0F87
+            | 0x0F8D..=0x0F97
+            | 0x0F99..=0x0FBC
+            | 0x0FC6
+            | 0x102B..=0x103E
+            | 0x1056..=0x1059
+            | 0x105E..=0x1060
+            | 0x1062..=0x1064
+            | 0x1067..=0x106D
+            | 0x1071..=0x1074
+            | 0x1082..=0x108D
+            | 0x108F
+            | 0x109A..=0x109D
+            | 0x135D..=0x135F
+            | 0x1712..=0x1714
+            | 0x1732..=0x1734
+            | 0x1752..=0x1753
+            | 0x1772..=0x1773
+            | 0x17B4..=0x17D3
+            | 0x17DD
+            | 0x180B..=0x180E
+            | 0x1885..=0x1886
+            | 0x18A9
+            | 0x1920..=0x192B
+            | 0x1930..=0x193B
+            | 0x1A17..=0x1A1B
+            | 0x1A55..=0x1A5E
+            | 0x1A60..=0x1A7C
+            | 0x1A7F
+            | 0x1AB0..=0x1AFF
+            | 0x1B00..=0x1B04
+            | 0x1B34..=0x1B44
+            | 0x1B6B..=0x1B73
+            | 0x1B80..=0x1B82
+            | 0x1BA1..=0x1BAD
+            | 0x1BE6..=0x1BF3
+            | 0x1C24..=0x1C37
+            | 0x1CD0..=0x1CD2
+            | 0x1CD4..=0x1CE8
+            | 0x1CED
+            | 0x1CF2..=0x1CF4
+            | 0x1CF7..=0x1CF9
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x2019
+            | 0x2024
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20F0
+            | 0x2CEF..=0x2CF1
+            | 0x2D7F
+            | 0x2DE0..=0x2DFF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xA66F..=0xA672
+            | 0xA674..=0xA67D
+            | 0xA69E..=0xA69F
+            | 0xA6F0..=0xA6F1
+            | 0xA802
+            | 0xA806
+            | 0xA80B
+            | 0xA823..=0xA827
+            | 0xA880..=0xA881
+            | 0xA8B4..=0xA8C5
+            | 0xA8E0..=0xA8F1
+            | 0xA926..=0xA92D
+            | 0xA947..=0xA953
+            | 0xA980..=0xA983
+            | 0xA9B3..=0xA9C0
+            | 0xA9E5
+            | 0xAA29..=0xAA36
+            | 0xAA43
+            | 0xAA4C..=0xAA4D
+            | 0xAA7B..=0xAA7D
+            | 0xAAB0
+            | 0xAAB2..=0xAAB4
+            | 0xAAB7..=0xAAB8
+            | 0xAABE..=0xAABF
+            | 0xAAC1
+            | 0xAAEB..=0xAAEF
+            | 0xAAF5..=0xAAF6
+            | 0xABE3..=0xABEA
+            | 0xABEC..=0xABED
+            | 0xFB1E
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFE63
+            | 0xFEFF
+            | 0xFF07
+            | 0xFF9E..=0xFF9F
+            | 0x101FD
+            | 0x102E0
+            | 0x10376..=0x1037A
+            | 0x10A01..=0x10A0F
+            | 0x10A38..=0x10A3F
+            | 0x10AE5..=0x10AE6
+            | 0x11000..=0x11002
+            | 0x11038..=0x11046
+            | 0x1107F..=0x11082
+            | 0x110B0..=0x110BA
+            | 0x11100..=0x11102
+            | 0x11127..=0x11134
+            | 0x11173
+            | 0x11180..=0x11182
+            | 0x111B3..=0x111C0
+            | 0x1122C..=0x11235
+            | 0x112DF..=0x112EA
+            | 0x11300..=0x11303
+            | 0x1133C
+            | 0x1133E..=0x11344
+            | 0x11347..=0x11348
+            | 0x1134B..=0x1134D
+            | 0x11357
+            | 0x11362..=0x11363
+            | 0x11366..=0x1136C
+            | 0x11370..=0x11374
+            | 0x114B0..=0x114C3
+            | 0x115AF..=0x115B5
+            | 0x115B8..=0x115C0
+            | 0x115DC..=0x115DD
+            | 0x11630..=0x11640
+            | 0x116AB..=0x116B7
+            | 0x1171D..=0x1172B
+            | 0x11A01..=0x11A0A
+            | 0x11A33..=0x11A39
+            | 0x11A3B..=0x11A3E
+            | 0x11A47
+            | 0x11A51..=0x11A5B
+            | 0x11A8A..=0x11A99
+            | 0x11C2F..=0x11C36
+            | 0x11C38..=0x11C3F
+            | 0x11C92..=0x11CA7
+            | 0x11CA9..=0x11CB6
+            | 0x11D31..=0x11D36
+            | 0x11D3A
+            | 0x11D3C..=0x11D3D
+            | 0x11D3F..=0x11D45
+            | 0x11D47
+            | 0x11D8A..=0x11D97
+            | 0x16AF0..=0x16AF4
+            | 0x16B30..=0x16B36
+            | 0x16F51..=0x16F92
+            | 0x1BC9D..=0x1BC9E
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D165..=0x1D169
+            | 0x1D16D..=0x1D182
+            | 0x1D185..=0x1D18B
+            | 0x1D1AA..=0x1D1AD
+            | 0x1D242..=0x1D244
+            | 0x1DA00..=0x1DA36
+            | 0x1DA3B..=0x1DA6C
+            | 0x1DA75
+            | 0x1DA84
+            | 0x1DA9B..=0x1DA9F
+            | 0x1DAA1..=0x1DAAF
+            | 0x1E8D0..=0x1E8D6
+            | 0xE0001
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Converts MUTF-8 text with Java's locale-sensitive case rules for
+/// Turkish/Azeri, Greek and Lithuanian; other locales use the standard full
+/// Unicode mapping.
+fn case_convert_text_locale(bytes: &[u8], upper: bool, language: &[u8]) -> Vec<u8> {
+    let units = mutf8_utf16_units(bytes);
+    let mut cps: Vec<(u32, usize)> = Vec::new();
+    let mut index = 0usize;
+    while index < units.len() {
+        let first = units[index] as u32;
+        if (0xD800..=0xDBFF).contains(&first) && index + 1 < units.len() {
+            let second = units[index + 1] as u32;
+            if (0xDC00..=0xDFFF).contains(&second) {
+                cps.push((0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00), 2));
+                index += 2;
+                continue;
+            }
+        }
+        cps.push((first, 1));
+        index += 1;
+    }
+    let turkic = language == b"tr" || language == b"az";
+    let greek = language == b"el";
+    let lithuanian = language == b"lt";
+    let mut out = Vec::new();
+    let mut position = 0usize;
+    while position < cps.len() {
+        let cp = cps[position].0;
+        let next = cps.get(position + 1).map(|item| item.0);
+        let mut mapped: Option<Vec<u32>> = None;
+        if !upper && turkic {
+            if cp == 0x0049 && next == Some(0x0307) {
+                mapped = Some(vec![0x0069]);
+                position += 1;
+            } else if cp == 0x0049 {
+                mapped = Some(vec![0x0131]);
+            } else if cp == 0x0130 {
+                mapped = Some(vec![0x0069]);
+            }
+        } else if upper && turkic {
+            if cp == 0x0069 {
+                mapped = Some(vec![0x0130]);
+            }
+        } else if !upper && lithuanian {
+            let more_above = matches!(next, Some(0x0300..=0x0345));
+            match cp {
+                0x0049 => {
+                    let mut text = vec![0x0069];
+                    if more_above {
+                        text.push(0x0307);
+                    }
+                    mapped = Some(text);
+                }
+                0x004A => {
+                    let mut text = vec![0x006A];
+                    if more_above {
+                        text.push(0x0307);
+                    }
+                    mapped = Some(text);
+                }
+                0x012E => {
+                    let mut text = vec![0x012F];
+                    if more_above {
+                        text.push(0x0307);
+                    }
+                    mapped = Some(text);
+                }
+                0x00CC => mapped = Some(vec![0x0069, 0x0307, 0x0300]),
+                0x00CD => mapped = Some(vec![0x0069, 0x0307, 0x0301]),
+                0x0128 => mapped = Some(vec![0x0069, 0x0307, 0x0303]),
+                _ => {}
+            }
+        } else if upper && lithuanian && cp == 0x0307 {
+            let previous = if position > 0 {
+                Some(cps[position - 1].0)
+            } else {
+                None
+            };
+            if previous == Some(0x0049) || previous == Some(0x004A) {
+                mapped = Some(Vec::new());
+            }
+        } else if !upper && greek && cp == 0x03A3 {
+            let mut before = None;
+            let mut scan = position;
+            while scan > 0 {
+                scan -= 1;
+                let candidate = cps[scan].0;
+                if is_case_ignorable_cp(candidate) {
+                    continue;
+                }
+                before = Some(candidate);
+                break;
+            }
+            let mut after_cased = false;
+            let mut scan_after = position + 1;
+            while scan_after < cps.len() {
+                let candidate = cps[scan_after].0;
+                if is_case_ignorable_cp(candidate) {
+                    scan_after += 1;
+                    continue;
+                }
+                after_cased = is_cased_cp(candidate);
+                break;
+            }
+            let final_sigma = before.map(is_cased_cp).unwrap_or(false) && !after_cased;
+            mapped = Some(vec![if final_sigma { 0x03C2 } else { 0x03C3 }]);
+        }
+        match mapped {
+            Some(text) => {
+                for item in text {
+                    push_code_point(&mut out, item);
+                }
+            }
+            None => {
+                let base = if upper {
+                    crate::experimental::case_map::upper(cp)
+                } else {
+                    crate::experimental::case_map::lower(cp)
+                };
+                match base {
+                    Some(mapping) => {
+                        for slot in 0..mapping.len as usize {
+                            push_code_point(&mut out, mapping.units[slot]);
+                        }
+                    }
+                    None => {
+                        for slot in 0..cps[position].1 {
+                            let unit_index = cps[..position]
+                                .iter()
+                                .map(|item| item.1)
+                                .sum::<usize>()
+                                + slot;
+                            out.push(units[unit_index]);
+                        }
+                    }
+                }
+            }
+        }
+        position += 1;
     }
     mutf8_from_units(&out)
 }
