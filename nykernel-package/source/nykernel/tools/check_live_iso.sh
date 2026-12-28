@@ -1836,6 +1836,38 @@ memfs_console_check() {
         wait_serial "memfs: unknown command one" || failure="three Ups after a repeat did not reach one (a repeat added a second history copy)"
     fi
     if [[ -z "$failure" ]]; then
+        # A line of only spaces runs nothing and stores no history entry: Up
+        # after it still recalls blankcheck.
+        send_console_line "blankcheck"
+        wait_serial "memfs: unknown command blankcheck" || failure="history setup did not run blankcheck"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "   "
+        sleep 0.5
+        monitor_sendkey up
+        sleep 0.2
+        monitor_sendkey ret
+        wait_serial "memfs: unknown command blankcheck" || failure="a spaces-only line added a history entry (Up did not recall blankcheck)"
+    fi
+    if [[ -z "$failure" ]]; then
+        # Trailing spaces are trimmed before storing: trimtest with spaces and
+        # trimtest without them store one entry, so two Ups reach blankcheck.
+        send_console_line "trimtest   "
+        wait_serial "memfs: unknown command trimtest" || failure="history setup did not run trimtest with trailing spaces"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "trimtest"
+        wait_serial "memfs: unknown command trimtest" || failure="history setup did not run trimtest without trailing spaces"
+    fi
+    if [[ -z "$failure" ]]; then
+        for _ in 1 2; do
+            monitor_sendkey up
+            sleep 0.2
+        done
+        monitor_sendkey ret
+        wait_serial "memfs: unknown command blankcheck" || failure="two Ups after trimtest with and without spaces did not reach blankcheck (a trailing-space copy was stored)"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save notes.txt Hello_world-1"
         wait_serial "memfs: saved notes.txt (13 bytes)" || failure="save did not store notes.txt (13 bytes)"
     fi
@@ -1918,7 +1950,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
