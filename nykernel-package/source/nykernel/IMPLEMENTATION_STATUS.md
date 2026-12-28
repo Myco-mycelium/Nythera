@@ -10817,3 +10817,22 @@ middle, alone, doubled and before punctuation, Greek uppercase, Lithuanian
 dot insertion with accents and precomposed characters, root/US/English
 fallbacks, locale tag parsing, constructors, default locale, equality, root
 language and invalid tag handling.
+
+### Charset objects and String Charset overloads (2026-12-27)
+
+A synthetic `java.nio.charset.Charset` now exists with `forName(String)`
+(including aliases `utf8` and `latin1`, plus illegal-name and unknown-name
+exceptions), `isSupported(String)`, `defaultCharset()` (fixed to UTF-8),
+`name()`, `toString()` and `equals(Object)`. `StandardCharsets` serves the
+`UTF_8`, `ISO_8859_1`, `US_ASCII`, `UTF_16`, `UTF_16BE` and `UTF_16LE`
+constants. `String(byte[], Charset)`, `String(byte[], int, int, Charset)` and
+`String.getBytes(Charset)` now accept these objects and use the same real
+decoders and encoders as the String charset-name overloads.
+
+`userprog/classes_charsetobj.dex` (built by `tools/make_charsetobj_fixture.py`)
+proves 26 cases on every boot: all six standard charset names, alias
+canonicalization, supported and unsupported checks, default charset, toString,
+equality and non-Charset equality, byte decoding through Charset objects,
+range decoding, Latin-1 and UTF-8 getBytes round trips, and catchable
+`UnsupportedCharsetException`, `IllegalCharsetNameException` and
+`NullPointerException` refusals.

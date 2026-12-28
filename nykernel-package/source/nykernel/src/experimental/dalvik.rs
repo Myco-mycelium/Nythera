@@ -139,6 +139,10 @@ pub enum DalvikError {
     IllegalArgument,
     /// A charset name given to a String conversion is not supported.
     UnsupportedEncoding,
+    /// `Charset.forName` received an unknown charset name.
+    UnsupportedCharset,
+    /// `Charset.forName` or `Charset.isSupported` received an illegal name.
+    IllegalCharsetName,
     /// A string operation would allocate more than the runtime limit.
     OutOfMemory,
 }
@@ -158,6 +162,8 @@ struct Object {
     /// Set for a synthetic `java.util.Locale` handle: its normalized language tag
     /// (empty for the root locale, for example `tr` or `en-US`).
     locale_tag: Option<Vec<u8>>,
+    /// Set for a synthetic `java.nio.charset.Charset` handle: canonical name.
+    charset_name: Option<Vec<u8>>,
     /// Set for a synthetic external-class handle (not defined in the DEX).
     external_class: Option<&'static [u8]>,
     /// Set for a boxed wrapper handle (Integer/Long/Boolean): its raw value.
@@ -304,6 +310,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             locale_tag: None,
+            charset_name: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -323,6 +330,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             locale_tag: None,
+            charset_name: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -342,6 +350,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: Some(Vec::new()),
             locale_tag: None,
+            charset_name: None,
             external_class: Some(b"Ljava/lang/StringBuilder;"),
             boxed_value: None,
             array: None,
@@ -361,7 +370,28 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             locale_tag: Some(tag),
+            charset_name: None,
             external_class: Some(b"Ljava/util/Locale;"),
+            boxed_value: None,
+            array: None,
+            array_type: None,
+            class_object: None,
+            exception_descriptor: None,
+            monitor_depth: 0,
+        });
+        self.heap.len() as u64
+    }
+
+    fn allocate_charset(&mut self, name: Vec<u8>) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            owned_string: None,
+            builder_text: None,
+            locale_tag: None,
+            charset_name: Some(name),
+            external_class: Some(b"Ljava/nio/charset/Charset;"),
             boxed_value: None,
             array: None,
             array_type: None,
@@ -380,6 +410,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             locale_tag: None,
+            charset_name: None,
             external_class: Some(descriptor),
             boxed_value: Some(value),
             array: None,
@@ -399,6 +430,7 @@ impl<'a> Vm<'a> {
             owned_string: Some(bytes),
             builder_text: None,
             locale_tag: None,
+            charset_name: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -422,6 +454,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             locale_tag: None,
+            charset_name: None,
             external_class: None,
             boxed_value: None,
             array: Some(data),
@@ -441,6 +474,7 @@ impl<'a> Vm<'a> {
             owned_string: None,
             builder_text: None,
             locale_tag: None,
+            charset_name: None,
             external_class: None,
             boxed_value: None,
             array: None,
@@ -1360,6 +1394,7 @@ impl<'a> Vm<'a> {
                     owned_string: None,
                     builder_text: None,
                     locale_tag: None,
+                    charset_name: None,
                     external_class: None,
                     boxed_value: None,
                     array: None,
@@ -2017,7 +2052,7 @@ impl<'a> Vm<'a> {
                 Ok(value) => value,
                 Err(_) => return Some(Err(DalvikError::BadDex)),
             };
-            if param != b"Ljava/lang/String;" {
+            if param != b"Ljava/lang/String;" && param != b"Ljava/nio/charset/Charset;" {
                 return None;
             }
             return match receiver {
@@ -2143,7 +2178,9 @@ impl<'a> Vm<'a> {
                     Ok(value) => value,
                     Err(_) => return Some(Err(DalvikError::BadDex)),
                 };
-                if charset_type != b"Ljava/lang/String;" {
+                if charset_type != b"Ljava/lang/String;"
+                    && charset_type != b"Ljava/nio/charset/Charset;"
+                {
                     return None;
                 }
                 (0i32, None, args[1])
@@ -2162,7 +2199,8 @@ impl<'a> Vm<'a> {
                 };
                 if offset_type != b"I"
                     || count_type != b"I"
-                    || charset_type != b"Ljava/lang/String;"
+                    || (charset_type != b"Ljava/lang/String;"
+                        && charset_type != b"Ljava/nio/charset/Charset;")
                 {
                     return None;
                 }
@@ -2192,9 +2230,9 @@ impl<'a> Vm<'a> {
                     (offset as usize, count as usize)
                 }
             };
-            let name = match self.string_bytes(charset_handle) {
-                Some(value) => value.to_vec(),
-                None => return Some(Err(DalvikError::BadArguments)),
+            let name = match self.charset_name_for_handle(charset_handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
             };
             let units = match decode_charset(&name, &raw[start..start + length]) {
                 Some(value) => value,
@@ -2262,6 +2300,20 @@ impl<'a> Vm<'a> {
         Some(Ok(0))
     }
 
+    fn charset_name_for_handle(&self, handle: u64) -> Result<Vec<u8>, DalvikError> {
+        if handle == 0 {
+            return Err(DalvikError::NullReference);
+        }
+        if let Some(bytes) = self.string_bytes(handle) {
+            return Ok(bytes.to_vec());
+        }
+        let object = self.object(handle)?;
+        object
+            .charset_name
+            .clone()
+            .ok_or(DalvikError::BadArguments)
+    }
+
     #[inline(never)]
     fn invoke_string_get_bytes(&mut self, handle: u64) -> Option<Result<u64, DalvikError>> {
         let units = match self.string_bytes(handle) {
@@ -2281,9 +2333,9 @@ impl<'a> Vm<'a> {
         if charset_handle == 0 {
             return Some(Err(DalvikError::NullReference));
         }
-        let name = match self.string_bytes(charset_handle) {
-            Some(bytes) => bytes.to_vec(),
-            None => return Some(Err(DalvikError::BadArguments)),
+        let name = match self.charset_name_for_handle(charset_handle) {
+            Ok(bytes) => bytes,
+            Err(error) => return Some(Err(error)),
         };
         let units = match self.string_bytes(handle) {
             Some(bytes) => mutf8_utf16_units(bytes),
@@ -3276,6 +3328,10 @@ impl<'a> Vm<'a> {
             let tag = locale_static_tag(name)?;
             return Some(self.allocate_locale(tag.to_vec()));
         }
+        if class_descriptor == b"Ljava/nio/charset/StandardCharsets;" {
+            let charset = standard_charset_name(name)?;
+            return Some(self.allocate_charset(charset.to_vec()));
+        }
         let value = match (class_descriptor, name) {
             (b"Ljava/lang/Float;", b"NaN") => f32::NAN.to_bits() as u64,
             (b"Ljava/lang/Float;", b"POSITIVE_INFINITY") => {
@@ -4146,6 +4202,89 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// Synthetic `java.nio.charset.Charset`: `forName`, `isSupported`,
+    /// `defaultCharset` (UTF-8), `name`, `toString` and `equals`. Canonical
+    /// names cover UTF-8, US-ASCII, ISO-8859-1, UTF-16, UTF-16BE and UTF-16LE.
+    #[inline(never)]
+    fn invoke_charset(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor != b"Ljava/nio/charset/Charset;" {
+            return None;
+        }
+        if static_call {
+            if method_name == b"defaultCharset" && params.is_empty() && args.is_empty() {
+                return Some(Ok(self.allocate_charset(b"UTF-8".to_vec())));
+            }
+            if (method_name == b"forName" || method_name == b"isSupported")
+                && params.len() == 1
+                && args.len() == 1
+            {
+                let param = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if param != b"Ljava/lang/String;" {
+                    return None;
+                }
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let raw = match self.string_bytes(args[0]) {
+                    Some(bytes) => bytes.to_vec(),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                };
+                if !charset_name_valid(&raw) {
+                    return Some(Err(DalvikError::IllegalCharsetName));
+                }
+                let parsed = parse_charset_name(&raw);
+                if method_name == b"isSupported" {
+                    return Some(Ok(u64::from(parsed.is_some())));
+                }
+                let kind = match parsed {
+                    Some(kind) => kind,
+                    None => return Some(Err(DalvikError::UnsupportedCharset)),
+                };
+                return Some(Ok(self.allocate_charset(charset_canonical_name(kind).to_vec())));
+            }
+            return None;
+        }
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let name = match self.object(handle) {
+            Ok(object) => match &object.charset_name {
+                Some(name) => name.clone(),
+                None => return Some(Err(DalvikError::BadArguments)),
+            },
+            Err(error) => return Some(Err(error)),
+        };
+        match (method_name, params.len(), args.len()) {
+            (b"name", 0, 0) | (b"toString", 0, 0) => {
+                return Some(Ok(self.allocate_owned_string(name)));
+            }
+            (b"equals", 1, 1) => {
+                if args[0] == 0 {
+                    return Some(Ok(0));
+                }
+                let same = match self.object(args[0]) {
+                    Ok(object) => object.charset_name.as_ref().map(|value| value == &name),
+                    Err(_) => return Some(Ok(0)),
+                };
+                return Some(Ok(u64::from(same.unwrap_or(false))));
+            }
+            _ => {}
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke_external(
         &mut self,
@@ -4178,6 +4317,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_locale(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_charset(
             class_descriptor,
             method_name,
             params,
@@ -6653,6 +6802,12 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             DalvikError::UnsupportedEncoding => {
                 Some(b"Ljava/io/UnsupportedEncodingException;")
             }
+            DalvikError::UnsupportedCharset => {
+                Some(b"Ljava/nio/charset/UnsupportedCharsetException;")
+            }
+            DalvikError::IllegalCharsetName => {
+                Some(b"Ljava/nio/charset/IllegalCharsetNameException;")
+            }
             DalvikError::OutOfMemory => Some(b"Ljava/lang/OutOfMemoryError;"),
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
             _ => None,
@@ -6821,6 +6976,51 @@ fn parse_charset_name(name: &[u8]) -> Option<CharsetKind> {
         return Some(CharsetKind::Utf16);
     }
     None
+}
+
+fn charset_canonical_name(kind: CharsetKind) -> &'static [u8] {
+    match kind {
+        CharsetKind::Utf8 => b"UTF-8",
+        CharsetKind::Ascii => b"US-ASCII",
+        CharsetKind::Latin1 => b"ISO-8859-1",
+        CharsetKind::Utf16Be => b"UTF-16BE",
+        CharsetKind::Utf16Le => b"UTF-16LE",
+        CharsetKind::Utf16 => b"UTF-16",
+    }
+}
+
+/// Java Charset.checkName: non-empty, ASCII alphanumeric first character, then
+/// ASCII alphanumeric or one of `- + : _ .`.
+fn charset_name_valid(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    for (index, byte) in name.iter().enumerate() {
+        let alnum = byte.is_ascii_alphanumeric();
+        if index == 0 {
+            if !alnum {
+                return false;
+            }
+        } else if !alnum
+            && !matches!(*byte, b'-' | b'+' | b':' | b'_' | b'.')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Static `java.nio.charset.StandardCharsets` fields served by the bridge.
+fn standard_charset_name(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match name {
+        b"UTF_8" => b"UTF-8",
+        b"ISO_8859_1" => b"ISO-8859-1",
+        b"US_ASCII" => b"US-ASCII",
+        b"UTF_16" => b"UTF-16",
+        b"UTF_16BE" => b"UTF-16BE",
+        b"UTF_16LE" => b"UTF-16LE",
+        _ => return None,
+    })
 }
 
 /// Decodes UTF-16 byte pairs, replacing unpaired surrogates and a trailing odd
