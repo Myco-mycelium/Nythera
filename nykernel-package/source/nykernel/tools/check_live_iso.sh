@@ -1709,6 +1709,41 @@ memfs_console_check() {
         wait_serial "memfs: list -- 0 file(s), 0 bytes, names: none" || failure="the filesystem was not empty after the overwrite cleanup"
     fi
     if [[ -z "$failure" ]]; then
+        # Replacing the middle file keeps its place in list order.
+        send_console_line "save ord1 a"
+        wait_serial "memfs: saved ord1 (1 bytes)" || failure="save did not store ord1 (1 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save ord2 bb"
+        wait_serial "memfs: saved ord2 (2 bytes)" || failure="save did not store ord2 (2 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save ord3 ccc"
+        wait_serial "memfs: saved ord3 (3 bytes)" || failure="save did not store ord3 (3 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 3 file(s), 6 bytes, names: ord1, ord2, ord3" || failure="list did not show ord1, ord2, ord3 in insertion order"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill ord2 4"
+        wait_serial "memfs: filled ord2 (4 bytes)" || failure="fill did not replace the middle file ord2 with 4 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 3 file(s), 8 bytes, names: ord1, ord2, ord3" || failure="overwriting ord2 changed the list order or size"
+    fi
+    if [[ -z "$failure" ]]; then
+        for name in ord1 ord2 ord3; do
+            send_console_line "delete $name"
+            wait_serial "memfs: deleted $name" || { failure="the order cleanup did not delete $name"; break; }
+        done
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 0 file(s), 0 bytes, names: none" || failure="the filesystem was not empty after the order cleanup"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1950,7 +1985,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
