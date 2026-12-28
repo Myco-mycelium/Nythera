@@ -1643,6 +1643,72 @@ memfs_console_check() {
         wait_serial "files 0 (0 bytes), tasks " || failure="mem did not show 0 files and 0 bytes after deleting probe"
     fi
     if [[ -z "$failure" ]]; then
+        # Overwriting changes the byte total by the new size, not the old one,
+        # and deleting one file must leave the other file intact.
+        send_console_line "fill ov1 40"
+        wait_serial "memfs: filled ov1 (40 bytes)" || failure="fill did not store ov1 (40 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill ov2 10"
+        wait_serial "memfs: filled ov2 (10 bytes)" || failure="fill did not store ov2 (10 bytes)"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 2 file(s), 50 bytes, names: ov1, ov2" || failure="list did not show ov1 (40) and ov2 (10) as 50 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 2 (50 bytes), tasks " || failure="mem did not show 2 files and 50 bytes for ov1 and ov2"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill ov1 5"
+        wait_serial "memfs: filled ov1 (5 bytes)" || failure="fill did not shrink ov1 to 5 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 2 (15 bytes), tasks " || failure="mem did not show 15 bytes after ov1 shrank to 5 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill ov1 100"
+        wait_serial "memfs: filled ov1 (100 bytes)" || failure="fill did not grow ov1 to 100 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 2 (110 bytes), tasks " || failure="mem did not show 110 bytes after ov1 grew to 100 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "save ov2 abc"
+        wait_serial "memfs: saved ov2 (3 bytes)" || failure="save did not replace ov2 with 3 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 2 (103 bytes), tasks " || failure="mem did not show 103 bytes after ov2 became 3 bytes"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete ov1"
+        wait_serial "memfs: deleted ov1" || failure="delete did not remove ov1"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 1 file(s), 3 bytes, names: ov2" || failure="list did not show only ov2 (3 bytes) after deleting ov1"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read ov2"
+        wait_serial "memfs: read ov2 (3 bytes): abc" || failure="ov2 did not keep its text after ov1 was deleted"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 1 (3 bytes), tasks " || failure="mem did not show 1 file and 3 bytes after deleting ov1"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete ov2"
+        wait_serial "memfs: deleted ov2" || failure="the overwrite cleanup did not delete ov2"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 0 file(s), 0 bytes, names: none" || failure="the filesystem was not empty after the overwrite cleanup"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save digits.txt 0123456789"
         wait_serial "memfs: saved digits.txt (10 bytes)" || failure="save did not store every digit (10 bytes)"
     fi
@@ -1810,7 +1876,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
