@@ -1794,6 +1794,48 @@ memfs_console_check() {
         wait_serial "memfs: deleted h2.txt" || failure="delete did not remove h2.txt"
     fi
     if [[ -z "$failure" ]]; then
+        # History holds 16 entries: after 18 distinct commands, Up recalls the
+        # newest 16 and stops at the oldest kept entry.
+        for i in $(seq -w 1 18); do
+            send_console_line "z$i"
+            wait_serial "memfs: unknown command z$i" || { failure="history setup did not run z$i"; break; }
+        done
+    fi
+    if [[ -z "$failure" ]]; then
+        for _ in $(seq 1 17); do
+            monitor_sendkey up
+            sleep 0.1
+        done
+        monitor_sendkey ret
+        wait_serial "memfs: unknown command z03" || failure="Up past the 16-entry cap did not stop at the oldest kept entry z03"
+    fi
+    if [[ -z "$failure" ]]; then
+        # Two equal commands in a row store one history entry: one, two and
+        # repeatme twice must recall repeatme, two, one from the tail.
+        send_console_line "one"
+        wait_serial "memfs: unknown command one" || failure="history setup did not run one"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "two"
+        wait_serial "memfs: unknown command two" || failure="history setup did not run two"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "repeatme"
+        wait_serial "memfs: unknown command repeatme" || failure="history setup did not run repeatme the first time"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "repeatme"
+        wait_serial "memfs: unknown command repeatme" || failure="history setup did not run repeatme the second time"
+    fi
+    if [[ -z "$failure" ]]; then
+        for _ in 1 2 3; do
+            monitor_sendkey up
+            sleep 0.2
+        done
+        monitor_sendkey ret
+        wait_serial "memfs: unknown command one" || failure="three Ups after a repeat did not reach one (a repeat added a second history copy)"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "save notes.txt Hello_world-1"
         wait_serial "memfs: saved notes.txt (13 bytes)" || failure="save did not store notes.txt (13 bytes)"
     fi
@@ -1876,7 +1918,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
