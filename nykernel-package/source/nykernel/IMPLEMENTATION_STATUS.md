@@ -10864,3 +10864,18 @@ ASCII and surrogate code points, low surrogates, last code point,
 `codePointBefore` for ASCII and surrogate pairs, empty and surrogate counts,
 positive and negative offsets, and catchable
 `StringIndexOutOfBoundsException` and `IndexOutOfBoundsException` refusals.
+
+### StringBuilder capacity (2026-12-28)
+
+`java.lang.StringBuilder` now tracks a real character capacity. The default
+constructor starts at 16, `StringBuilder(int)` uses the requested capacity,
+`StringBuilder(String)` uses the text length plus 16, `capacity()` reports the
+current capacity, `ensureCapacity(int)` grows only above the current capacity,
+and `trimToSize()` reduces the capacity to the current length.
+
+`userprog/classes_builder10.dex` (built by
+`tools/make_builder10_fixture.py`) proves 11 cases on every boot: default
+capacity, explicit and zero capacities, string constructor capacity, append
+within and beyond capacity, `ensureCapacity` growth and negative request,
+`trimToSize`, append after trimming, and catchable
+`NegativeArraySizeException` for a negative constructor capacity.

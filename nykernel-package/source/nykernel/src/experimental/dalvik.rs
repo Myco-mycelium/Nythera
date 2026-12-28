@@ -159,6 +159,8 @@ struct Object {
     owned_string: Option<Vec<u8>>,
     /// Set for a synthetic `java.lang.StringBuilder` handle: its byte buffer.
     builder_text: Option<Vec<u8>>,
+    /// Set for a synthetic `java.lang.StringBuilder` handle: its character capacity.
+    builder_capacity: Option<usize>,
     /// Set for a synthetic `java.util.Locale` handle: its normalized language tag
     /// (empty for the root locale, for example `tr` or `en-US`).
     locale_tag: Option<Vec<u8>>,
@@ -309,6 +311,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: None,
             external_class: None,
@@ -329,6 +332,7 @@ impl<'a> Vm<'a> {
             string_index: Some(string_index),
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: None,
             external_class: None,
@@ -349,6 +353,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: Some(Vec::new()),
+            builder_capacity: Some(16),
             locale_tag: None,
             charset_name: None,
             external_class: Some(b"Ljava/lang/StringBuilder;"),
@@ -369,6 +374,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: Some(tag),
             charset_name: None,
             external_class: Some(b"Ljava/util/Locale;"),
@@ -389,6 +395,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: Some(name),
             external_class: Some(b"Ljava/nio/charset/Charset;"),
@@ -409,6 +416,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: None,
             external_class: Some(descriptor),
@@ -429,6 +437,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: Some(bytes),
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: None,
             external_class: None,
@@ -453,6 +462,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: None,
             external_class: None,
@@ -473,6 +483,7 @@ impl<'a> Vm<'a> {
             string_index: None,
             owned_string: None,
             builder_text: None,
+            builder_capacity: None,
             locale_tag: None,
             charset_name: None,
             external_class: None,
@@ -1393,6 +1404,7 @@ impl<'a> Vm<'a> {
                     string_index: None,
                     owned_string: None,
                     builder_text: None,
+                    builder_capacity: None,
                     locale_tag: None,
                     charset_name: None,
                     external_class: None,
@@ -4875,6 +4887,7 @@ impl<'a> Vm<'a> {
                     let object = self.object_mut(handle)?;
                     let buffer = object.builder_text.as_mut().ok_or(DalvikError::BadArguments)?;
                     buffer.clear();
+                    object.builder_capacity = Some(16);
                     return Ok(0);
                 }
                 (b"<init>", 1, 1) => {
@@ -4914,9 +4927,22 @@ impl<'a> Vm<'a> {
                         }
                         _ => return Err(DalvikError::BadArguments),
                     };
+                    let capacity = if param == b"I" {
+                        args[0] as u32 as i32 as usize
+                    } else {
+                        mutf8_utf16_units(&bytes).len() + 16
+                    };
                     let object = self.object_mut(handle)?;
                     *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
+                    object.builder_capacity = Some(capacity);
                     return Ok(0);
+                }
+                (b"capacity", 0, 0) => {
+                    let object = self.object(handle)?;
+                    let text = object.builder_text.as_ref().ok_or(DalvikError::BadArguments)?;
+                    let length = mutf8_utf16_units(text).len();
+                    let capacity = object.builder_capacity.unwrap_or(16).max(length);
+                    return Ok(capacity as u64);
                 }
                 (b"append", 3, 3) => {
                     let first = dex::type_descriptor(self.data, params[0])
@@ -5655,9 +5681,28 @@ impl<'a> Vm<'a> {
                     *object.builder_text.as_mut().ok_or(DalvikError::BadArguments)? = bytes;
                     return Ok(0);
                 }
-                (b"ensureCapacity", 1, 1) | (b"trimToSize", 0, 0) => {
-                    // The buffer is an exact byte vector, so capacity requests
-                    // and trimming do not change its text.
+                (b"ensureCapacity", 1, 1) => {
+                    let minimum = args[0] as u32 as i32;
+                    let object = self.object_mut(handle)?;
+                    let text = object.builder_text.as_ref().ok_or(DalvikError::BadArguments)?;
+                    let length = mutf8_utf16_units(text).len();
+                    let current = object.builder_capacity.unwrap_or(16).max(length);
+                    if minimum > 0 && minimum as usize > current {
+                        let growth = current + current / 2 + 2;
+                        let target = if minimum as usize > growth {
+                            minimum as usize
+                        } else {
+                            growth
+                        };
+                        object.builder_capacity = Some(target);
+                    }
+                    return Ok(0);
+                }
+                (b"trimToSize", 0, 0) => {
+                    let object = self.object_mut(handle)?;
+                    let text = object.builder_text.as_ref().ok_or(DalvikError::BadArguments)?;
+                    let length = mutf8_utf16_units(text).len();
+                    object.builder_capacity = Some(length);
                     return Ok(0);
                 }
                 (b"appendCodePoint", 1, 1) => {
