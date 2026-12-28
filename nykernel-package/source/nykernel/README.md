@@ -547,3 +547,17 @@ anywhere). See `engineering/RFC-0001-nykernel-bringup-plan.md` (repo
 root) for the full alignment check, including what remains an honestly
 open action item (NPS-007's exact text on the Windows kernel-mode
 exclusion boundary, not yet retrievable in this environment).
+
+### Math edge methods (2026-12-28)
+
+`Math.ulp`, `Math.nextUp`, `Math.nextDown` and `Math.nextAfter` now use
+software IEEE-754 bit arithmetic for `double` and `float`, including zeros,
+infinity, subnormals and maximum finite values. `Math.IEEEremainder` now uses
+a software remainder with round-to-nearest-even quotient, tie handling and
+infinite divisor behavior.
+
+`userprog/classes_mathedge.dex` (built by `tools/make_mathedge_fixture.py`)
+proves 35 cases on every boot: `ulp` for one, zero, max and negative infinity;
+`nextUp` and `nextDown` across signs and infinities; double `nextAfter` up,
+down, equal, zero and negative; six `IEEEremainder` cases including ties and
+an infinite divisor; float `ulp`, `nextUp`, `nextDown` and `nextAfter`.

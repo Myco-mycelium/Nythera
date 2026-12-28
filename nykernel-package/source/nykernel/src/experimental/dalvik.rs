@@ -4077,6 +4077,80 @@ impl<'a> Vm<'a> {
         None
     }
 
+    /// Edge `java.lang.Math` helpers: `ulp`, `nextUp`, `nextDown`, `nextAfter`
+    /// and `IEEEremainder` for float and double through pure bit and software
+    /// arithmetic. Kept out of `invoke_external` to bound its stack frame.
+    #[inline(never)]
+    fn invoke_math_edge(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if !static_call
+            || class_descriptor != b"Ljava/lang/Math;"
+            || params.is_empty()
+            || params.len() != args.len()
+        {
+            return None;
+        }
+        let param0 = match dex::type_descriptor(self.data, params[0]) {
+            Ok(value) => value,
+            Err(_) => return Some(Err(DalvikError::BadDex)),
+        };
+        if params.len() == 1 && (method_name == b"ulp" || method_name == b"nextUp" || method_name == b"nextDown") {
+            if param0 == b"D" {
+                let x = f64::from_bits(args[0]);
+                let result = match method_name {
+                    b"ulp" => math_soft::ulp_double(x),
+                    b"nextUp" => math_soft::next_up_double(x),
+                    _ => math_soft::next_down_double(x),
+                };
+                return Some(Ok(result.to_bits()));
+            }
+            if param0 == b"F" {
+                let x = f32::from_bits(args[0] as u32);
+                let result = match method_name {
+                    b"ulp" => math_soft::ulp_float(x),
+                    b"nextUp" => math_soft::next_up_float(x),
+                    _ => math_soft::next_down_float(x),
+                };
+                return Some(Ok(result.to_bits() as u64));
+            }
+            return None;
+        }
+        if params.len() == 2 {
+            let param1 = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if method_name == b"IEEEremainder" && param0 == b"D" && param1 == b"D" {
+                let result = math_soft::ieee_remainder(
+                    f64::from_bits(args[0]),
+                    f64::from_bits(args[1]),
+                );
+                return Some(Ok(result.to_bits()));
+            }
+            if method_name == b"nextAfter" && param0 == b"D" && param1 == b"D" {
+                let result = math_soft::next_after_double(
+                    f64::from_bits(args[0]),
+                    f64::from_bits(args[1]),
+                );
+                return Some(Ok(result.to_bits()));
+            }
+            if method_name == b"nextAfter" && param0 == b"F" && param1 == b"D" {
+                let result = math_soft::next_after_float(
+                    f32::from_bits(args[0] as u32),
+                    f64::from_bits(args[1]),
+                );
+                return Some(Ok(result.to_bits() as u64));
+            }
+        }
+        None
+    }
+
     /// The kernel's small native method bridge. Only methods whose effect the
     /// kernel can really perform are served; everything else is refused.
     /// Synthetic `java.util.Locale`: `forLanguageTag`, `getDefault`, the
@@ -4391,6 +4465,11 @@ impl<'a> Vm<'a> {
         }
         if let Some(result) =
             self.invoke_math_soft(class_descriptor, method_name, params, args, static_call)
+        {
+            return result;
+        }
+        if let Some(result) =
+            self.invoke_math_edge(class_descriptor, method_name, params, args, static_call)
         {
             return result;
         }

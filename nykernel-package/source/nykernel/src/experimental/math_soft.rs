@@ -900,3 +900,208 @@ pub fn to_radians(x: f64) -> f64 {
 pub fn to_degrees(x: f64) -> f64 {
     x * 57.29577951308232
 }
+
+/// Java `Math.ulp(double)`.
+pub fn ulp_double(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if frac != 0 {
+            return f64::NAN;
+        }
+        return if bits >> 63 == 0 {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if exp == 0 {
+        return f64::from_bits(1);
+    }
+    let e = exp - 1023 - 52;
+    if e >= -1022 {
+        f64::from_bits(((e + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1)
+    }
+}
+
+/// Java `Math.ulp(float)`.
+pub fn ulp_float(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        if frac != 0 {
+            return f32::NAN;
+        }
+        return if bits >> 31 == 0 {
+            f32::INFINITY
+        } else {
+            f32::NEG_INFINITY
+        };
+    }
+    if exp == 0 {
+        return f32::from_bits(1);
+    }
+    let e = exp - 127 - 23;
+    if e >= -126 {
+        f32::from_bits(((e + 127) as u32) << 23)
+    } else {
+        f32::from_bits(1)
+    }
+}
+
+/// Java `Math.nextUp(double)`.
+pub fn next_up_double(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let mag = bits & 0x7fff_ffff_ffff_ffff;
+    if mag > 0x7ff0_0000_0000_0000 {
+        return x;
+    }
+    if mag == 0 {
+        return f64::from_bits(1);
+    }
+    if bits >> 63 == 0 {
+        if mag == 0x7ff0_0000_0000_0000 {
+            return x;
+        }
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
+}
+
+/// Java `Math.nextDown(double)`.
+pub fn next_down_double(x: f64) -> f64 {
+    let negated = f64::from_bits(x.to_bits() ^ 0x8000_0000_0000_0000);
+    let up = next_up_double(negated);
+    f64::from_bits(up.to_bits() ^ 0x8000_0000_0000_0000)
+}
+
+/// Java `Math.nextUp(float)`.
+pub fn next_up_float(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let mag = bits & 0x7fff_ffff;
+    if mag > 0x7f80_0000 {
+        return x;
+    }
+    if mag == 0 {
+        return f32::from_bits(1);
+    }
+    if bits >> 31 == 0 {
+        if mag == 0x7f80_0000 {
+            return x;
+        }
+        f32::from_bits(bits + 1)
+    } else {
+        f32::from_bits(bits - 1)
+    }
+}
+
+/// Java `Math.nextDown(float)`.
+pub fn next_down_float(x: f32) -> f32 {
+    let negated = f32::from_bits(x.to_bits() ^ 0x8000_0000);
+    let up = next_up_float(negated);
+    f32::from_bits(up.to_bits() ^ 0x8000_0000)
+}
+
+/// Java `Math.nextAfter(double,double)`.
+pub fn next_after_double(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x == y {
+        return y;
+    }
+    if x == 0.0 {
+        return if y > 0.0 {
+            f64::from_bits(1)
+        } else if y < 0.0 {
+            -f64::from_bits(1)
+        } else {
+            y
+        };
+    }
+    if x < y {
+        next_up_double(x)
+    } else {
+        next_down_double(x)
+    }
+}
+
+/// Java `Math.nextAfter(float,double)` (direction is a double).
+pub fn next_after_float(x: f32, y: f64) -> f32 {
+    if x.is_nan() || y.is_nan() {
+        return f32::NAN;
+    }
+    if x as f64 == y {
+        return y as f32;
+    }
+    if x == 0.0 {
+        return if y > 0.0 {
+            f32::from_bits(1)
+        } else if y < 0.0 {
+            -f32::from_bits(1)
+        } else {
+            y as f32
+        };
+    }
+    if (x as f64) < y {
+        next_up_float(x)
+    } else {
+        next_down_float(x)
+    }
+}
+
+/// Round a finite double to the nearest integer, ties to even, using integer
+/// conversion only for the exactly representable range below 2^52.
+fn rint_ties_even(q: f64) -> f64 {
+    if !(q == q) || q.is_infinite() || q.abs() >= 4503599627370496.0 {
+        return q;
+    }
+    let truncated = q as i64;
+    let done = truncated as f64;
+    let floor = if done > q { done - 1.0 } else { done };
+    let diff = q - floor;
+    if diff > 0.5 {
+        floor + 1.0
+    } else if diff < 0.5 {
+        floor
+    } else if ((floor as i64) & 1) == 0 {
+        floor
+    } else {
+        floor + 1.0
+    }
+}
+
+/// Java `Math.IEEEremainder(double,double)`.
+pub fn ieee_remainder(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() || y == 0.0 {
+        return f64::NAN;
+    }
+    if y.is_infinite() {
+        return x;
+    }
+    let ax = if x < 0.0 { -x } else { x };
+    let ay = if y < 0.0 { -y } else { y };
+    if x == 0.0 || ax < ay {
+        return x;
+    }
+    let quotient = x / y;
+    let n = rint_ties_even(quotient);
+    let remainder = x - y * n;
+    if remainder == 0.0 {
+        if x.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else {
+        remainder
+    }
+}
