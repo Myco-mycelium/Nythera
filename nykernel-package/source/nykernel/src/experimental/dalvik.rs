@@ -5990,6 +5990,72 @@ impl<'a> Vm<'a> {
                         .all(is_java_whitespace);
                     return Ok(if blank { 1 } else { 0 });
                 }
+                (b"codePointAt", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param != b"I" {
+                        return Err(DalvikError::ExternalCall(method_idx));
+                    }
+                    let units = mutf8_utf16_units(&bytes);
+                    let index = args[0] as u32 as i32;
+                    if index < 0 || index as usize >= units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let code_point = code_point_at_units(&units, index as usize)
+                        .ok_or(DalvikError::StringIndexOutOfBounds)?;
+                    return Ok(code_point as u32 as u64);
+                }
+                (b"codePointBefore", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param != b"I" {
+                        return Err(DalvikError::ExternalCall(method_idx));
+                    }
+                    let units = mutf8_utf16_units(&bytes);
+                    let index = args[0] as u32 as i32;
+                    if index < 1 || index as usize > units.len() {
+                        return Err(DalvikError::StringIndexOutOfBounds);
+                    }
+                    let code_point = code_point_before_units(&units, index as usize)
+                        .ok_or(DalvikError::StringIndexOutOfBounds)?;
+                    return Ok(code_point as u32 as u64);
+                }
+                (b"codePointCount", 2, 2) => {
+                    for param in params {
+                        let descriptor = dex::type_descriptor(self.data, *param)
+                            .map_err(|_| DalvikError::BadDex)?;
+                        if descriptor != b"I" {
+                            return Err(DalvikError::ExternalCall(method_idx));
+                        }
+                    }
+                    let units = mutf8_utf16_units(&bytes);
+                    let begin = args[0] as u32 as i32;
+                    let end = args[1] as u32 as i32;
+                    if begin < 0 || end < begin || end as usize > units.len() {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    let count = code_point_count_units(&units, begin as usize, end as usize)
+                        .ok_or(DalvikError::IndexOutOfBounds)?;
+                    return Ok(count as u32 as u64);
+                }
+                (b"offsetByCodePoints", 2, 2) => {
+                    for param in params {
+                        let descriptor = dex::type_descriptor(self.data, *param)
+                            .map_err(|_| DalvikError::BadDex)?;
+                        if descriptor != b"I" {
+                            return Err(DalvikError::ExternalCall(method_idx));
+                        }
+                    }
+                    let units = mutf8_utf16_units(&bytes);
+                    let index = args[0] as u32 as i32;
+                    let offset = args[1] as u32 as i32;
+                    if index < 0 || index as usize > units.len() {
+                        return Err(DalvikError::IndexOutOfBounds);
+                    }
+                    let moved = offset_by_code_points_units(&units, index as usize, offset)
+                        .ok_or(DalvikError::IndexOutOfBounds)?;
+                    return Ok(moved as u32 as u64);
+                }
                 (b"replace", 2, 2) => {
                     let param0 = dex::type_descriptor(self.data, params[0])
                         .map_err(|_| DalvikError::BadDex)?;

@@ -10850,3 +10850,17 @@ proves 35 cases on every boot: `ulp` for one, zero, max and negative infinity;
 `nextUp` and `nextDown` across signs and infinities; double `nextAfter` up,
 down, equal, zero and negative; six `IEEEremainder` cases including ties and
 an infinite divisor; float `ulp`, `nextUp`, `nextDown` and `nextAfter`.
+
+### String code point methods (2026-12-28)
+
+`String.codePointAt(int)`, `String.codePointBefore(int)`,
+`String.codePointCount(int, int)` and `String.offsetByCodePoints(int, int)`
+now work over real UTF-16 code units, including surrogate pairs, negative
+offsets and Java's string and index bounds exceptions.
+
+`userprog/classes_stringcodepoints.dex` (built by
+`tools/make_stringcodepoints_fixture.py`) proves 16 cases on every boot:
+ASCII and surrogate code points, low surrogates, last code point,
+`codePointBefore` for ASCII and surrogate pairs, empty and surrogate counts,
+positive and negative offsets, and catchable
+`StringIndexOutOfBoundsException` and `IndexOutOfBoundsException` refusals.
