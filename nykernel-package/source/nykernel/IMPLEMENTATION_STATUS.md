@@ -10942,7 +10942,8 @@ generated Unicode 15.0.0 tables (`src/experimental/char_map.rs`, built by
 `equals`, `compareTo` and `hashCode`. `toUpperCase(char)` and
 `toLowerCase(char)` keep multi-unit expansions unchanged. The `int` overloads,
 `isTitleCase`, `isDefined`, `getType` and the public type constants are proved
-by the extras fixture below. `isAlphabetic` is not implemented.
+by the extras fixture below. `isAlphabetic` is implemented and proved by the
+alphabetic fixture below.
 
 `userprog/classes_character.dex` (built by
 `tools/make_character_fixture.py`) proves 71 cases on every boot: Unicode
@@ -10961,10 +10962,26 @@ range, `isTitleCase`, `isDefined`, `getType`, `toUpperCase(int)`,
 `MIN_SUPPLEMENTARY_CODE_POINT`, the surrogate bounds, `SIZE`, `BYTES` and the
 30 general-category type constants through `sget`. The generated Unicode table
 now also holds titlecase ranges, assigned ranges and the general-category
-type map. `isAlphabetic` is still not implemented.
+type map, and the `Alphabetic` property is stored in
+`tools/alphabetic_ranges.txt`, extracted from Unicode 15.0.0
+`DerivedCoreProperties.txt`.
 
 `userprog/classes_character2.dex` (built by
 `tools/make_character2_fixture.py`) proves 36 cases on every boot: int
 classification overloads, titlecase and defined checks, `getType` across ten
 categories, supplementary int case mapping, five invalid code point refusals
 caught as `IllegalArgumentException`, and nine static constant reads.
+
+### Character isAlphabetic (2026-12-29)
+
+`Character.isAlphabetic(int)` now reads the real Unicode `Alphabetic` property
+from 732 ranges in `tools/alphabetic_ranges.txt`, extracted from the Unicode
+15.0.0 `DerivedCoreProperties.txt` file. Letters, letter numbers and
+`Other_Alphabetic` combining marks are accepted. An int outside the Unicode
+range raises a catchable `IllegalArgumentException`.
+
+`userprog/classes_character3.dex` (built by
+`tools/make_character3_fixture.py`) proves 8 cases on every boot: an ASCII
+letter, a digit, Han, a letter number, an `Other_Alphabetic` combining mark, a
+non-alphabetic combining mark, a supplementary letter and an invalid code
+point refusal.

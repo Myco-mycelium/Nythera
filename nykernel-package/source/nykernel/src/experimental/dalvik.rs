@@ -3467,6 +3467,12 @@ impl<'a> Vm<'a> {
                             .map(crate::experimental::char_map::is_defined),
                     );
                 }
+                b"isAlphabetic" if one_int => {
+                    return bool_result(
+                        character_code_point(args, true)
+                            .map(crate::experimental::char_map::is_alphabetic),
+                    );
+                }
                 b"isISOControl" if any_one => {
                     return bool_result(character_code_point(args, one_int).map(|cp| {
                         cp <= 0x9f && (cp <= 0x1f || (0x7f..=0x9f).contains(&cp))

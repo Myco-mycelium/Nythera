@@ -28,6 +28,18 @@ def ranges(predicate, skip_surrogates=True):
     return out
 
 
+def alphabetic_ranges():
+    path = ROOT / "tools" / "alphabetic_ranges.txt"
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        start_text, end_text = line.split("-")
+        out.append((int(start_text, 16), int(end_text, 16)))
+    return out
+
+
 def digit_runs():
     out = []
     previous_cp = None
@@ -129,6 +141,7 @@ def main() -> int:
     defined = ranges(lambda c: unicodedata.category(c) != "Cn", skip_surrogates=False)
     digits = digit_runs()
     types = type_ranges()
+    alphabetic = alphabetic_ranges()
 
     lines = [
         "//! Unicode character classification tables for `java.lang.Character`.",
@@ -148,6 +161,8 @@ def main() -> int:
         format_pairs("TITLE_RANGES", title),
         "",
         format_pairs("DEFINED_RANGES", defined),
+        "",
+        format_pairs("ALPHABETIC_RANGES", alphabetic),
         "",
         format_triples("DIGIT_VALUES", digits),
         "",
@@ -200,6 +215,12 @@ def main() -> int:
         "/// True when `cp` is assigned in Unicode (category other than Cn).",
         "pub fn is_defined(cp: u32) -> bool {",
         "    in_ranges(cp, DEFINED_RANGES)",
+        "}",
+        "",
+        "/// True when `cp` has the Unicode Alphabetic property (letters, letter",
+        "/// numbers and other alphabetic marks), as Java `Character.isAlphabetic`.",
+        "pub fn is_alphabetic(cp: u32) -> bool {",
+        "    in_ranges(cp, ALPHABETIC_RANGES)",
         "}",
         "",
         "/// Java `Character.getType` constant for an assigned or unassigned code",
