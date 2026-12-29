@@ -1,14 +1,14 @@
 {
   "gate": "check_live_iso.sh",
-  "generated": "2026-12-28T12:27:08Z",
-  "kernel_sha256": "0c2b5c8b4b624de587c75a5c68bbedac0a719c87e39645c53bbfa5b48f02d288",
+  "generated": "2026-12-28T13:11:56Z",
+  "kernel_sha256": "c730db6e8420941f27d73638e8f03fb660836781c9dbb99c00347916234d85de",
   "kernel_sha256_source": "dist/nyrqis-live.kernel.sha256, the build both discs come from",
   "legs": {
     "bios": {
-      "booted_kernel_sha256": "0c2b5c8b4b624de587c75a5c68bbedac0a719c87e39645c53bbfa5b48f02d288",
+      "booted_kernel_sha256": "c730db6e8420941f27d73638e8f03fb660836781c9dbb99c00347916234d85de",
       "booted_kernel_source": "/boot/kernel.elf inside the disc -- the file GRUB loaded",
       "iso": "dist/nyrqis-live.iso",
-      "iso_sha256": "67f263750d0bbb20a158e1c479dae50a1f3635f52f807ee21bd685d70c9365ce",
+      "iso_sha256": "1689c431e805259f1901f13ca98384ded76171602258b87e4fbd64c618c455e1",
       "matches_build_digest": true,
       "ram_above_window_base": null,
       "ram_above_window_mib": 0,
@@ -19,16 +19,16 @@
       "verdict": "PASS"
     },
     "uefi": {
-      "booted_kernel_sha256": "0c2b5c8b4b624de587c75a5c68bbedac0a719c87e39645c53bbfa5b48f02d288",
+      "booted_kernel_sha256": "c730db6e8420941f27d73638e8f03fb660836781c9dbb99c00347916234d85de",
       "booted_kernel_source": "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)",
       "iso": "dist/nyrqis-live-uefi.iso",
-      "iso_sha256": "9ccd434a4dd5801039d2f7de12d66c6e39a1b36aeea887df604b121bdd4d158c",
+      "iso_sha256": "be638d7e63115ba37916c87fbafa7877c48f0bde64a8d6fb5ebfa06f145d7e09",
       "matches_build_digest": true,
       "ram_above_window_base": null,
       "ram_above_window_mib": 0,
       "ram_above_window_source": "the kernel's 'memory map names RAM at or above the <n> MiB identity window' line (or 'names no RAM ...') in this leg's serial transcript",
       "ram_mib": 2048,
-      "usable_mib": 2017,
+      "usable_mib": 2016,
       "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     }

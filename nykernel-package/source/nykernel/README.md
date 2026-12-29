@@ -590,3 +590,19 @@ capacity, explicit and zero capacities, string constructor capacity, append
 within and beyond capacity, `ensureCapacity` growth and negative request,
 `trimToSize`, append after trimming, and catchable
 `NegativeArraySizeException` for a negative constructor capacity.
+
+### String indent and translateEscapes (2026-12-28)
+
+`String.indent(int)` now splits lines on `\n`, `\r` and `\r\n`, normalizes
+them to `\n`, adds spaces for positive counts, removes up to the requested
+Java whitespace characters for negative counts, handles `Integer.MIN_VALUE`
+and suffixes every non-empty result with a line feed. `String.translateEscapes()`
+now translates `\b`, `\t`, `\n`, `\f`, `\r`, `\s`, quotes, backslash, octal
+escapes and line continuations, and rejects malformed escapes with
+`IllegalArgumentException`.
+
+`userprog/classes_stringindent.dex` (built by
+`tools/make_stringindent_fixture.py`) proves 20 cases on every boot: positive,
+zero, negative and minimum indentation, CR/LF/CRLF normalization, blank and
+empty lines, tab removal, all supported escape forms, octal limits, line
+continuation, mixed text, empty input and three malformed escape refusals.

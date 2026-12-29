@@ -6101,6 +6101,110 @@ impl<'a> Vm<'a> {
                         .ok_or(DalvikError::IndexOutOfBounds)?;
                     return Ok(moved as u32 as u64);
                 }
+                (b"indent", 1, 1) => {
+                    let param = dex::type_descriptor(self.data, params[0])
+                        .map_err(|_| DalvikError::BadDex)?;
+                    if param != b"I" {
+                        return Err(DalvikError::ExternalCall(method_idx));
+                    }
+                    let units = mutf8_utf16_units(&bytes);
+                    if units.is_empty() {
+                        return Ok(self.allocate_owned_string(Vec::new()));
+                    }
+                    let amount = args[0] as u32 as i32;
+                    let lines = split_line_units(&units);
+                    let mut out: Vec<u16> = Vec::new();
+                    for (index, line) in lines.iter().enumerate() {
+                        if index > 0 {
+                            out.push(0x0A);
+                        }
+                        if amount > 0 {
+                            let spaces = amount as usize;
+                            if spaces > MAX_STRING_BYTES {
+                                return Err(DalvikError::OutOfMemory);
+                            }
+                            for _ in 0..spaces {
+                                out.push(0x20);
+                            }
+                            out.extend_from_slice(line);
+                        } else if amount < 0 {
+                            let maximum = if amount == i32::MIN {
+                                usize::MAX
+                            } else {
+                                (-amount) as usize
+                            };
+                            let mut start = 0usize;
+                            while start < line.len()
+                                && start < maximum
+                                && is_java_whitespace(line[start])
+                            {
+                                start += 1;
+                            }
+                            out.extend_from_slice(&line[start..]);
+                        } else {
+                            out.extend_from_slice(line);
+                        }
+                        if out.len() > MAX_STRING_BYTES {
+                            return Err(DalvikError::OutOfMemory);
+                        }
+                    }
+                    out.push(0x0A);
+                    return Ok(self.allocate_owned_string(mutf8_from_units(&out)));
+                }
+                (b"translateEscapes", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let mut out: Vec<u16> = Vec::new();
+                    let mut index = 0usize;
+                    while index < units.len() {
+                        let unit = units[index];
+                        if unit != b'\\' as u16 {
+                            out.push(unit);
+                            index += 1;
+                            continue;
+                        }
+                        index += 1;
+                        if index >= units.len() {
+                            return Err(DalvikError::IllegalArgument);
+                        }
+                        let escape = units[index];
+                        index += 1;
+                        match escape {
+                            0x62 => out.push(0x08),
+                            0x74 => out.push(0x09),
+                            0x6E => out.push(0x0A),
+                            0x66 => out.push(0x0C),
+                            0x72 => out.push(0x0D),
+                            0x73 => out.push(0x20),
+                            0x22 => out.push(0x22),
+                            0x27 => out.push(0x27),
+                            0x5C => out.push(0x5C),
+                            0x0A => {}
+                            0x0D => {
+                                if index < units.len() && units[index] == 0x0A {
+                                    index += 1;
+                                }
+                            }
+                            0x30..=0x37 => {
+                                let mut value = escape - 0x30;
+                                let limit = if escape <= 0x33 { 2 } else { 1 };
+                                let mut count = 0;
+                                while count < limit && index < units.len() {
+                                    let next = units[index];
+                                    if (0x30..=0x37).contains(&next) {
+                                        value = (value << 3) | (next - 0x30);
+                                        index += 1;
+                                        count += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                out.push(value & 0xFF);
+                            }
+                            _ => return Err(DalvikError::IllegalArgument),
+                        }
+                    }
+                    return Ok(self.allocate_owned_string(mutf8_from_units(&out)));
+                }
                 (b"replace", 2, 2) => {
                     let param0 = dex::type_descriptor(self.data, params[0])
                         .map_err(|_| DalvikError::BadDex)?;
@@ -7454,6 +7558,32 @@ fn offset_by_code_points_units(units: &[u16], index: usize, offset: i32) -> Opti
         remaining += 1;
     }
     Some(at as i32)
+}
+
+/// Splits UTF-16 text into lines on Java line terminators (`\n`, `\r`, `\r\n`).
+fn split_line_units(units: &[u16]) -> Vec<Vec<u16>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < units.len() {
+        if units[index] == 0x0A || units[index] == 0x0D {
+            lines.push(units[start..index].to_vec());
+            if units[index] == 0x0D
+                && index + 1 < units.len()
+                && units[index + 1] == 0x0A
+            {
+                index += 1;
+            }
+            index += 1;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    if start < units.len() {
+        lines.push(units[start..].to_vec());
+    }
+    lines
 }
 
 /// Finds a Unicode code point in UTF-16 code units, returning -1 if absent.
