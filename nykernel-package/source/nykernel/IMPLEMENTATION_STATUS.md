@@ -10895,3 +10895,16 @@ escapes and line continuations, and rejects malformed escapes with
 zero, negative and minimum indentation, CR/LF/CRLF normalization, blank and
 empty lines, tab removal, all supported escape forms, octal limits, line
 continuation, mixed text, empty input and three malformed escape refusals.
+
+### String stripIndent (2026-12-28)
+
+`String.stripIndent()` now removes the common leading Java whitespace from
+every non-blank line when the string does not end with a line terminator.
+It trims trailing whitespace on each line, turns blank lines into empty lines,
+normalizes CR, LF and CRLF to `\n`, and preserves a trailing line terminator
+without adding one when the input has none.
+
+`userprog/classes_stringstripindent.dex` (built by
+`tools/make_stringstripindent_fixture.py`) proves 18 cases on every boot,
+including mixed tabs and spaces, blank lines, trailing whitespace, line ending
+normalization, all-blank input, empty input and single-line input.

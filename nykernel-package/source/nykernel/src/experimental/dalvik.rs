@@ -6101,6 +6101,52 @@ impl<'a> Vm<'a> {
                         .ok_or(DalvikError::IndexOutOfBounds)?;
                     return Ok(moved as u32 as u64);
                 }
+                (b"stripIndent", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    if units.is_empty() {
+                        return Ok(self.allocate_owned_string(Vec::new()));
+                    }
+                    let last = units[units.len() - 1];
+                    let opt_out = last == 0x0A || last == 0x0D;
+                    let lines = split_line_units(&units);
+                    let mut outdent = usize::MAX;
+                    if !opt_out {
+                        for line in &lines {
+                            let mut first = 0usize;
+                            while first < line.len() && is_java_whitespace(line[first]) {
+                                first += 1;
+                            }
+                            if first != line.len() && first < outdent {
+                                outdent = first;
+                            }
+                        }
+                    }
+                    if outdent == usize::MAX {
+                        outdent = 0;
+                    }
+                    let mut out: Vec<u16> = Vec::new();
+                    for (index, line) in lines.iter().enumerate() {
+                        if index > 0 {
+                            out.push(0x0A);
+                        }
+                        let mut first = 0usize;
+                        while first < line.len() && is_java_whitespace(line[first]) {
+                            first += 1;
+                        }
+                        if first < line.len() {
+                            let mut end = line.len();
+                            while end > first && is_java_whitespace(line[end - 1]) {
+                                end -= 1;
+                            }
+                            let start = outdent.min(first);
+                            out.extend_from_slice(&line[start..end]);
+                        }
+                    }
+                    if opt_out {
+                        out.push(0x0A);
+                    }
+                    return Ok(self.allocate_owned_string(mutf8_from_units(&out)));
+                }
                 (b"indent", 1, 1) => {
                     let param = dex::type_descriptor(self.data, params[0])
                         .map_err(|_| DalvikError::BadDex)?;
