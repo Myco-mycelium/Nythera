@@ -25,7 +25,8 @@
 #                 two lines back to back), the error and limit paths (unknown
 #                 command, save with no text, overwrite, long file name, full 16-file
 #                 table, fill to 4096 bytes and 4097 refused, fill with no name, count 0
-#                 and count 65537 refused, 32 KiB total full, a filled file read
+#                 and count 65537 refused, 32 KiB total full, the mem counters at
+#                 the full 16-file table and the full 32 KiB total, a filled file read
 #                 back with the mem counters showing its file count and bytes,
 #                 remaining refusals and their order), and
 #                 a save/read/list/delete sequence for notes.txt
@@ -1550,6 +1551,10 @@ memfs_console_check() {
         wait_serial "memfs: list -- 16 file(s), 16 bytes, names: f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16" || failure="the full file table did not list 16 files"
     fi
     if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 16 (16 bytes), tasks " || failure="mem did not show 16 files and 16 bytes at the full file table"
+    fi
+    if [[ -z "$failure" ]]; then
         for i in $(seq 1 16); do
             send_console_line "delete f$i"
             wait_serial "memfs: deleted f$i" || { failure="the file table cleanup did not delete f$i"; break; }
@@ -1609,6 +1614,10 @@ memfs_console_check() {
     if [[ -z "$failure" ]]; then
         send_console_line "list"
         wait_serial "memfs: list -- 8 file(s), 32768 bytes, names: sp1, sp2, sp3, sp4, sp5, sp6, sp7, sp8" || failure="the full filesystem did not list eight 4096-byte files"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "mem"
+        wait_serial "files 8 (32768 bytes), tasks " || failure="mem did not show 8 files and 32768 bytes at the full 32 KiB total"
     fi
     if [[ -z "$failure" ]]; then
         for i in $(seq 1 8); do
@@ -1985,7 +1994,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file, mem showing 16 files and 16 bytes at the full table, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, eight 4096-byte files filling the 32 KiB total and a ninth refused, mem showing 8 files and 32768 bytes at the full total, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
