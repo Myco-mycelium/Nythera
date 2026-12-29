@@ -10927,3 +10927,26 @@ and boxed argument formatting, null values, booleans, uppercase forms,
 negative and signed integers, zero padding, left justification, precision,
 grouping, parentheses, long values, hex, octal, percent and newline literals,
 argument index reuse, `String.formatted(Object[])`, and seven typed refusals.
+
+### Character class (2026-12-29)
+
+`java.lang.Character` now implements real Unicode character operations over
+generated Unicode 15.0.0 tables (`src/experimental/char_map.rs`, built by
+`tools/make_char_map.py`). It supports `isLetter`, `isDigit`,
+`isLetterOrDigit`, `isUpperCase`, `isLowerCase`, `isSpaceChar`,
+`isWhitespace`, `isISOControl`, `isHighSurrogate`, `isLowSurrogate`,
+`isSurrogate`, `isSurrogatePair`, `isSupplementaryCodePoint`,
+`isValidCodePoint`, `charCount`, `toCodePoint`, `toUpperCase`, `toLowerCase`,
+`reverseBytes`, `digit`, `forDigit`, `getNumericValue`, `compare`, `hashCode`,
+`toString`, and the boxed wrapper `valueOf`, `charValue`, `toString`,
+`equals`, `compareTo` and `hashCode`. `toUpperCase(char)` and
+`toLowerCase(char)` keep multi-unit expansions unchanged. The `int` overloads
+of classification methods, `isAlphabetic`, `isTitleCase`, `isDefined`, and
+`getType` are not implemented.
+
+`userprog/classes_character.dex` (built by
+`tools/make_character_fixture.py`) proves 71 cases on every boot: Unicode
+letters, digits and spacing classes, Java whitespace, control units, surrogate
+and code point helpers, one-unit case mapping, `reverseBytes`, radix digit
+conversion, numeric values, comparison differences, string and hash results,
+and the boxed `Character` wrapper.

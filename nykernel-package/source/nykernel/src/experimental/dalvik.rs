@@ -3140,6 +3140,9 @@ impl<'a> Vm<'a> {
                         let text = java_double_text(f64::from_bits(value));
                         return FormatValue::Text(mutf8_utf16_units(&text));
                     }
+                    b"Ljava/lang/Character;" => {
+                        return FormatValue::Text(vec![value as u16]);
+                    }
                     _ => {}
                 }
             }
@@ -3163,6 +3166,8 @@ impl<'a> Vm<'a> {
             text.extend_from_slice(&java_float_text(f32::from_bits(value as u32)));
         } else if descriptor == b"Ljava/lang/Double;" {
             text.extend_from_slice(&java_double_text(f64::from_bits(value)));
+        } else if descriptor == b"Ljava/lang/Character;" {
+            text.extend_from_slice(&mutf8_from_units(&[value as u16]));
         } else {
             return None;
         }
@@ -3365,6 +3370,264 @@ impl<'a> Vm<'a> {
                     1
                 }
             };
+            return Some(Ok(order as u32 as u64));
+        }
+        None
+    }
+
+    /// `java.lang.Character`: Unicode classification, case conversion,
+    /// digit conversion, surrogate helpers and the boxed Character wrapper.
+    /// Kept out of `invoke_external` so the unoptimized kernel build does not
+    /// add these locals to that already-large stack frame.
+    #[inline(never)]
+    fn invoke_character(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor != b"Ljava/lang/Character;" {
+            return None;
+        }
+        let char_unit = |raw: u64| (raw as u32 & 0xffff) as u16;
+        if static_call {
+            let one_char = params.len() == 1 && args.len() == 1
+                && char_param_is(self.data, params, 0, b"C");
+            let one_int = params.len() == 1 && args.len() == 1
+                && char_param_is(self.data, params, 0, b"I");
+            let bool_result = |value: bool| Some(Ok(u64::from(value)));
+            match method_name {
+                b"isDigit" if one_char => {
+                    return bool_result(crate::experimental::char_map::is_digit(char_unit(args[0]) as u32));
+                }
+                b"isLetter" if one_char => {
+                    return bool_result(crate::experimental::char_map::is_letter(char_unit(args[0]) as u32));
+                }
+                b"isLetterOrDigit" if one_char => {
+                    let cp = char_unit(args[0]) as u32;
+                    return bool_result(crate::experimental::char_map::is_letter(cp) || crate::experimental::char_map::is_digit(cp));
+                }
+                b"isWhitespace" if one_char => {
+                    return bool_result(is_java_whitespace(char_unit(args[0])));
+                }
+                b"isSpaceChar" if one_char => {
+                    return bool_result(crate::experimental::char_map::is_space_char(char_unit(args[0]) as u32));
+                }
+                b"isUpperCase" if one_char => {
+                    return bool_result(crate::experimental::char_map::is_upper(char_unit(args[0]) as u32));
+                }
+                b"isLowerCase" if one_char => {
+                    return bool_result(crate::experimental::char_map::is_lower(char_unit(args[0]) as u32));
+                }
+                b"isISOControl" if one_char => {
+                    let raw_unit = char_unit(args[0]);
+                    return bool_result(raw_unit <= 0x1f || (0x7f..=0x9f).contains(&raw_unit));
+                }
+                b"isHighSurrogate" if one_char => {
+                    return bool_result((0xd800..=0xdbff).contains(&char_unit(args[0])));
+                }
+                b"isLowSurrogate" if one_char => {
+                    return bool_result((0xdc00..=0xdfff).contains(&char_unit(args[0])));
+                }
+                b"isSurrogate" if one_char => {
+                    return bool_result((0xd800..=0xdfff).contains(&char_unit(args[0])));
+                }
+                b"isSurrogatePair"
+                    if params.len() == 2
+                        && args.len() == 2
+                        && char_param_is(self.data, params, 0, b"C")
+                        && char_param_is(self.data, params, 1, b"C") =>
+                {
+                    return bool_result(
+                        (0xd800..=0xdbff).contains(&char_unit(args[0]))
+                            && (0xdc00..=0xdfff).contains(&char_unit(args[1])),
+                    );
+                }
+                b"isSupplementaryCodePoint" if one_int => {
+                    let cp = args[0] as u32 as i32;
+                    return bool_result((0x10000..=0x10ffff).contains(&cp));
+                }
+                b"isValidCodePoint" if one_int => {
+                    let cp = args[0] as u32 as i32;
+                    return bool_result((0..=0x10ffff).contains(&cp));
+                }
+                b"charCount" if one_int => {
+                    let cp = args[0] as u32 as i32;
+                    let count: i32 = if cp >= 0x10000 { 2 } else { 1 };
+                    return Some(Ok(count as u32 as u64));
+                }
+                b"toUpperCase" if one_char => {
+                    return Some(Ok(u64::from(simple_char_case(char_unit(args[0]), true))));
+                }
+                b"toLowerCase" if one_char => {
+                    return Some(Ok(u64::from(simple_char_case(char_unit(args[0]), false))));
+                }
+                b"reverseBytes" if one_char => {
+                    let raw_unit = char_unit(args[0]);
+                    return Some(Ok(u64::from(raw_unit.rotate_left(8))));
+                }
+                b"toString" if one_char => {
+                    let text = mutf8_from_units(&[char_unit(args[0])]);
+                    return Some(Ok(self.allocate_owned_string(text)));
+                }
+                b"valueOf" if one_char => {
+                    return Some(Ok(self.allocate_boxed(
+                        b"Ljava/lang/Character;",
+                        u64::from(char_unit(args[0])),
+                    )));
+                }
+                b"hashCode" if one_char => return Some(Ok(u64::from(char_unit(args[0])))),
+                b"compare"
+                    if params.len() == 2
+                        && args.len() == 2
+                        && char_param_is(self.data, params, 0, b"C")
+                        && char_param_is(self.data, params, 1, b"C") =>
+                {
+                    let left = char_unit(args[0]) as i32;
+                    let right = char_unit(args[1]) as i32;
+                    let order: i32 = left - right;
+                    return Some(Ok(order as u32 as u64));
+                }
+                b"digit"
+                    if params.len() == 2
+                        && args.len() == 2
+                        && (char_param_is(self.data, params, 0, b"C")
+                            || char_param_is(self.data, params, 0, b"I"))
+                        && char_param_is(self.data, params, 1, b"I") =>
+                {
+                    let cp = args[0] as u32;
+                    let radix = args[1] as u32 as i32;
+                    let digit_value = if (2..=36).contains(&radix) {
+                        character_digit(cp, radix as u32)
+                    } else {
+                        -1
+                    };
+                    return Some(Ok(digit_value as u32 as u64));
+                }
+                b"getNumericValue"
+                    if params.len() == 1
+                        && args.len() == 1
+                        && (char_param_is(self.data, params, 0, b"C")
+                            || char_param_is(self.data, params, 0, b"I")) =>
+                {
+                    let cp = args[0] as u32;
+                    let numeric_value = if crate::experimental::char_map::is_digit(cp) {
+                        crate::experimental::char_map::digit_value(cp).map(|v| v as i32).unwrap_or(-1)
+                    } else if (b'a' as u32..=b'z' as u32).contains(&cp) {
+                        (cp - b'a' as u32) as i32 + 10
+                    } else if (b'A' as u32..=b'Z' as u32).contains(&cp) {
+                        (cp - b'A' as u32) as i32 + 10
+                    } else {
+                        -1
+                    };
+                    return Some(Ok(numeric_value as u32 as u64));
+                }
+                b"forDigit"
+                    if params.len() == 2
+                        && args.len() == 2
+                        && char_param_is(self.data, params, 0, b"I")
+                        && char_param_is(self.data, params, 1, b"I") =>
+                {
+                    let digit = args[0] as u32 as i32;
+                    let radix = args[1] as u32 as i32;
+                    let digit_unit: u16 = if (2..=36).contains(&radix) && radix > digit && digit >= 0 {
+                        if digit < 10 {
+                            b'0' as u16 + digit as u16
+                        } else {
+                            b'a' as u16 + (digit as u16 - 10)
+                        }
+                    } else {
+                        0
+                    };
+                    return Some(Ok(u64::from(digit_unit)));
+                }
+                b"toCodePoint"
+                    if params.len() == 2
+                        && args.len() == 2
+                        && char_param_is(self.data, params, 0, b"C")
+                        && char_param_is(self.data, params, 1, b"C") =>
+                {
+                    let high = char_unit(args[0]) as i32;
+                    let low = char_unit(args[1]) as i32;
+                    let cp = (high.wrapping_sub(0xd800) << 10 | low.wrapping_sub(0xdc00))
+                        .wrapping_add(0x10000);
+                    return Some(Ok(cp as u32 as u64));
+                }
+                _ => return None,
+            }
+        }
+        let handle = receiver?;
+        let stored = match self.object(handle) {
+            Ok(object) => {
+                if object.external_class != Some(b"Ljava/lang/Character;") {
+                    return None;
+                }
+                match object.boxed_value {
+                    Some(raw) => char_unit(raw),
+                    None => return Some(Err(DalvikError::BadArguments)),
+                }
+            }
+            Err(error) => return Some(Err(error)),
+        };
+        if method_name == b"<init>"
+            && params.len() == 1
+            && args.len() == 1
+            && char_param_is(self.data, params, 0, b"C")
+        {
+            let new_value = u64::from(char_unit(args[0]));
+            let object = match self.object_mut(handle) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            object.boxed_value = Some(new_value);
+            return Some(Ok(0));
+        }
+        if method_name == b"charValue" && params.is_empty() && args.is_empty() {
+            return Some(Ok(u64::from(stored)));
+        }
+        if method_name == b"toString" && params.is_empty() && args.is_empty() {
+            let text = mutf8_from_units(&[stored]);
+            return Some(Ok(self.allocate_owned_string(text)));
+        }
+        if method_name == b"hashCode" && params.is_empty() && args.is_empty() {
+            return Some(Ok(u64::from(stored)));
+        }
+        if method_name == b"equals"
+            && params.len() == 1
+            && args.len() == 1
+            && char_param_is(self.data, params, 0, b"Ljava/lang/Object;")
+        {
+            if args[0] == 0 {
+                return Some(Ok(0));
+            }
+            let other = match self.object(args[0]) {
+                Ok(object) => object,
+                Err(error) => return Some(Err(error)),
+            };
+            let equal = other.external_class == Some(b"Ljava/lang/Character;")
+                && other.boxed_value.map(char_unit) == Some(stored);
+            return Some(Ok(u64::from(equal)));
+        }
+        if method_name == b"compareTo"
+            && params.len() == 1
+            && args.len() == 1
+            && char_param_is(self.data, params, 0, b"Ljava/lang/Character;")
+        {
+            let other = match self.object(args[0]) {
+                Ok(object) => object,
+                Err(error) => return Some(Err(error)),
+            };
+            if other.external_class != Some(b"Ljava/lang/Character;") {
+                return Some(Err(DalvikError::BadArguments));
+            }
+            let other_value = match other.boxed_value {
+                Some(raw) => char_unit(raw),
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            let order: i32 = stored as i32 - other_value as i32;
             return Some(Ok(order as u32 as u64));
         }
         None
@@ -4828,6 +5091,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_charset(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_character(
             class_descriptor,
             method_name,
             params,
@@ -6952,6 +7225,55 @@ fn is_java_whitespace(unit: u16) -> bool {
             | 0x205F
             | 0x3000
     )
+}
+
+/// True when parameter `index` of an external call has descriptor `expected`.
+fn char_param_is(data: &[u8], params: &[u32], index: usize, expected: &[u8]) -> bool {
+    match params.get(index) {
+        Some(&type_idx) => dex::type_descriptor(data, type_idx)
+            .map(|descriptor| descriptor == expected)
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// One-code-unit Unicode case mapping for `Character.toUpperCase(char)` and
+/// `Character.toLowerCase(char)`. Multi-unit expansions stay unchanged, as
+/// in Java's `char` overloads.
+fn simple_char_case(unit: u16, upper: bool) -> u16 {
+    let cp = unit as u32;
+    let mapped = if upper {
+        crate::experimental::case_map::upper(cp)
+    } else {
+        crate::experimental::case_map::lower(cp)
+    };
+    match mapped {
+        Some(value) if value.len == 1 && value.units[0] <= 0xFFFF => value.units[0] as u16,
+        _ => unit,
+    }
+}
+
+/// Java `Character.digit(int, int)` for a valid radix: Unicode decimal
+/// digits first, then ASCII letters `a`-`z` and `A`-`Z`. Returns -1 when the
+/// value is not below the radix.
+fn character_digit(cp: u32, radix: u32) -> i32 {
+    let value = if crate::experimental::char_map::is_digit(cp) {
+        match crate::experimental::char_map::digit_value(cp) {
+            Some(digit) => digit,
+            None => return -1,
+        }
+    } else if (b'a' as u32..=b'z' as u32).contains(&cp) {
+        cp - b'a' as u32 + 10
+    } else if (b'A' as u32..=b'Z' as u32).contains(&cp) {
+        cp - b'A' as u32 + 10
+    } else {
+        return -1;
+    };
+    if value < radix {
+        value as i32
+    } else {
+        -1
+    }
 }
 
 /// Case fold for String case-insensitive comparisons. Uses the Unicode
