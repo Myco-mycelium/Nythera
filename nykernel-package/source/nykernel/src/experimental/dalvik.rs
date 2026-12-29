@@ -3394,46 +3394,92 @@ impl<'a> Vm<'a> {
         }
         let char_unit = |raw: u64| (raw as u32 & 0xffff) as u16;
         if static_call {
-            let one_char = params.len() == 1 && args.len() == 1
+            let one_char = params.len() == 1
+                && args.len() == 1
                 && char_param_is(self.data, params, 0, b"C");
-            let one_int = params.len() == 1 && args.len() == 1
+            let one_int = params.len() == 1
+                && args.len() == 1
                 && char_param_is(self.data, params, 0, b"I");
-            let bool_result = |value: bool| Some(Ok(u64::from(value)));
+            let any_one = one_char || one_int;
+            let bool_result = |value: Result<bool, DalvikError>| -> Option<Result<u64, DalvikError>> {
+                match value {
+                    Ok(flag) => Some(Ok(u64::from(flag))),
+                    Err(error) => Some(Err(error)),
+                }
+            };
+            let int_result = |value: Result<u64, DalvikError>| -> Option<Result<u64, DalvikError>> {
+                match value {
+                    Ok(number) => Some(Ok(number)),
+                    Err(error) => Some(Err(error)),
+                }
+            };
             match method_name {
-                b"isDigit" if one_char => {
-                    return bool_result(crate::experimental::char_map::is_digit(char_unit(args[0]) as u32));
+                b"isDigit" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_digit),
+                    );
                 }
-                b"isLetter" if one_char => {
-                    return bool_result(crate::experimental::char_map::is_letter(char_unit(args[0]) as u32));
+                b"isLetter" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_letter),
+                    );
                 }
-                b"isLetterOrDigit" if one_char => {
-                    let cp = char_unit(args[0]) as u32;
-                    return bool_result(crate::experimental::char_map::is_letter(cp) || crate::experimental::char_map::is_digit(cp));
+                b"isLetterOrDigit" if any_one => {
+                    return bool_result(character_code_point(args, one_int).map(|cp| {
+                        crate::experimental::char_map::is_letter(cp)
+                            || crate::experimental::char_map::is_digit(cp)
+                    }));
                 }
-                b"isWhitespace" if one_char => {
-                    return bool_result(is_java_whitespace(char_unit(args[0])));
+                b"isWhitespace" if any_one => {
+                    return bool_result(character_code_point(args, one_int).map(|cp| {
+                        cp <= 0xffff && is_java_whitespace(cp as u16)
+                    }));
                 }
-                b"isSpaceChar" if one_char => {
-                    return bool_result(crate::experimental::char_map::is_space_char(char_unit(args[0]) as u32));
+                b"isSpaceChar" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_space_char),
+                    );
                 }
-                b"isUpperCase" if one_char => {
-                    return bool_result(crate::experimental::char_map::is_upper(char_unit(args[0]) as u32));
+                b"isUpperCase" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_upper),
+                    );
                 }
-                b"isLowerCase" if one_char => {
-                    return bool_result(crate::experimental::char_map::is_lower(char_unit(args[0]) as u32));
+                b"isLowerCase" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_lower),
+                    );
                 }
-                b"isISOControl" if one_char => {
-                    let raw_unit = char_unit(args[0]);
-                    return bool_result(raw_unit <= 0x1f || (0x7f..=0x9f).contains(&raw_unit));
+                b"isTitleCase" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_title),
+                    );
+                }
+                b"isDefined" if any_one => {
+                    return bool_result(
+                        character_code_point(args, one_int)
+                            .map(crate::experimental::char_map::is_defined),
+                    );
+                }
+                b"isISOControl" if any_one => {
+                    return bool_result(character_code_point(args, one_int).map(|cp| {
+                        cp <= 0x9f && (cp <= 0x1f || (0x7f..=0x9f).contains(&cp))
+                    }));
                 }
                 b"isHighSurrogate" if one_char => {
-                    return bool_result((0xd800..=0xdbff).contains(&char_unit(args[0])));
+                    return bool_result(Ok((0xd800..=0xdbff).contains(&char_unit(args[0]))));
                 }
                 b"isLowSurrogate" if one_char => {
-                    return bool_result((0xdc00..=0xdfff).contains(&char_unit(args[0])));
+                    return bool_result(Ok((0xdc00..=0xdfff).contains(&char_unit(args[0]))));
                 }
                 b"isSurrogate" if one_char => {
-                    return bool_result((0xd800..=0xdfff).contains(&char_unit(args[0])));
+                    return bool_result(Ok((0xd800..=0xdfff).contains(&char_unit(args[0]))));
                 }
                 b"isSurrogatePair"
                     if params.len() == 2
@@ -3441,29 +3487,47 @@ impl<'a> Vm<'a> {
                         && char_param_is(self.data, params, 0, b"C")
                         && char_param_is(self.data, params, 1, b"C") =>
                 {
-                    return bool_result(
+                    return bool_result(Ok(
                         (0xd800..=0xdbff).contains(&char_unit(args[0]))
                             && (0xdc00..=0xdfff).contains(&char_unit(args[1])),
-                    );
+                    ));
                 }
                 b"isSupplementaryCodePoint" if one_int => {
                     let cp = args[0] as u32 as i32;
-                    return bool_result((0x10000..=0x10ffff).contains(&cp));
+                    return bool_result(Ok((0x10000..=0x10ffff).contains(&cp)));
                 }
                 b"isValidCodePoint" if one_int => {
                     let cp = args[0] as u32 as i32;
-                    return bool_result((0..=0x10ffff).contains(&cp));
+                    return bool_result(Ok((0..=0x10ffff).contains(&cp)));
                 }
                 b"charCount" if one_int => {
                     let cp = args[0] as u32 as i32;
                     let count: i32 = if cp >= 0x10000 { 2 } else { 1 };
                     return Some(Ok(count as u32 as u64));
                 }
-                b"toUpperCase" if one_char => {
-                    return Some(Ok(u64::from(simple_char_case(char_unit(args[0]), true))));
+                b"getType" if any_one => {
+                    return int_result(
+                        character_code_point(args, one_int)
+                            .map(|cp| u64::from(crate::experimental::char_map::type_of(cp))),
+                    );
                 }
-                b"toLowerCase" if one_char => {
-                    return Some(Ok(u64::from(simple_char_case(char_unit(args[0]), false))));
+                b"toUpperCase" if any_one => {
+                    return int_result(character_code_point(args, one_int).map(|cp| {
+                        if one_char {
+                            u64::from(simple_char_case(cp as u16, true))
+                        } else {
+                            u64::from(code_point_case(cp, true))
+                        }
+                    }));
+                }
+                b"toLowerCase" if any_one => {
+                    return int_result(character_code_point(args, one_int).map(|cp| {
+                        if one_char {
+                            u64::from(simple_char_case(cp as u16, false))
+                        } else {
+                            u64::from(code_point_case(cp, false))
+                        }
+                    }));
                 }
                 b"reverseBytes" if one_char => {
                     let raw_unit = char_unit(args[0]);
@@ -3498,7 +3562,11 @@ impl<'a> Vm<'a> {
                             || char_param_is(self.data, params, 0, b"I"))
                         && char_param_is(self.data, params, 1, b"I") =>
                 {
-                    let cp = args[0] as u32;
+                    let int_overload = char_param_is(self.data, params, 0, b"I");
+                    let cp = match character_code_point(args, int_overload) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
                     let radix = args[1] as u32 as i32;
                     let digit_value = if (2..=36).contains(&radix) {
                         character_digit(cp, radix as u32)
@@ -3513,9 +3581,15 @@ impl<'a> Vm<'a> {
                         && (char_param_is(self.data, params, 0, b"C")
                             || char_param_is(self.data, params, 0, b"I")) =>
                 {
-                    let cp = args[0] as u32;
+                    let int_overload = char_param_is(self.data, params, 0, b"I");
+                    let cp = match character_code_point(args, int_overload) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
                     let numeric_value = if crate::experimental::char_map::is_digit(cp) {
-                        crate::experimental::char_map::digit_value(cp).map(|v| v as i32).unwrap_or(-1)
+                        crate::experimental::char_map::digit_value(cp)
+                            .map(|v| v as i32)
+                            .unwrap_or(-1)
                     } else if (b'a' as u32..=b'z' as u32).contains(&cp) {
                         (cp - b'a' as u32) as i32 + 10
                     } else if (b'A' as u32..=b'Z' as u32).contains(&cp) {
@@ -3533,15 +3607,16 @@ impl<'a> Vm<'a> {
                 {
                     let digit = args[0] as u32 as i32;
                     let radix = args[1] as u32 as i32;
-                    let digit_unit: u16 = if (2..=36).contains(&radix) && radix > digit && digit >= 0 {
-                        if digit < 10 {
-                            b'0' as u16 + digit as u16
+                    let digit_unit: u16 =
+                        if (2..=36).contains(&radix) && radix > digit && digit >= 0 {
+                            if digit < 10 {
+                                b'0' as u16 + digit as u16
+                            } else {
+                                b'a' as u16 + (digit as u16 - 10)
+                            }
                         } else {
-                            b'a' as u16 + (digit as u16 - 10)
-                        }
-                    } else {
-                        0
-                    };
+                            0
+                        };
                     return Some(Ok(u64::from(digit_unit)));
                 }
                 b"toCodePoint"
@@ -4049,6 +4124,49 @@ impl<'a> Vm<'a> {
             (b"Ljava/lang/Long;", b"MIN_VALUE") => i64::MIN as u64,
             (b"Ljava/lang/Long;", b"SIZE") => 64,
             (b"Ljava/lang/Long;", b"BYTES") => 8,
+            (b"Ljava/lang/Character;", b"MIN_RADIX") => 2,
+            (b"Ljava/lang/Character;", b"MAX_RADIX") => 36,
+            (b"Ljava/lang/Character;", b"MIN_CODE_POINT") => 0,
+            (b"Ljava/lang/Character;", b"MAX_CODE_POINT") => 0x10ffff,
+            (b"Ljava/lang/Character;", b"MIN_SUPPLEMENTARY_CODE_POINT") => 0x10000,
+            (b"Ljava/lang/Character;", b"MIN_HIGH_SURROGATE") => 0xd800,
+            (b"Ljava/lang/Character;", b"MAX_HIGH_SURROGATE") => 0xdbff,
+            (b"Ljava/lang/Character;", b"MIN_LOW_SURROGATE") => 0xdc00,
+            (b"Ljava/lang/Character;", b"MAX_LOW_SURROGATE") => 0xdfff,
+            (b"Ljava/lang/Character;", b"MIN_SURROGATE") => 0xd800,
+            (b"Ljava/lang/Character;", b"MAX_SURROGATE") => 0xdfff,
+            (b"Ljava/lang/Character;", b"SIZE") => 16,
+            (b"Ljava/lang/Character;", b"BYTES") => 2,
+            (b"Ljava/lang/Character;", b"UNASSIGNED") => 0,
+            (b"Ljava/lang/Character;", b"UPPERCASE_LETTER") => 1,
+            (b"Ljava/lang/Character;", b"LOWERCASE_LETTER") => 2,
+            (b"Ljava/lang/Character;", b"TITLECASE_LETTER") => 3,
+            (b"Ljava/lang/Character;", b"MODIFIER_LETTER") => 4,
+            (b"Ljava/lang/Character;", b"OTHER_LETTER") => 5,
+            (b"Ljava/lang/Character;", b"NON_SPACING_MARK") => 6,
+            (b"Ljava/lang/Character;", b"ENCLOSING_MARK") => 7,
+            (b"Ljava/lang/Character;", b"COMBINING_SPACING_MARK") => 8,
+            (b"Ljava/lang/Character;", b"DECIMAL_DIGIT_NUMBER") => 9,
+            (b"Ljava/lang/Character;", b"LETTER_NUMBER") => 10,
+            (b"Ljava/lang/Character;", b"OTHER_NUMBER") => 11,
+            (b"Ljava/lang/Character;", b"SPACE_SEPARATOR") => 12,
+            (b"Ljava/lang/Character;", b"LINE_SEPARATOR") => 13,
+            (b"Ljava/lang/Character;", b"PARAGRAPH_SEPARATOR") => 14,
+            (b"Ljava/lang/Character;", b"CONTROL") => 15,
+            (b"Ljava/lang/Character;", b"FORMAT") => 16,
+            (b"Ljava/lang/Character;", b"PRIVATE_USE") => 18,
+            (b"Ljava/lang/Character;", b"SURROGATE") => 19,
+            (b"Ljava/lang/Character;", b"DASH_PUNCTUATION") => 20,
+            (b"Ljava/lang/Character;", b"START_PUNCTUATION") => 21,
+            (b"Ljava/lang/Character;", b"END_PUNCTUATION") => 22,
+            (b"Ljava/lang/Character;", b"CONNECTOR_PUNCTUATION") => 23,
+            (b"Ljava/lang/Character;", b"OTHER_PUNCTUATION") => 24,
+            (b"Ljava/lang/Character;", b"MATH_SYMBOL") => 25,
+            (b"Ljava/lang/Character;", b"CURRENCY_SYMBOL") => 26,
+            (b"Ljava/lang/Character;", b"MODIFIER_SYMBOL") => 27,
+            (b"Ljava/lang/Character;", b"OTHER_SYMBOL") => 28,
+            (b"Ljava/lang/Character;", b"INITIAL_QUOTE_PUNCTUATION") => 29,
+            (b"Ljava/lang/Character;", b"FINAL_QUOTE_PUNCTUATION") => 30,
             _ => return None,
         };
         Some(value)
@@ -7225,6 +7343,36 @@ fn is_java_whitespace(unit: u16) -> bool {
             | 0x205F
             | 0x3000
     )
+}
+
+/// Code point argument for a `Character` classification call. A `char`
+/// overload uses the low 16 bits. An `int` overload rejects values outside
+/// the Unicode range with `IllegalArgumentException`, as Java does.
+fn character_code_point(args: &[u64], int_overload: bool) -> Result<u32, DalvikError> {
+    if int_overload {
+        let cp = args[0] as u32;
+        if cp > 0x10ffff {
+            Err(DalvikError::IllegalArgument)
+        } else {
+            Ok(cp)
+        }
+    } else {
+        Ok(args[0] as u32 & 0xffff)
+    }
+}
+
+/// Simple one-code-point case mapping for `Character.toUpperCase(int)` and
+/// `Character.toLowerCase(int)`. Multi-point expansions stay unchanged.
+fn code_point_case(cp: u32, upper: bool) -> u32 {
+    let mapped = if upper {
+        crate::experimental::case_map::upper(cp)
+    } else {
+        crate::experimental::case_map::lower(cp)
+    };
+    match mapped {
+        Some(value) if value.len == 1 => value.units[0],
+        _ => cp,
+    }
 }
 
 /// True when parameter `index` of an external call has descriptor `expected`.

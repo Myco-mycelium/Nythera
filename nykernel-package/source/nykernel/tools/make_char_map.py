@@ -14,10 +14,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "src" / "experimental" / "char_map.rs"
 
 
-def ranges(predicate):
+def ranges(predicate, skip_surrogates=True):
     out = []
     for cp in range(0x110000):
-        if 0xD800 <= cp <= 0xDFFF:
+        if skip_surrogates and 0xD800 <= cp <= 0xDFFF:
             continue
         if not predicate(chr(cp)):
             continue
@@ -70,13 +70,65 @@ def format_triples(name, items):
     return "\n".join(lines)
 
 
+TYPE_CODES = {
+    "Cn": 0,
+    "Lu": 1,
+    "Ll": 2,
+    "Lt": 3,
+    "Lm": 4,
+    "Lo": 5,
+    "Mn": 6,
+    "Me": 7,
+    "Mc": 8,
+    "Nd": 9,
+    "Nl": 10,
+    "No": 11,
+    "Zs": 12,
+    "Zl": 13,
+    "Zp": 14,
+    "Cc": 15,
+    "Cf": 16,
+    "Cs": 19,
+    "Co": 18,
+    "Pd": 20,
+    "Ps": 21,
+    "Pe": 22,
+    "Pc": 23,
+    "Po": 24,
+    "Sm": 25,
+    "Sc": 26,
+    "Sk": 27,
+    "So": 28,
+    "Pi": 29,
+    "Pf": 30,
+}
+
+
+def type_ranges():
+    out = []
+    previous_cp = None
+    previous_type = None
+    for cp in range(0x110000):
+        code = TYPE_CODES[unicodedata.category(chr(cp))]
+        if out and previous_cp is not None and cp == previous_cp + 1 and code == previous_type:
+            out[-1] = (out[-1][0], cp, out[-1][2])
+        else:
+            out.append((cp, cp, code))
+        previous_cp = cp
+        previous_type = code
+    return out
+
+
 def main() -> int:
     letter = ranges(lambda c: unicodedata.category(c).startswith("L"))
     digit = ranges(lambda c: unicodedata.category(c) == "Nd")
     space = ranges(lambda c: unicodedata.category(c) in ("Zs", "Zl", "Zp"))
     upper = ranges(lambda c: unicodedata.category(c) == "Lu")
     lower = ranges(lambda c: unicodedata.category(c) == "Ll")
+    title = ranges(lambda c: unicodedata.category(c) == "Lt")
+    defined = ranges(lambda c: unicodedata.category(c) != "Cn", skip_surrogates=False)
     digits = digit_runs()
+    types = type_ranges()
 
     lines = [
         "//! Unicode character classification tables for `java.lang.Character`.",
@@ -93,7 +145,13 @@ def main() -> int:
         "",
         format_pairs("LOWER_RANGES", lower),
         "",
+        format_pairs("TITLE_RANGES", title),
+        "",
+        format_pairs("DEFINED_RANGES", defined),
+        "",
         format_triples("DIGIT_VALUES", digits),
+        "",
+        format_triples("TYPE_RANGES", types),
         "",
         "fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {",
         "    ranges",
@@ -132,6 +190,27 @@ def main() -> int:
         "/// True when `cp` is a Unicode lowercase letter (category Ll).",
         "pub fn is_lower(cp: u32) -> bool {",
         "    in_ranges(cp, LOWER_RANGES)",
+        "}",
+        "",
+        "/// True when `cp` is a Unicode titlecase letter (category Lt).",
+        "pub fn is_title(cp: u32) -> bool {",
+        "    in_ranges(cp, TITLE_RANGES)",
+        "}",
+        "",
+        "/// True when `cp` is assigned in Unicode (category other than Cn).",
+        "pub fn is_defined(cp: u32) -> bool {",
+        "    in_ranges(cp, DEFINED_RANGES)",
+        "}",
+        "",
+        "/// Java `Character.getType` constant for an assigned or unassigned code",
+        "/// point: 0 for unassigned, 1..=30 for the Unicode general categories.",
+        "pub fn type_of(cp: u32) -> u8 {",
+        "    for &(start, end, code) in TYPE_RANGES {",
+        "        if cp >= start && cp <= end {",
+        "            return code;",
+        "        }",
+        "    }",
+        "    0",
         "}",
         "",
         "/// The decimal digit value 0..=9 of a Unicode decimal digit code point.",

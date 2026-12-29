@@ -651,9 +651,9 @@ generated Unicode 15.0.0 tables (`src/experimental/char_map.rs`, built by
 `reverseBytes`, `digit`, `forDigit`, `getNumericValue`, `compare`, `hashCode`,
 `toString`, and the boxed wrapper `valueOf`, `charValue`, `toString`,
 `equals`, `compareTo` and `hashCode`. `toUpperCase(char)` and
-`toLowerCase(char)` keep multi-unit expansions unchanged. The `int` overloads
-of classification methods, `isAlphabetic`, `isTitleCase`, `isDefined`, and
-`getType` are not implemented.
+`toLowerCase(char)` keep multi-unit expansions unchanged. The `int` overloads,
+`isTitleCase`, `isDefined`, `getType` and the public type constants are proved
+by the extras fixture below. `isAlphabetic` is not implemented.
 
 `userprog/classes_character.dex` (built by
 `tools/make_character_fixture.py`) proves 71 cases on every boot: Unicode
@@ -661,3 +661,21 @@ letters, digits and spacing classes, Java whitespace, control units, surrogate
 and code point helpers, one-unit case mapping, `reverseBytes`, radix digit
 conversion, numeric values, comparison differences, string and hash results,
 and the boxed `Character` wrapper.
+
+### Character extras (2026-12-29)
+
+`java.lang.Character` now also supports the `int` classification overloads
+with Java's `IllegalArgumentException` on code points outside the Unicode
+range, `isTitleCase`, `isDefined`, `getType`, `toUpperCase(int)`,
+`toLowerCase(int)`, and reads the public static fields `MIN_RADIX`,
+`MAX_RADIX`, `MIN_CODE_POINT`, `MAX_CODE_POINT`,
+`MIN_SUPPLEMENTARY_CODE_POINT`, the surrogate bounds, `SIZE`, `BYTES` and the
+30 general-category type constants through `sget`. The generated Unicode table
+now also holds titlecase ranges, assigned ranges and the general-category
+type map. `isAlphabetic` is still not implemented.
+
+`userprog/classes_character2.dex` (built by
+`tools/make_character2_fixture.py`) proves 36 cases on every boot: int
+classification overloads, titlecase and defined checks, `getType` across ten
+categories, supplementary int case mapping, five invalid code point refusals
+caught as `IllegalArgumentException`, and nine static constant reads.
