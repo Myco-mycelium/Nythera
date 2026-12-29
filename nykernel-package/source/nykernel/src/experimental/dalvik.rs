@@ -2742,6 +2742,411 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Real `String.format(String, Object[])` and `String.formatted(Object[])`.
+    /// Supports conversions `%s %S %b %B %d %o %x %X %n` and `%%`, the
+    /// flags `- + space 0 , ( #`, width, precision for `%s`, argument index
+    /// `n$` and the `<` previous-argument flag. A conversion the runtime does
+    /// not implement (floating point, date/time, hash codes) is refused with
+    /// `IllegalArgumentException` instead of being guessed.
+    #[inline(never)]
+    fn invoke_string_format(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor != b"Ljava/lang/String;" {
+            return None;
+        }
+        let (format_handle, values_handle) = if static_call {
+            if method_name != b"format" || params.len() != 2 || args.len() != 2 {
+                return None;
+            }
+            let format_type = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            let values_type = match dex::type_descriptor(self.data, params[1]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if format_type != b"Ljava/lang/String;" || values_type != b"[Ljava/lang/Object;" {
+                return None;
+            }
+            (args[0], args[1])
+        } else {
+            if method_name != b"formatted" || params.len() != 1 || args.len() != 1 {
+                return None;
+            }
+            let values_type = match dex::type_descriptor(self.data, params[0]) {
+                Ok(value) => value,
+                Err(_) => return Some(Err(DalvikError::BadDex)),
+            };
+            if values_type != b"[Ljava/lang/Object;" {
+                return None;
+            }
+            (receiver?, args[0])
+        };
+        Some(self.format_string_values(format_handle, values_handle))
+    }
+
+    fn format_string_values(
+        &mut self,
+        format_handle: u64,
+        values_handle: u64,
+    ) -> Result<u64, DalvikError> {
+        if format_handle == 0 || values_handle == 0 {
+            return Err(DalvikError::NullReference);
+        }
+        let format_units = self
+            .char_sequence_units(format_handle)
+            .ok_or(DalvikError::BadArguments)?;
+        let (array_type, values) = match self.object(values_handle) {
+            Ok(object) => (object.array_type, object.array.clone()),
+            Err(error) => return Err(error),
+        };
+        let array_type = array_type.ok_or(DalvikError::NotAnArray)?;
+        let descriptor = dex::type_descriptor(self.data, array_type)
+            .map_err(|_| DalvikError::BadDex)?;
+        if descriptor != b"[Ljava/lang/Object;" {
+            return Err(DalvikError::BadArguments);
+        }
+        let values = values.ok_or(DalvikError::NotAnArray)?;
+        let out = self.format_units(&format_units, &values)?;
+        Ok(self.allocate_owned_string(mutf8_from_units(&out)))
+    }
+
+    fn format_units(
+        &self,
+        format: &[u16],
+        values: &[u64],
+    ) -> Result<Vec<u16>, DalvikError> {
+        let mut out: Vec<u16> = Vec::new();
+        let mut next_arg = 0usize;
+        let mut last_arg: Option<usize> = None;
+        let mut index = 0usize;
+        while index < format.len() {
+            if format[index] != b'%' as u16 {
+                out.push(format[index]);
+                index += 1;
+                if out.len() > MAX_STRING_BYTES {
+                    return Err(DalvikError::OutOfMemory);
+                }
+                continue;
+            }
+            index += 1;
+            if index >= format.len() {
+                return Err(DalvikError::IllegalArgument);
+            }
+            let mut arg_index: Option<usize> = None;
+            let digits_start = index;
+            while index < format.len() && is_ascii_digit_unit(format[index]) {
+                index += 1;
+            }
+            if index > digits_start && index < format.len() && format[index] == b'$' as u16 {
+                let number = parse_decimal_units(&format[digits_start..index])
+                    .ok_or(DalvikError::IllegalArgument)?;
+                if number == 0 {
+                    return Err(DalvikError::IllegalArgument);
+                }
+                arg_index = Some(number - 1);
+                index += 1;
+            } else {
+                index = digits_start;
+            }
+            let mut spec = FormatSpec::default();
+            let mut previous = false;
+            while index < format.len() {
+                let flag = format[index];
+                if flag == b'-' as u16 {
+                    spec.left = true;
+                } else if flag == b'+' as u16 {
+                    spec.plus = true;
+                } else if flag == b' ' as u16 {
+                    spec.space = true;
+                } else if flag == b'0' as u16 {
+                    spec.zero = true;
+                } else if flag == b',' as u16 {
+                    spec.comma = true;
+                } else if flag == b'(' as u16 {
+                    spec.paren = true;
+                } else if flag == b'#' as u16 {
+                    spec.alternate = true;
+                } else if flag == b'<' as u16 {
+                    previous = true;
+                } else {
+                    break;
+                }
+                index += 1;
+            }
+            let width_start = index;
+            while index < format.len() && is_ascii_digit_unit(format[index]) {
+                index += 1;
+            }
+            if index > width_start {
+                let width = parse_decimal_units(&format[width_start..index])
+                    .ok_or(DalvikError::IllegalArgument)?;
+                if width > MAX_STRING_BYTES {
+                    return Err(DalvikError::OutOfMemory);
+                }
+                spec.width = Some(width);
+            }
+            if index < format.len() && format[index] == b'.' as u16 {
+                index += 1;
+                let precision_start = index;
+                while index < format.len() && is_ascii_digit_unit(format[index]) {
+                    index += 1;
+                }
+                if index == precision_start {
+                    return Err(DalvikError::IllegalArgument);
+                }
+                let precision = parse_decimal_units(&format[precision_start..index])
+                    .ok_or(DalvikError::IllegalArgument)?;
+                if precision > MAX_STRING_BYTES {
+                    return Err(DalvikError::OutOfMemory);
+                }
+                spec.precision = Some(precision);
+            }
+            if index >= format.len() {
+                return Err(DalvikError::IllegalArgument);
+            }
+            let conversion = format[index];
+            index += 1;
+            if conversion == b'%' as u16 || conversion == b'n' as u16 {
+                if arg_index.is_some()
+                    || previous
+                    || spec.any_flag()
+                    || spec.width.is_some()
+                    || spec.precision.is_some()
+                {
+                    return Err(DalvikError::IllegalArgument);
+                }
+                out.push(if conversion == b'%' as u16 {
+                    b'%' as u16
+                } else {
+                    0x0A
+                });
+                if out.len() > MAX_STRING_BYTES {
+                    return Err(DalvikError::OutOfMemory);
+                }
+                continue;
+            }
+            let value_index = if previous {
+                match last_arg {
+                    Some(value) => value,
+                    None => return Err(DalvikError::IllegalArgument),
+                }
+            } else if let Some(value) = arg_index {
+                value
+            } else {
+                let value = next_arg;
+                next_arg += 1;
+                value
+            };
+            if value_index >= values.len() {
+                return Err(DalvikError::IllegalArgument);
+            }
+            last_arg = Some(value_index);
+            let value = self.format_value_of(values[value_index]);
+            if spec.left && spec.zero {
+                return Err(DalvikError::IllegalArgument);
+            }
+            if spec.zero && spec.width.is_none() {
+                return Err(DalvikError::IllegalArgument);
+            }
+            match conversion as u8 {
+                b's' | b'S' => {
+                    if spec.zero
+                        || spec.plus
+                        || spec.space
+                        || spec.comma
+                        || spec.paren
+                        || spec.alternate
+                    {
+                        return Err(DalvikError::IllegalArgument);
+                    }
+                    let mut text = match &value {
+                        FormatValue::Null => ascii_units(b"null"),
+                        FormatValue::Text(units) => units.clone(),
+                        FormatValue::Int32(number) => {
+                            let mut bytes = Vec::new();
+                            append_i32_decimal(&mut bytes, *number);
+                            ascii_units(&bytes)
+                        }
+                        FormatValue::Int64(number) => {
+                            let mut bytes = Vec::new();
+                            append_i64_decimal(&mut bytes, *number);
+                            ascii_units(&bytes)
+                        }
+                        FormatValue::Boolean(flag) => {
+                            if *flag { ascii_units(b"true") } else { ascii_units(b"false") }
+                        }
+                        FormatValue::Other => return Err(DalvikError::IllegalArgument),
+                    };
+                    if let Some(precision) = spec.precision {
+                        if text.len() > precision {
+                            text.truncate(precision);
+                        }
+                    }
+                    if conversion as u8 == b'S' {
+                        let upper = case_convert_text(&mutf8_from_units(&text), true);
+                        text = mutf8_utf16_units(&upper);
+                    }
+                    format_append(&mut out, &[], &text, &[], spec.width, spec.left, false)?;
+                }
+                b'b' | b'B' => {
+                    if spec.zero
+                        || spec.plus
+                        || spec.space
+                        || spec.comma
+                        || spec.paren
+                        || spec.alternate
+                        || spec.precision.is_some()
+                    {
+                        return Err(DalvikError::IllegalArgument);
+                    }
+                    let flag = match &value {
+                        FormatValue::Null => false,
+                        FormatValue::Boolean(inner) => *inner,
+                        _ => true,
+                    };
+                    let word: &[u8] = if flag {
+                        if conversion as u8 == b'B' { b"TRUE" } else { b"true" }
+                    } else if conversion as u8 == b'B' {
+                        b"FALSE"
+                    } else {
+                        b"false"
+                    };
+                    let text = ascii_units(word);
+                    format_append(&mut out, &[], &text, &[], spec.width, spec.left, false)?;
+                }
+                b'd' => {
+                    if spec.alternate || spec.precision.is_some() {
+                        return Err(DalvikError::IllegalArgument);
+                    }
+                    let number = match value {
+                        FormatValue::Int32(inner) => inner as i64,
+                        FormatValue::Int64(inner) => inner,
+                        _ => return Err(DalvikError::IllegalArgument),
+                    };
+                    let negative = number < 0;
+                    let mut digits = numeric_digits_units(number.unsigned_abs(), 10, false);
+                    if spec.comma {
+                        digits = group_decimal_units(digits);
+                    }
+                    let mut prefix: Vec<u16> = Vec::new();
+                    let mut suffix: Vec<u16> = Vec::new();
+                    if negative {
+                        if spec.paren {
+                            prefix.push(b'(' as u16);
+                            suffix.push(b')' as u16);
+                        } else {
+                            prefix.push(b'-' as u16);
+                        }
+                    } else if spec.plus {
+                        prefix.push(b'+' as u16);
+                    } else if spec.space {
+                        prefix.push(b' ' as u16);
+                    }
+                    format_append(
+                        &mut out,
+                        &prefix,
+                        &digits,
+                        &suffix,
+                        spec.width,
+                        spec.left,
+                        spec.zero,
+                    )?;
+                }
+                b'o' | b'x' | b'X' => {
+                    if spec.plus
+                        || spec.space
+                        || spec.comma
+                        || spec.paren
+                        || spec.precision.is_some()
+                    {
+                        return Err(DalvikError::IllegalArgument);
+                    }
+                    let (raw, bits) = match value {
+                        FormatValue::Int32(inner) => (inner as u32 as u64, 32u32),
+                        FormatValue::Int64(inner) => (inner as u64, 64u32),
+                        _ => return Err(DalvikError::IllegalArgument),
+                    };
+                    let mask = if bits == 32 { 0xFFFF_FFFFu64 } else { u64::MAX };
+                    let raw = raw & mask;
+                    let conversion = conversion as u8;
+                    let (radix, uppercase) = if conversion == b'o' {
+                        (8u32, false)
+                    } else if conversion == b'x' {
+                        (16u32, false)
+                    } else {
+                        (16u32, true)
+                    };
+                    let digits = numeric_digits_units(raw, radix, uppercase);
+                    let mut prefix: Vec<u16> = Vec::new();
+                    if spec.alternate {
+                        if conversion == b'o' {
+                            prefix.push(b'0' as u16);
+                        } else if conversion == b'X' {
+                            prefix.push(b'0' as u16);
+                            prefix.push(b'X' as u16);
+                        } else {
+                            prefix.push(b'0' as u16);
+                            prefix.push(b'x' as u16);
+                        }
+                    }
+                    format_append(
+                        &mut out,
+                        &prefix,
+                        &digits,
+                        &[],
+                        spec.width,
+                        spec.left,
+                        spec.zero,
+                    )?;
+                }
+                _ => return Err(DalvikError::IllegalArgument),
+            }
+        }
+        Ok(out)
+    }
+
+    fn format_value_of(&self, handle: u64) -> FormatValue {
+        if handle == 0 {
+            return FormatValue::Null;
+        }
+        if let Some(bytes) = self.string_bytes(handle) {
+            return FormatValue::Text(mutf8_utf16_units(bytes));
+        }
+        if let Ok(object) = self.object(handle) {
+            if let Some(bytes) = object.builder_text.as_ref() {
+                return FormatValue::Text(mutf8_utf16_units(bytes));
+            }
+            if let (Some(value), Some(class)) = (object.boxed_value, object.external_class) {
+                match class {
+                    b"Ljava/lang/Integer;" => {
+                        return FormatValue::Int32(value as u32 as i32);
+                    }
+                    b"Ljava/lang/Long;" => return FormatValue::Int64(value as i64),
+                    b"Ljava/lang/Boolean;" => return FormatValue::Boolean(value != 0),
+                    b"Ljava/lang/Float;" => {
+                        let text = java_float_text(f32::from_bits(value as u32));
+                        return FormatValue::Text(mutf8_utf16_units(&text));
+                    }
+                    b"Ljava/lang/Double;" => {
+                        let text = java_double_text(f64::from_bits(value));
+                        return FormatValue::Text(mutf8_utf16_units(&text));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        FormatValue::Other
+    }
+
     /// Returns the real text of a synthetic boxed wrapper handle.
     fn boxed_text(&self, handle: u64) -> Option<Vec<u8>> {
         let object = self.object(handle).ok()?;
@@ -4393,6 +4798,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_string_region(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_string_format(
             class_descriptor,
             method_name,
             params,
@@ -7111,6 +7526,140 @@ fn case_convert_text_locale(bytes: &[u8], upper: bool, language: &[u8]) -> Vec<u
         position += 1;
     }
     mutf8_from_units(&out)
+}
+
+/// One value read from the argument array of `String.format`.
+enum FormatValue {
+    Null,
+    Text(Vec<u16>),
+    Int32(i32),
+    Int64(i64),
+    Boolean(bool),
+    Other,
+}
+
+/// One parsed `String.format` conversion, without its argument index.
+#[derive(Default)]
+struct FormatSpec {
+    left: bool,
+    zero: bool,
+    plus: bool,
+    space: bool,
+    comma: bool,
+    paren: bool,
+    alternate: bool,
+    width: Option<usize>,
+    precision: Option<usize>,
+}
+
+impl FormatSpec {
+    fn any_flag(&self) -> bool {
+        self.left
+            || self.zero
+            || self.plus
+            || self.space
+            || self.comma
+            || self.paren
+            || self.alternate
+    }
+}
+
+fn ascii_units(bytes: &[u8]) -> Vec<u16> {
+    bytes.iter().map(|byte| *byte as u16).collect()
+}
+
+fn is_ascii_digit_unit(unit: u16) -> bool {
+    (b'0' as u16..=b'9' as u16).contains(&unit)
+}
+
+fn parse_decimal_units(units: &[u16]) -> Option<usize> {
+    let mut value: usize = 0;
+    for unit in units {
+        if !is_ascii_digit_unit(*unit) {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((*unit - b'0' as u16) as usize)?;
+    }
+    Some(value)
+}
+
+/// Writes one formatted field with prefix, digits and suffix, applying width
+/// padding by Java's rules: left justifier, zero fill after the prefix, or
+/// spaces before the prefix. Refuses output above the runtime string limit.
+fn format_append(
+    out: &mut Vec<u16>,
+    prefix: &[u16],
+    digits: &[u16],
+    suffix: &[u16],
+    width: Option<usize>,
+    left: bool,
+    zero: bool,
+) -> Result<(), DalvikError> {
+    let total = prefix.len() + digits.len() + suffix.len();
+    let padding = width.unwrap_or(0).saturating_sub(total);
+    if out.len() + total + padding > MAX_STRING_BYTES {
+        return Err(DalvikError::OutOfMemory);
+    }
+    if left {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(digits);
+        out.extend_from_slice(suffix);
+        for _ in 0..padding {
+            out.push(b' ' as u16);
+        }
+    } else if zero {
+        out.extend_from_slice(prefix);
+        for _ in 0..padding {
+            out.push(b'0' as u16);
+        }
+        out.extend_from_slice(digits);
+        out.extend_from_slice(suffix);
+    } else {
+        for _ in 0..padding {
+            out.push(b' ' as u16);
+        }
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(digits);
+        out.extend_from_slice(suffix);
+    }
+    Ok(())
+}
+
+fn numeric_digits_units(mut value: u64, radix: u32, uppercase: bool) -> Vec<u16> {
+    if value == 0 {
+        return vec![b'0' as u16];
+    }
+    let mut digits: Vec<u16> = Vec::new();
+    let base = radix as u64;
+    while value > 0 {
+        let remainder = (value % base) as u8;
+        value /= base;
+        let digit = if remainder < 10 {
+            b'0' + remainder
+        } else if uppercase {
+            b'A' + remainder - 10
+        } else {
+            b'a' + remainder - 10
+        };
+        digits.push(digit as u16);
+    }
+    digits.reverse();
+    digits
+}
+
+fn group_decimal_units(digits: Vec<u16>) -> Vec<u16> {
+    if digits.len() <= 3 {
+        return digits;
+    }
+    let mut grouped: Vec<u16> = Vec::with_capacity(digits.len() + digits.len() / 3);
+    let length = digits.len();
+    for (index, digit) in digits.iter().enumerate() {
+        if index > 0 && (length - index) % 3 == 0 {
+            grouped.push(b',' as u16);
+        }
+        grouped.push(*digit);
+    }
+    grouped
 }
 
 /// The descriptor a runtime fault would have as a Java exception, or `None`

@@ -10908,3 +10908,22 @@ without adding one when the input has none.
 `tools/make_stringstripindent_fixture.py`) proves 18 cases on every boot,
 including mixed tabs and spaces, blank lines, trailing whitespace, line ending
 normalization, all-blank input, empty input and single-line input.
+
+### String format and formatted (2026-12-29)
+
+`String.format(String, Object[])` and `String.formatted(Object[])` now build
+real strings from the format text and the argument array. They support the
+conversions `%s`, `%S`, `%b`, `%B`, `%d`, `%o`, `%x`, `%X`, `%n` and `%%`, the
+flags `-`, `+`, space, `0`, `,`, `(` and `#`, width, precision for `%s`,
+argument index `n$` and the `<` previous-argument flag. Conversion characters
+that are not implemented (floating point, date/time, hash codes), a missing
+argument, a wrong argument type and malformed format text raise a catchable
+`IllegalArgumentException`. A null format string or argument array raises
+`NullPointerException`. The `Locale` overload is not implemented.
+
+`userprog/classes_stringformat.dex` (built by
+`tools/make_stringformat_fixture.py`) proves 27 cases on every boot: string
+and boxed argument formatting, null values, booleans, uppercase forms,
+negative and signed integers, zero padding, left justification, precision,
+grouping, parentheses, long values, hex, octal, percent and newline literals,
+argument index reuse, `String.formatted(Object[])`, and seven typed refusals.
