@@ -773,3 +773,26 @@ points return false instead of throwing.
 five methods, both deprecated aliases, and `char`/`int` overloads, including
 supplementary code points, combining spacing/non-spacing/enclosing marks,
 control ranges, format characters, `Other_ID_Start` and `Other_ID_Continue`.
+
+### Character code-point construction and CharSequence helpers (2026-12-30)
+
+`Character.isBmpCodePoint(int)`, `Character.highSurrogate(int)`,
+`Character.lowSurrogate(int)` and both `Character.toChars` overloads
+(`toChars(int)` and `toChars(int, char[], int)`) now work. The one-argument
+form returns a real `char[]` with one BMP unit or the surrogate pair for a
+supplementary code point; invalid code points throw a catchable
+`IllegalArgumentException`. The array form writes into `dst`, returns 1 or 2,
+and throws catchable `NullPointerException` or
+`ArrayIndexOutOfBoundsException` for a null array or a destination range that
+cannot hold the result. `Character.codePointAt/Before(CharSequence, int)`,
+`Character.codePointCount(CharSequence, int, int)` and
+`Character.offsetByCodePoints(CharSequence, int, int)` now decode real UTF-16
+units from a `String` or `StringBuilder`, count surrogate pairs as one code
+point, and throw catchable `NullPointerException` or
+`IndexOutOfBoundsException` for null or out-of-range arguments.
+
+`userprog/classes_character6.dex` (built by
+`tools/make_character6_fixture.py`) proves 60 cases on every boot: BMP and
+supplementary surrogate values, `toChars` array lengths/contents and both
+`char[]` writes, code point access before/after surrogate pairs, counts and
+offsets over `String` and `StringBuilder`, and the typed refusals.
