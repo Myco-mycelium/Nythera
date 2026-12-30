@@ -4,10 +4,14 @@
 //! Supported syntax: literals, `.`, `^`, `$`, character classes with ranges
 //! and negation, predefined classes `\d \D \w \W \s \S`, the escapes `\t \n
 //! \r \f \e \a \xhh` and escaped punctuation, capturing groups `(...)`,
-//! non-capturing groups `(?:...)`, alternation `|`, greedy and lazy
+//! named groups `(?<name>...)`, non-capturing groups `(?:...)`, positive and
+//! negative lookahead `(?=...)` `(?!...)`, fixed-width positive and negative
+//! lookbehind `(?<=...)` `(?<!...)`, numbered backreferences `\1`..`\9`,
+//! named backreferences `\k<name>`, and alternation, greedy and lazy
 //! quantifiers `* + ? {m} {m,} {m,n}`, and word boundaries `\b \B`.
-//! Unsupported constructs return `Err(())`, so the caller raises a catchable
-//! `IllegalArgumentException` instead of guessing.
+//! Unsupported constructs (flags, variable-width lookbehind, unknown names)
+//! return `Err(())`, so the caller raises a catchable `IllegalArgumentException`
+//! instead of guessing.
 //!
 //! Matching is on Unicode code points decoded from UTF-16 code units. Without
 //! the Java `MULTILINE`, `DOTALL` or `UNICODE_CHARACTER_CLASS` flags, `^` and
@@ -54,12 +58,22 @@ enum Node {
         max: Option<usize>,
         greedy: bool,
     },
+    Look {
+        ahead: bool,
+        positive: bool,
+        node: Box<Node>,
+        width: usize,
+    },
+    Backref {
+        group: usize,
+    },
 }
 
 /// A compiled pattern.
 pub struct Regex {
     root: Node,
     groups: usize,
+    names: Vec<(Vec<u32>, usize)>,
 }
 
 /// One match in UTF-16 code unit offsets. `groups[0]` is capture group 1.
@@ -139,6 +153,7 @@ struct Parser {
     cps: Vec<u32>,
     pos: usize,
     groups: usize,
+    names: Vec<(Vec<u32>, usize)>,
 }
 
 impl Parser {
@@ -276,17 +291,96 @@ impl Parser {
             b'(' if cp == b'(' as u32 => {
                 if self.peek() == Some(b'?' as u32) {
                     self.pos += 1;
-                    if self.next() != Some(b':' as u32) {
-                        return Err(());
+                    match self.peek() {
+                        Some(glyph) if glyph == b':' as u32 => {
+                            self.pos += 1;
+                            let node = self.parse_alt()?;
+                            if self.next() != Some(b')' as u32) {
+                                return Err(());
+                            }
+                            return Ok(Node::Group {
+                                index: None,
+                                node: Box::new(node),
+                            });
+                        }
+                        Some(glyph) if glyph == b'=' as u32 || glyph == b'!' as u32 => {
+                            self.pos += 1;
+                            let positive = glyph == b'=' as u32;
+                            let node = self.parse_alt()?;
+                            if self.next() != Some(b')' as u32) {
+                                return Err(());
+                            }
+                            return Ok(Node::Look {
+                                ahead: true,
+                                positive,
+                                node: Box::new(node),
+                                width: 0,
+                            });
+                        }
+                        Some(glyph) if glyph == b'<' as u32 => {
+                            self.pos += 1;
+                            match self.peek() {
+                                Some(next) if next == b'=' as u32 || next == b'!' as u32 => {
+                                    self.pos += 1;
+                                    let positive = next == b'=' as u32;
+                                    let node = self.parse_alt()?;
+                                    if self.next() != Some(b')' as u32) {
+                                        return Err(());
+                                    }
+                                    let width = fixed_width(&node)?;
+                                    return Ok(Node::Look {
+                                        ahead: false,
+                                        positive,
+                                        node: Box::new(node),
+                                        width,
+                                    });
+                                }
+                                _ => {
+                                    let mut name = Vec::new();
+                                    while let Some(chunk) = self.peek() {
+                                        if chunk == b'>' as u32 {
+                                            break;
+                                        }
+                                        name.push(chunk);
+                                        self.pos += 1;
+                                    }
+                                    if name.is_empty() || self.next() != Some(b'>' as u32) {
+                                        return Err(());
+                                    }
+                                    let first = name[0];
+                                    let first_ok = (b'a' as u32..=b'z' as u32)
+                                        .contains(&first)
+                                        || (b'A' as u32..=b'Z' as u32).contains(&first);
+                                    let rest_ok = name[1..].iter().all(|unit| {
+                                        (b'a' as u32..=b'z' as u32).contains(unit)
+                                            || (b'A' as u32..=b'Z' as u32).contains(unit)
+                                            || (b'0' as u32..=b'9' as u32).contains(unit)
+                                    });
+                                    if !first_ok || !rest_ok {
+                                        return Err(());
+                                    }
+                                    if self.names.iter().any(|(existing, _)| *existing == name) {
+                                        return Err(());
+                                    }
+                                    self.groups += 1;
+                                    if self.groups > MAX_GROUPS {
+                                        return Err(());
+                                    }
+                                    let index = self.groups;
+                                    self.names.push((name, index));
+                                    let node = self.parse_alt()?;
+                                    if self.next() != Some(b')' as u32) {
+                                        return Err(());
+                                    }
+                                    return Ok(Node::Group {
+                                        index: Some(index),
+                                        node: Box::new(node),
+                                    });
+                                }
+                            }
+                        }
+                        _ => return Err(()),
                     }
-                    let node = self.parse_alt()?;
-                    if self.next() != Some(b')' as u32) {
-                        return Err(());
-                    }
-                    Ok(Node::Group {
-                        index: None,
-                        node: Box::new(node),
-                    })
                 } else {
                     self.groups += 1;
                     if self.groups > MAX_GROUPS {
@@ -375,6 +469,45 @@ impl Parser {
             0x62 => Ok(Node::Boundary(true)),
             0x42 => Ok(Node::Boundary(false)),
             0x41 | 0x7a | 0x5a => Ok(Node::End),
+            0x31..=0x39 => {
+                let mut group = (cp - b'0' as u32) as usize;
+                while let Some(next) = self.peek() {
+                    if !is_digit(next) {
+                        break;
+                    }
+                    group = group
+                        .saturating_mul(10)
+                        .saturating_add((next - b'0' as u32) as usize);
+                    if group > MAX_GROUPS {
+                        return Err(());
+                    }
+                    self.pos += 1;
+                }
+                Ok(Node::Backref { group })
+            }
+            0x6b => {
+                if self.next() != Some(b'<' as u32) {
+                    return Err(());
+                }
+                let mut name = Vec::new();
+                while let Some(glyph) = self.peek() {
+                    if glyph == b'>' as u32 {
+                        break;
+                    }
+                    name.push(glyph);
+                    self.pos += 1;
+                }
+                if name.is_empty() || self.next() != Some(b'>' as u32) {
+                    return Err(());
+                }
+                let group = self
+                    .names
+                    .iter()
+                    .find(|(existing, _)| *existing == name)
+                    .map(|(_, index)| *index)
+                    .ok_or(())?;
+                Ok(Node::Backref { group })
+            }
             _ => Ok(Node::Literal(self.escape_cp(cp)?)),
         }
     }
@@ -588,6 +721,71 @@ impl<'a> Matcher<'a> {
                 max,
                 greedy,
             } => self.match_repeat(inner, *min, *max, *greedy, state),
+            Node::Look {
+                ahead,
+                positive,
+                node: inner,
+                width,
+            } => {
+                if *ahead {
+                    let results = self.match_node(inner, state.clone())?;
+                    if *positive {
+                        if let Some(mut first) = results.into_iter().next() {
+                            first.pos = state.pos;
+                            Ok(vec![first])
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    } else if results.is_empty() {
+                        Ok(vec![state])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                } else {
+                    if state.pos < *width {
+                        return Ok(if *positive { Vec::new() } else { vec![state] });
+                    }
+                    let mut probe = state.clone();
+                    probe.pos = state.pos - *width;
+                    let results = self.match_node(inner, probe)?;
+                    if *positive {
+                        if let Some(first) = results
+                            .into_iter()
+                            .find(|result| result.pos == state.pos)
+                        {
+                            Ok(vec![first])
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    } else if results
+                        .iter()
+                        .any(|result| result.pos == state.pos)
+                    {
+                        Ok(Vec::new())
+                    } else {
+                        Ok(vec![state])
+                    }
+                }
+            }
+            Node::Backref { group } => {
+                let range = state.caps.get(*group - 1).copied().flatten();
+                match range {
+                    Some((start, end)) if start <= end && end <= self.input.len() => {
+                        let expected = &self.input[start..end];
+                        let pos = state.pos;
+                        if pos + expected.len() <= self.input.len()
+                            && &self.input[pos..pos + expected.len()] == expected
+                        {
+                            let mut next = state;
+                            next.pos = pos + expected.len();
+                            Ok(vec![next])
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            }
         }
     }
 
@@ -658,6 +856,79 @@ impl<'a> Matcher<'a> {
     }
 }
 
+fn fixed_width(node: &Node) -> Result<usize, ()> {
+    match node {
+        Node::Empty | Node::Start | Node::End | Node::Boundary(_) => Ok(0),
+        Node::Literal(cp) => Ok(if *cp > 0xFFFF { 2 } else { 1 }),
+        Node::Class { items, .. } => {
+            if items.iter().all(|item| match *item {
+                ClassItem::Range(_, end) => end <= 0xFFFF,
+                ClassItem::Digit(_) | ClassItem::Word(_) | ClassItem::Space(_) => true,
+            }) {
+                Ok(1)
+            } else {
+                Err(())
+            }
+        }
+        Node::Group { node: inner, .. } => fixed_width(inner),
+        Node::Look { .. } => Ok(0),
+        Node::Concat(children) => {
+            let mut total = 0usize;
+            for child in children {
+                total = total.checked_add(fixed_width(child)?).ok_or(())?;
+            }
+            Ok(total)
+        }
+        Node::Alt(branches) => {
+            let mut width = None;
+            for branch in branches {
+                let next = fixed_width(branch)?;
+                match width {
+                    None => width = Some(next),
+                    Some(existing) if existing == next => {}
+                    Some(_) => return Err(()),
+                }
+            }
+            width.ok_or(())
+        }
+        Node::Repeat {
+            node: inner,
+            min,
+            max,
+            ..
+        } => {
+            if Some(*min) != *max {
+                return Err(());
+            }
+            fixed_width(inner)?.checked_mul(*min).ok_or(())
+        }
+        Node::Any | Node::Backref { .. } => Err(()),
+    }
+}
+
+fn validate_refs(node: &Node, groups: usize) -> Result<(), ()> {
+    match node {
+        Node::Backref { group } => {
+            if *group == 0 || *group > groups {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        Node::Group { node: inner, .. } | Node::Look { node: inner, .. } => {
+            validate_refs(inner, groups)
+        }
+        Node::Repeat { node: inner, .. } => validate_refs(inner, groups),
+        Node::Concat(children) | Node::Alt(children) => {
+            for child in children {
+                validate_refs(child, groups)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Compile a pattern from UTF-16 code units.
 pub fn compile(pattern: &[u16]) -> Result<Regex, ()> {
     let cps = decode_units(pattern);
@@ -665,18 +936,30 @@ pub fn compile(pattern: &[u16]) -> Result<Regex, ()> {
         cps,
         pos: 0,
         groups: 0,
+        names: Vec::new(),
     };
     let root = parser.parse_alt()?;
     if parser.pos != parser.cps.len() {
         return Err(());
     }
+    validate_refs(&root, parser.groups)?;
     Ok(Regex {
         root,
         groups: parser.groups,
+        names: parser.names,
     })
 }
 
 impl Regex {
+    /// Group number for a named capturing group, if the pattern defines it.
+    pub fn group_index(&self, name: &[u16]) -> Option<usize> {
+        let cps = decode_units(name);
+        self.names
+            .iter()
+            .find(|(existing, _)| *existing == cps)
+            .map(|(_, index)| *index)
+    }
+
     /// True when the whole input matches the pattern, as `String.matches`.
     pub fn is_full_match(&self, input: &[u16]) -> Result<bool, ()> {
         let mut matcher = Matcher { input, steps: 0 };
@@ -717,6 +1000,7 @@ pub fn expand_replacement(
     input: &[u16],
     matched: &Match,
     replacement: &[u16],
+    regex: &Regex,
 ) -> Result<Vec<u16>, ()> {
     let mut out = Vec::new();
     let mut index = 0usize;
@@ -725,26 +1009,41 @@ pub fn expand_replacement(
         if unit == b'$' as u16 {
             index += 1;
             let first = *replacement.get(index).ok_or(())?;
-            if !(b'0' as u16..=b'9' as u16).contains(&first) {
-                return Err(());
-            }
-            let mut group = (first - b'0' as u16) as usize;
-            index += 1;
-            if group > matched.groups.len() {
-                return Err(());
-            }
-            while index < replacement.len() {
-                let next = replacement[index];
-                if !(b'0' as u16..=b'9' as u16).contains(&next) {
-                    break;
-                }
-                let candidate = group * 10 + (next - b'0' as u16) as usize;
-                if candidate > matched.groups.len() {
-                    break;
-                }
-                group = candidate;
+            let group = if first == b'{' as u16 {
                 index += 1;
-            }
+                let start = index;
+                while index < replacement.len() && replacement[index] != b'}' as u16 {
+                    index += 1;
+                }
+                if index >= replacement.len() {
+                    return Err(());
+                }
+                let name = &replacement[start..index];
+                index += 1;
+                regex.group_index(name).ok_or(())?
+            } else {
+                if !(b'0' as u16..=b'9' as u16).contains(&first) {
+                    return Err(());
+                }
+                let mut group = (first - b'0' as u16) as usize;
+                index += 1;
+                if group > matched.groups.len() {
+                    return Err(());
+                }
+                while index < replacement.len() {
+                    let next = replacement[index];
+                    if !(b'0' as u16..=b'9' as u16).contains(&next) {
+                        break;
+                    }
+                    let candidate = group * 10 + (next - b'0' as u16) as usize;
+                    if candidate > matched.groups.len() {
+                        break;
+                    }
+                    group = candidate;
+                    index += 1;
+                }
+                group
+            };
             let range = if group == 0 {
                 Some((matched.start, matched.end))
             } else {
@@ -785,7 +1084,7 @@ pub fn replace(
             break;
         }
         out.extend_from_slice(&input[last_end..matched.start]);
-        out.extend_from_slice(&expand_replacement(input, &matched, replacement)?);
+        out.extend_from_slice(&expand_replacement(input, &matched, replacement, regex)?);
         last_end = matched.end;
         if !all {
             break;

@@ -17,8 +17,8 @@ import make_dex_fixture as dexfix
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "userprog" / "classes_regex.dex"
 
-EXPECTED_SHA256 = "195a3a121ae453daa1b026ee1b19c53d7967acebeeedd50a25514012d04d8ffb"
-EXPECTED_SIZE = 6940
+EXPECTED_SHA256 = "f9c980ad0c64ffc7539d912693fa3573718a09dea679f5af2a13bfc0448d0ec9"
+EXPECTED_SIZE = 6948
 
 OBJECT = b"Ljava/lang/Object;"
 STRING = b"Ljava/lang/String;"
@@ -96,8 +96,8 @@ SPLIT_CASES = [
 ]
 CATCH_CASES = [
     (b"replaceAllBadPattern", IAE, b"a", b"(", b"x", True),
-    (b"replaceAllLookahead", IAE, b"a", b"(?=a)", b"x", True),
-    (b"replaceAllLookbehind", IAE, b"a", b"(?<=a)a", b"x", True),
+    (b"replaceAllLookbehindVar", IAE, b"a", b"(?<=a+)a", b"x", True),
+    (b"replaceAllUnknownGroup", IAE, b"a", b"(a)\\2", b"x", True),
     (b"replaceAllBadGroup", IAE, b"a", b"(a)", b"$2", True),
     (b"matchesNullPattern", NPE, b"a", None, None, False),
     (b"splitNullPattern", NPE, b"a", None, None, False),

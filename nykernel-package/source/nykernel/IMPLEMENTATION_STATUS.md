@@ -10995,13 +10995,15 @@ literals, `.`, `^`, `$`, character classes with ranges and negation, the
 ASCII predefined classes `\d \D \w \W \s \S`, escapes `\t \n \r \f \e
 \a \xhh` and escaped punctuation, capturing groups, non-capturing groups
 `(?:...)`, alternation, greedy and lazy quantifiers `* + ? {m} {m,} {m,n}`,
-and word boundaries `\b \B`. Replacements support `$n` group references and
-backslash escapes. Split follows Java's trailing-empty removal and limit
-rules. Unsupported constructs (lookaround, backreferences, flags, named
-groups, unknown escapes, malformed groups or ranges) and invalid group
-references throw a catchable `IllegalArgumentException`. A null string or
-pattern throws `NullPointerException`. Matching uses Unicode code points
-decoded from UTF-16 and Java's default pattern flags.
+and word boundaries `\b \B`. Lookahead, lookbehind, backreferences and named
+groups are described in the next regex section. Replacements support `$n`
+group references, `${name}` named group references and backslash escapes.
+Split follows Java's trailing-empty removal and limit rules. Unsupported
+constructs (flags, unknown escapes, malformed groups or ranges, variable-width
+lookbehind) and invalid group references throw a catchable
+`IllegalArgumentException`. A null string or pattern throws
+`NullPointerException`. Matching uses Unicode code points decoded from UTF-16
+and Java's default pattern flags.
 
 `userprog/classes_regex.dex` (built by `tools/make_regex_fixture.py`) proves
 54 cases on every boot: 26 full-match checks, 10 replacement checks including
@@ -11085,3 +11087,22 @@ point, and throw catchable `NullPointerException` or
 supplementary surrogate values, `toChars` array lengths/contents and both
 `char[]` writes, code point access before/after surrogate pairs, counts and
 offsets over `String` and `StringBuilder`, and the typed refusals.
+
+### Regex lookaround, backreferences and named groups (2026-12-30)
+
+`String.matches`, `String.replaceAll` and `String.replaceFirst` now also
+support positive and negative lookahead `(?=...)` `(?!...)`, fixed-width
+positive and negative lookbehind `(?<=...)` `(?<!...)`, numbered
+backreferences `\1`..`\9`, named groups `(?<name>...)`, named
+backreferences `\k<name>`, and `$n` and `${name}` replacement references.
+Captures inside positive lookaround are kept for later use and replacement.
+Variable-width lookbehind, wildcard lookbehind, duplicate or invalid group
+names, unknown group names and out-of-range backreferences still throw a
+catchable `IllegalArgumentException` instead of guessing. The
+`classes_regex.dex` fixture keeps 54 cases; its two old lookaround refusal
+cases now check variable-width lookbehind and an undefined group reference.
+
+`userprog/classes_regex2.dex` (built by `tools/make_regex2_fixture.py`) proves
+51 cases on every boot: 27 full-match checks for lookahead, lookbehind,
+numbered and named backreferences, 15 replacement checks including capture
+groups inside lookaround and `${name}` references, and 9 catchable refusals.
