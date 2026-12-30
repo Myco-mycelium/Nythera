@@ -26,7 +26,8 @@
 #                 command, save with no text, overwrite, long file name, full 16-file
 #                 table with a save and a fill refused as file table is full,
 #                 fill to 4096 bytes and 4097 refused, fill with no name, count 0
-#                 and count 65537 refused, the 65536 count cap refused by memfs
+#                 and count 65537 refused, a non-number count and a count that
+#                 overflows usize refused, the 65536 count cap refused by memfs
 #                 as too large, 32 KiB total full, the mem counters at
 #                 the full 16-file table and the full 32 KiB total, replacing a
 #                 file at the full total and shrinking it, a filled file read
@@ -1603,6 +1604,15 @@ memfs_console_check() {
         wait_serial "memfs: fill huge failed: count must be 1 to 65536" || failure="fill with a count above 65536 was not refused"
     fi
     if [[ -z "$failure" ]]; then
+        # A non-number and a number too large for usize both fail as bad counts.
+        send_console_line "fill x abc"
+        wait_serial "memfs: fill x failed: count must be 1 to 65536" || failure="fill with a non-number count was not refused"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "fill x 99999999999999999999999999999999999999999"
+        wait_serial "memfs: fill x failed: count must be 1 to 65536" || failure="fill with a count that overflows usize was not refused"
+    fi
+    if [[ -z "$failure" ]]; then
         # The shell accepts its 65536 count cap, and memfs then refuses the
         # count as too large for one file.
         send_console_line "fill cap 65536"
@@ -2026,7 +2036,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file by save and by fill, mem showing 16 files and 16 bytes at the full table, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, the 65536 count cap refused by memfs as too large, eight 4096-byte files filling the 32 KiB total and a ninth refused, mem showing 8 files and 32768 bytes at the full total, replacing a file at the full total and shrinking it, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file by save and by fill, mem showing 16 files and 16 bytes at the full table, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, a non-number count and an overflowing count refused, the 65536 count cap refused by memfs as too large, eight 4096-byte files filling the 32 KiB total and a ninth refused, mem showing 8 files and 32768 bytes at the full total, replacing a file at the full total and shrinking it, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
