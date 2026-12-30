@@ -32,6 +32,7 @@
 #                 the full 16-file table and the full 32 KiB total, replacing a
 #                 file at the full total and shrinking it, a filled file read
 #                 back with the mem counters showing its file count and bytes,
+#                 two names that differ only in case kept apart,
 #                 remaining refusals and their order), and
 #                 a save/read/list/delete sequence for notes.txt
 #                 in the in-memory filesystem, requiring each memfs serial
@@ -1524,6 +1525,27 @@ memfs_console_check() {
         wait_serial "memfs: read Big.txt (4 bytes): Case" || failure="read did not return Big.txt by its exact name"
     fi
     if [[ -z "$failure" ]]; then
+        # Names match exactly: Big.txt and big.txt are two separate files.
+        send_console_line "save big.txt lower"
+        wait_serial "memfs: saved big.txt (5 bytes)" || failure="save did not store big.txt next to Big.txt"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "list"
+        wait_serial "memfs: list -- 2 file(s), 9 bytes, names: Big.txt, big.txt" || failure="list did not show Big.txt and big.txt together"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read big.txt"
+        wait_serial "memfs: read big.txt (5 bytes): lower" || failure="read did not return big.txt by its exact name"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "read Big.txt"
+        wait_serial "memfs: read Big.txt (4 bytes): Case" || failure="read did not keep Big.txt text while big.txt exists"
+    fi
+    if [[ -z "$failure" ]]; then
+        send_console_line "delete big.txt"
+        wait_serial "memfs: deleted big.txt" || failure="the case check did not delete big.txt"
+    fi
+    if [[ -z "$failure" ]]; then
         send_console_line "delete Big.txt"
         wait_serial "memfs: deleted Big.txt" || failure="the case check did not delete Big.txt"
     fi
@@ -2036,7 +2058,7 @@ memfs_console_check() {
         bad "the filesystem check failed: $failure (log $log, qemu log $qlog)"
         return 1
     fi
-    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file by save and by fill, mem showing 16 files and 16 bytes at the full table, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, a non-number count and an overflowing count refused, the 65536 count cap refused by memfs as too large, eight 4096-byte files filling the 32 KiB total and a ninth refused, mem showing 8 files and 32768 bytes at the full total, replacing a file at the full total and shrinking it, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
+    ok "the filesystem check: status commands, every printable key including shifted punctuation, unsupported-key feedback, a no-pause 42-key burst saving all 26 letters, a 143-key line cut at the 96-character cap with two back-to-back lines kept intact, an unknown command, empty save text, overwriting an existing file, a 32-byte name accepted and a 33-byte name refused, a full 16-file table using all 16 entries and refusing a 17th file by save and by fill, mem showing 16 files and 16 bytes at the full table, fill accepting 4096 bytes and refusing 4097, fill with no name, count 0 and count 65537 refused, a non-number count and an overflowing count refused, the 65536 count cap refused by memfs as too large, eight 4096-byte files filling the 32 KiB total and a ninth refused, mem showing 8 files and 32768 bytes at the full total, replacing a file at the full total and shrinking it, a filled file read back and counted by mem before and after delete, overwrite byte totals and one-file delete keeping the other, middle-file overwrite keeping list order, empty-name read and delete refused, a 33-byte name refused on read and delete, exact-name case match refused a wrong-case read and delete and listed only Big.txt, Big.txt and big.txt saved together and read apart by exact name, a too-large fill refused before the table and before total space, replacing a file in a full table, missing-file delete refused, Up/Down history recall, the 16-entry history cap stopping Up at the oldest kept entry and a repeated command adding no second copy, a spaces-only line and a trailing-space command adding no extra history entry, Left/Right/Home/End/Delete editing, save/list/read/delete of notes.txt, and the targeted panel refresh (Notes: $saved_diff; restored: $cleared_diff) reached the live shell"
 }
 
 # The in-memory filesystem is part of the home-shell checks too: boot the
