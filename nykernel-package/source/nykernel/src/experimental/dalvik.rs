@@ -3656,6 +3656,56 @@ impl<'a> Vm<'a> {
                     let cp = args[0] as u32;
                     return bool_result(Ok(crate::experimental::char_map::is_ideographic(cp)));
                 }
+                b"isJavaIdentifierStart" | b"isJavaLetter" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return bool_result(Ok(
+                        crate::experimental::char_map::is_java_identifier_start(cp),
+                    ));
+                }
+                b"isJavaIdentifierPart" | b"isJavaLetterOrDigit" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return bool_result(Ok(
+                        crate::experimental::char_map::is_java_identifier_part(cp),
+                    ));
+                }
+                b"isUnicodeIdentifierStart" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return bool_result(Ok(
+                        crate::experimental::char_map::is_unicode_identifier_start(cp),
+                    ));
+                }
+                b"isUnicodeIdentifierPart" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return bool_result(Ok(
+                        crate::experimental::char_map::is_unicode_identifier_part(cp),
+                    ));
+                }
+                b"isIdentifierIgnorable" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return bool_result(Ok(
+                        crate::experimental::char_map::is_identifier_ignorable(cp),
+                    ));
+                }
                 b"getDirectionality" if any_one => {
                     let cp = if one_int {
                         args[0] as u32

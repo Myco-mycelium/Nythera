@@ -76,6 +76,7 @@ static CHARACTER3_DEX: &[u8] = include_bytes!("../../userprog/classes_character3
 static REGEX_DEX: &[u8] = include_bytes!("../../userprog/classes_regex.dex");
 static FORMATLOCALE_DEX: &[u8] = include_bytes!("../../userprog/classes_formatlocale.dex");
 static CHARACTER4_DEX: &[u8] = include_bytes!("../../userprog/classes_character4.dex");
+static CHARACTER5_DEX: &[u8] = include_bytes!("../../userprog/classes_character5.dex");
 static STRCHARSET_DEX: &[u8] = include_bytes!("../../userprog/classes_strcharset.dex");
 static STRCASE_DEX: &[u8] = include_bytes!("../../userprog/classes_strcase.dex");
 static STRJOIN_DEX: &[u8] = include_bytes!("../../userprog/classes_strjoin.dex");
@@ -1899,6 +1900,103 @@ fn run_character4() -> bool {
     let ok = passed == cases.len();
     serial_println!(
         "  experimental apk-demo: Dalvik Character direction -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_character5() -> bool {
+    let mut vm = match Vm::new(CHARACTER5_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_character5.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/Char5Flow;";
+    let cases: [&[u8]; 60] = [
+        b"jisLetter",
+        b"jisDollar",
+        b"jisUnderscore",
+        b"jisDigitStart",
+        b"jisSpace",
+        b"jisRomanOne",
+        b"jisEuro",
+        b"jisDeseret",
+        b"jisInvalid",
+        b"jisCombining",
+        b"isJavaLetterAlias",
+        b"jipLetter",
+        b"jipUnderscore",
+        b"jipDollar",
+        b"jipDigit",
+        b"jipSpace",
+        b"jipAcute",
+        b"jipVisarga",
+        b"jipEnclosing",
+        b"jipZeroWidth",
+        b"jipBell",
+        b"jipInvalid",
+        b"isJavaLetterOrDigitAlias",
+        b"uisLetter",
+        b"uisUnderscore",
+        b"uisDollar",
+        b"uisDigit",
+        b"uisRomanOne",
+        b"uisAcute",
+        b"uisVerticalTilde",
+        b"uisOtherIdStart",
+        b"uisDeseret",
+        b"uisInvalid",
+        b"uipLetter",
+        b"uipUnderscore",
+        b"uipDollar",
+        b"uipDigit",
+        b"uipSpace",
+        b"uipAcute",
+        b"uipEnclosing",
+        b"uipZeroWidth",
+        b"uipBell",
+        b"uipVerticalTilde",
+        b"uipOtherIdContinue",
+        b"uipOtherIdStart",
+        b"uipInvalid",
+        b"iiNul",
+        b"iiBackspace",
+        b"iiTab",
+        b"iiSo",
+        b"iiEsc",
+        b"iiFs",
+        b"iiDel",
+        b"iiNel",
+        b"iiNbsp",
+        b"iiSoftHyphen",
+        b"iiZeroWidth",
+        b"iiBom",
+        b"iiLetter",
+        b"iiInvalid",
+    ];
+    let mut passed = 0usize;
+    for name in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(1) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: Character identifier case {} FAILED: {:?} (expect 1)",
+                text,
+                result
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik Character identifiers -- {}/{} cases passed -- {}",
         passed,
         cases.len(),
         verdict(ok)
@@ -3979,6 +4077,7 @@ pub fn run() -> bool {
     let regex_ok = run_regex();
     let formatlocale_ok = run_formatlocale();
     let character4_ok = run_character4();
+    let character5_ok = run_character5();
     let builder10_ok = run_builder10();
     let stringcodepoints_ok = run_stringcodepoints();
     let mathedge_ok = run_mathedge();
@@ -4090,12 +4189,13 @@ pub fn run() -> bool {
         && regex_ok
         && formatlocale_ok
         && character4_ok
+        && character5_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -4165,6 +4265,7 @@ pub fn run() -> bool {
         verdict(regex_ok),
         verdict(formatlocale_ok),
         verdict(character4_ok),
+        verdict(character5_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),

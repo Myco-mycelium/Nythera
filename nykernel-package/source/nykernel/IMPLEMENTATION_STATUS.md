@@ -11043,3 +11043,22 @@ brackets, a non-mirrored letter, a supplementary mirrored code point, the
 invalid int refusal, Han and ideographic mark checks, all 23 directionality
 values through the char overload, three int overload checks and six
 `DIRECTIONALITY_*` constant reads.
+
+### Character identifier classification (2026-12-30)
+
+`Character.isJavaIdentifierStart/Part`, `Character.isUnicodeIdentifierStart/Part`,
+`Character.isIdentifierIgnorable` and the deprecated `isJavaLetter`/
+`isJavaLetterOrDigit` aliases now work for `char` and `int` overloads. Java
+identifier rules use the Unicode general categories (letters, letter numbers,
+currency symbols, connector punctuation, decimal digits, spacing and
+non-spacing marks, and format characters); enclosing marks are not included,
+matching OpenJDK. Unicode identifier rules use the Unicode 15.0.0 `ID_Start`
+and `ID_Continue` properties from `DerivedCoreProperties.txt`, with Java's
+U+2E2F backward-compatibility exception and ignorable controls. Invalid code
+points return false instead of throwing.
+
+`userprog/classes_character5.dex` (built by
+`tools/make_character5_fixture.py`) proves 60 cases on every boot across the
+five methods, both deprecated aliases, and `char`/`int` overloads, including
+supplementary code points, combining spacing/non-spacing/enclosing marks,
+control ranges, format characters, `Other_ID_Start` and `Other_ID_Continue`.
