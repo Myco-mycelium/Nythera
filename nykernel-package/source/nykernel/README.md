@@ -734,3 +734,23 @@ the root rules.
 `tools/make_formatlocale_fixture.py`) proves 12 cases on every boot: root,
 English, German and Turkish locales, grouping with comma, width and argument
 order, the unchanged `formatted` path, and three catchable refusals.
+
+### Character mirroring, ideographs and directionality (2026-12-30)
+
+`Character.isMirrored(char/int)`, `Character.isIdeographic(int)` and
+`Character.getDirectionality(char/int)` now use real Unicode 15.0.0 data:
+`Bidi_Mirrored` and `Ideographic` ranges from `PropList.txt` and
+`DerivedBinaryProperties.txt`, and the full `Bidi_Class` directionality table
+from `DerivedBidiClass.txt` (including the default classes for unassigned code
+points and the four isolate classes 19..22). The 23 `DIRECTIONALITY_*` byte
+constants are served by the static bridge, and static field reads of external
+byte/short/char/boolean constants now consult the bridge too. Invalid code
+points return false or `DIRECTIONALITY_UNDEFINED`, matching Java's undefined
+character data.
+
+`userprog/classes_character4.dex` (built by
+`tools/make_character4_fixture.py`) proves 41 cases on every boot: mirrored
+brackets, a non-mirrored letter, a supplementary mirrored code point, the
+invalid int refusal, Han and ideographic mark checks, all 23 directionality
+values through the char overload, three int overload checks and six
+`DIRECTIONALITY_*` constant reads.

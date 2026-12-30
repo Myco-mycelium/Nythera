@@ -1080,7 +1080,7 @@ impl<'a> Vm<'a> {
                             // Static instructions may appear inside <clinit>;
                             // the class-state guard makes re-entry harmless.
                             if *opcode <= 0x66 {
-                                let value = if *opcode <= 0x62 {
+                                let value = if *opcode <= 0x66 {
                                     match self.external_static_constant(*index) {
                                         Some(constant) => constant,
                                         None => self.statics[field],
@@ -3644,6 +3644,28 @@ impl<'a> Vm<'a> {
                             .map(crate::experimental::char_map::is_alphabetic),
                     );
                 }
+                b"isMirrored" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return bool_result(Ok(crate::experimental::char_map::is_mirrored(cp)));
+                }
+                b"isIdeographic" if one_int => {
+                    let cp = args[0] as u32;
+                    return bool_result(Ok(crate::experimental::char_map::is_ideographic(cp)));
+                }
+                b"getDirectionality" if any_one => {
+                    let cp = if one_int {
+                        args[0] as u32
+                    } else {
+                        char_unit(args[0]) as u32
+                    };
+                    return Some(Ok(
+                        crate::experimental::char_map::directionality(cp) as u32 as u64,
+                    ));
+                }
                 b"isISOControl" if any_one => {
                     return bool_result(character_code_point(args, one_int).map(|cp| {
                         cp <= 0x9f && (cp <= 0x1f || (0x7f..=0x9f).contains(&cp))
@@ -4344,6 +4366,30 @@ impl<'a> Vm<'a> {
             (b"Ljava/lang/Character;", b"OTHER_SYMBOL") => 28,
             (b"Ljava/lang/Character;", b"INITIAL_QUOTE_PUNCTUATION") => 29,
             (b"Ljava/lang/Character;", b"FINAL_QUOTE_PUNCTUATION") => 30,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_UNDEFINED") => (-1i32) as u32 as u64,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_LEFT_TO_RIGHT") => 0,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_RIGHT_TO_LEFT") => 1,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC") => 2,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_EUROPEAN_NUMBER") => 3,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_EUROPEAN_NUMBER_SEPARATOR") => 4,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_EUROPEAN_NUMBER_TERMINATOR") => 5,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_ARABIC_NUMBER") => 6,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_COMMON_NUMBER_SEPARATOR") => 7,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_NONSPACING_MARK") => 8,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_BOUNDARY_NEUTRAL") => 9,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_PARAGRAPH_SEPARATOR") => 10,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_SEGMENT_SEPARATOR") => 11,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_WHITESPACE") => 12,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_OTHER_NEUTRALS") => 13,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING") => 14,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE") => 15,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING") => 16,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE") => 17,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_POP_DIRECTIONAL_FORMAT") => 18,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE") => 19,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE") => 20,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_FIRST_STRONG_ISOLATE") => 21,
+            (b"Ljava/lang/Character;", b"DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE") => 22,
             _ => return None,
         };
         Some(value)

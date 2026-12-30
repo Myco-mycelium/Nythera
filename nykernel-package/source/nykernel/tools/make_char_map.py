@@ -40,6 +40,31 @@ def alphabetic_ranges():
     return out
 
 
+def pair_ranges(filename):
+    path = ROOT / "tools" / filename
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        start_text, end_text = line.split("-")
+        out.append((int(start_text, 16), int(end_text, 16)))
+    return out
+
+
+def bidi_ranges():
+    path = ROOT / "tools" / "bidi_ranges.txt"
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        span, value = line.split()
+        start_text, end_text = span.split("-")
+        out.append((int(start_text, 16), int(end_text, 16), int(value)))
+    return out
+
+
 def digit_runs():
     out = []
     previous_cp = None
@@ -142,6 +167,9 @@ def main() -> int:
     digits = digit_runs()
     types = type_ranges()
     alphabetic = alphabetic_ranges()
+    bidi = bidi_ranges()
+    mirrored = pair_ranges("mirrored_ranges.txt")
+    ideographic = pair_ranges("ideographic_ranges.txt")
 
     lines = [
         "//! Unicode character classification tables for `java.lang.Character`.",
@@ -163,6 +191,12 @@ def main() -> int:
         format_pairs("DEFINED_RANGES", defined),
         "",
         format_pairs("ALPHABETIC_RANGES", alphabetic),
+        "",
+        format_pairs("MIRRORED_RANGES", mirrored),
+        "",
+        format_pairs("IDEOGRAPHIC_RANGES", ideographic),
+        "",
+        format_triples("BIDI_RANGES", bidi),
         "",
         format_triples("DIGIT_VALUES", digits),
         "",
@@ -221,6 +255,33 @@ def main() -> int:
         "/// numbers and other alphabetic marks), as Java `Character.isAlphabetic`.",
         "pub fn is_alphabetic(cp: u32) -> bool {",
         "    in_ranges(cp, ALPHABETIC_RANGES)",
+        "}",
+        "",
+        "/// True when `cp` has the Unicode Bidi_Mirrored property, as Java",
+        "/// `Character.isMirrored`.",
+        "pub fn is_mirrored(cp: u32) -> bool {",
+        "    in_ranges(cp, MIRRORED_RANGES)",
+        "}",
+        "",
+        "/// True when `cp` has the Unicode Ideographic property, as Java",
+        "/// `Character.isIdeographic`.",
+        "pub fn is_ideographic(cp: u32) -> bool {",
+        "    in_ranges(cp, IDEOGRAPHIC_RANGES)",
+        "}",
+        "",
+        "/// Java `Character.getDirectionality` value for `cp`, or -1 for a code",
+        "/// point outside Unicode. The table covers the full Unicode range with",
+        "/// Unicode's default bidi classes for unassigned code points.",
+        "pub fn directionality(cp: u32) -> i32 {",
+        "    if cp > 0x10ffff {",
+        "        return -1;",
+        "    }",
+        "    for &(start, end, value) in BIDI_RANGES {",
+        "        if cp >= start && cp <= end {",
+        "            return value as i32;",
+        "        }",
+        "    }",
+        "    -1",
         "}",
         "",
         "/// Java `Character.getType` constant for an assigned or unassigned code",
