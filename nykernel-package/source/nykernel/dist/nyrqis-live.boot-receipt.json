@@ -1,14 +1,14 @@
 {
   "gate": "check_live_iso.sh",
-  "generated": "2026-12-29T17:12:44Z",
-  "kernel_sha256": "b47c9f19f90d9c0ed85c7fdf4f7b4649d449f3734ffd72bc1f4cdebd7b6b8cc6",
+  "generated": "2026-12-30T09:19:46Z",
+  "kernel_sha256": "a4673fe182cbed34f2a016be44b5f23ecdeb6c7c172a156dee417aa36c1e8c81",
   "kernel_sha256_source": "dist/nyrqis-live.kernel.sha256, the build both discs come from",
   "legs": {
     "bios": {
-      "booted_kernel_sha256": "b47c9f19f90d9c0ed85c7fdf4f7b4649d449f3734ffd72bc1f4cdebd7b6b8cc6",
+      "booted_kernel_sha256": "a4673fe182cbed34f2a016be44b5f23ecdeb6c7c172a156dee417aa36c1e8c81",
       "booted_kernel_source": "/boot/kernel.elf inside the disc -- the file GRUB loaded",
       "iso": "dist/nyrqis-live.iso",
-      "iso_sha256": "3fba21322ce9ad130d109bc16fdca6bbf18288430b6757cd326840e00cb12db0",
+      "iso_sha256": "0a3116ea720a351af9c2c1d8d52df7e6c1a0579b3b85cf4fc9cc2fd5d82cb071",
       "matches_build_digest": true,
       "ram_above_window_base": null,
       "ram_above_window_mib": 0,
@@ -19,10 +19,10 @@
       "verdict": "PASS"
     },
     "uefi": {
-      "booted_kernel_sha256": "b47c9f19f90d9c0ed85c7fdf4f7b4649d449f3734ffd72bc1f4cdebd7b6b8cc6",
+      "booted_kernel_sha256": "a4673fe182cbed34f2a016be44b5f23ecdeb6c7c172a156dee417aa36c1e8c81",
       "booted_kernel_source": "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)",
       "iso": "dist/nyrqis-live-uefi.iso",
-      "iso_sha256": "e7796821ac58d706bcd532dffd86b37bcbf632679e26c76e3f1adee65d8169b1",
+      "iso_sha256": "a307bb19c20bbf1c34f092e21d090fed118e1103df4acf38a78498985486dce1",
       "matches_build_digest": true,
       "ram_above_window_base": null,
       "ram_above_window_mib": 0,

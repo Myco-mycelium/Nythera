@@ -719,3 +719,18 @@ decoded from UTF-16 and Java's default pattern flags.
 groups and lazy quantifiers, 12 split checks including limits and empty
 pieces, and 6 refusals caught as `IllegalArgumentException` or
 `NullPointerException`.
+
+### String format with Locale (2026-12-29)
+
+`String.format(Locale, String, Object[])` now works. The locale is used for
+`%S` upper-case conversion through the existing locale case tables. The `,`
+grouping flag works for the root and English locales; other locales throw a
+catchable `IllegalArgumentException` instead of printing the wrong separator.
+A null locale or null format string throws `NullPointerException`. The existing
+`String.format(String, Object[])` and `String.formatted(Object[])` paths keep
+the root rules.
+
+`userprog/classes_formatlocale.dex` (built by
+`tools/make_formatlocale_fixture.py`) proves 12 cases on every boot: root,
+English, German and Turkish locales, grouping with comma, width and argument
+order, the unchanged `formatted` path, and three catchable refusals.

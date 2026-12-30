@@ -2889,22 +2889,56 @@ impl<'a> Vm<'a> {
         if class_descriptor != b"Ljava/lang/String;" {
             return None;
         }
-        let (format_handle, values_handle) = if static_call {
-            if method_name != b"format" || params.len() != 2 || args.len() != 2 {
+        let (format_handle, values_handle, language) = if static_call {
+            if method_name != b"format" {
                 return None;
             }
-            let format_type = match dex::type_descriptor(self.data, params[0]) {
-                Ok(value) => value,
-                Err(_) => return Some(Err(DalvikError::BadDex)),
-            };
-            let values_type = match dex::type_descriptor(self.data, params[1]) {
-                Ok(value) => value,
-                Err(_) => return Some(Err(DalvikError::BadDex)),
-            };
-            if format_type != b"Ljava/lang/String;" || values_type != b"[Ljava/lang/Object;" {
+            if params.len() == 3 && args.len() == 3 {
+                let locale_type = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                let format_type = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                let values_type = match dex::type_descriptor(self.data, params[2]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if locale_type != b"Ljava/util/Locale;"
+                    || format_type != b"Ljava/lang/String;"
+                    || values_type != b"[Ljava/lang/Object;"
+                {
+                    return None;
+                }
+                if args[0] == 0 {
+                    return Some(Err(DalvikError::NullReference));
+                }
+                let tag = match self.object(args[0]) {
+                    Ok(object) => match &object.locale_tag {
+                        Some(tag) => tag.clone(),
+                        None => return Some(Err(DalvikError::BadArguments)),
+                    },
+                    Err(error) => return Some(Err(error)),
+                };
+                (args[1], args[2], locale_language(&tag))
+            } else if params.len() == 2 && args.len() == 2 {
+                let format_type = match dex::type_descriptor(self.data, params[0]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                let values_type = match dex::type_descriptor(self.data, params[1]) {
+                    Ok(value) => value,
+                    Err(_) => return Some(Err(DalvikError::BadDex)),
+                };
+                if format_type != b"Ljava/lang/String;" || values_type != b"[Ljava/lang/Object;" {
+                    return None;
+                }
+                (args[0], args[1], Vec::new())
+            } else {
                 return None;
             }
-            (args[0], args[1])
         } else {
             if method_name != b"formatted" || params.len() != 1 || args.len() != 1 {
                 return None;
@@ -2916,15 +2950,16 @@ impl<'a> Vm<'a> {
             if values_type != b"[Ljava/lang/Object;" {
                 return None;
             }
-            (receiver?, args[0])
+            (receiver?, args[0], Vec::new())
         };
-        Some(self.format_string_values(format_handle, values_handle))
+        Some(self.format_string_values(format_handle, values_handle, &language))
     }
 
     fn format_string_values(
         &mut self,
         format_handle: u64,
         values_handle: u64,
+        language: &[u8],
     ) -> Result<u64, DalvikError> {
         if format_handle == 0 || values_handle == 0 {
             return Err(DalvikError::NullReference);
@@ -2943,7 +2978,7 @@ impl<'a> Vm<'a> {
             return Err(DalvikError::BadArguments);
         }
         let values = values.ok_or(DalvikError::NotAnArray)?;
-        let out = self.format_units(&format_units, &values)?;
+        let out = self.format_units(&format_units, &values, language)?;
         Ok(self.allocate_owned_string(mutf8_from_units(&out)))
     }
 
@@ -2951,6 +2986,7 @@ impl<'a> Vm<'a> {
         &self,
         format: &[u16],
         values: &[u64],
+        language: &[u8],
     ) -> Result<Vec<u16>, DalvikError> {
         let mut out: Vec<u16> = Vec::new();
         let mut next_arg = 0usize;
@@ -3120,7 +3156,8 @@ impl<'a> Vm<'a> {
                         }
                     }
                     if conversion as u8 == b'S' {
-                        let upper = case_convert_text(&mutf8_from_units(&text), true);
+                        let upper =
+                            case_convert_text_locale(&mutf8_from_units(&text), true, language);
                         text = mutf8_utf16_units(&upper);
                     }
                     format_append(&mut out, &[], &text, &[], spec.width, spec.left, false)?;
@@ -3163,6 +3200,12 @@ impl<'a> Vm<'a> {
                     let negative = number < 0;
                     let mut digits = numeric_digits_units(number.unsigned_abs(), 10, false);
                     if spec.comma {
+                        // Only the comma grouping separator of the root and English
+                        // locales is known here; refuse other locales instead of
+                        // printing the wrong separator.
+                        if !language.is_empty() && language != b"en" {
+                            return Err(DalvikError::IllegalArgument);
+                        }
                         digits = group_decimal_units(digits);
                     }
                     let mut prefix: Vec<u16> = Vec::new();
