@@ -1,0 +1,865 @@
+//! Bounded Java-style regular expressions for `String.matches`,
+//! `replaceAll`, `replaceFirst` and `split`.
+//!
+//! Supported syntax: literals, `.`, `^`, `$`, character classes with ranges
+//! and negation, predefined classes `\d \D \w \W \s \S`, the escapes `\t \n
+//! \r \f \e \a \xhh` and escaped punctuation, capturing groups `(...)`,
+//! non-capturing groups `(?:...)`, alternation `|`, greedy and lazy
+//! quantifiers `* + ? {m} {m,} {m,n}`, and word boundaries `\b \B`.
+//! Unsupported constructs return `Err(())`, so the caller raises a catchable
+//! `IllegalArgumentException` instead of guessing.
+//!
+//! Matching is on Unicode code points decoded from UTF-16 code units. Without
+//! the Java `MULTILINE`, `DOTALL` or `UNICODE_CHARACTER_CLASS` flags, `^` and
+//! `$` use the default input boundaries, `.` does not match line terminators,
+//! and `\d`, `\w`, `\s` are ASCII classes, as in Java's default pattern.
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const MAX_GROUPS: usize = 32;
+const MAX_REPEAT: usize = 1000;
+const MAX_STEPS: usize = 200_000;
+
+#[derive(Clone)]
+enum ClassItem {
+    Range(u32, u32),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+}
+
+#[derive(Clone)]
+enum Node {
+    Empty,
+    Literal(u32),
+    Any,
+    Start,
+    End,
+    Boundary(bool),
+    Class {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+    Group {
+        index: Option<usize>,
+        node: Box<Node>,
+    },
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Repeat {
+        node: Box<Node>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+}
+
+/// A compiled pattern.
+pub struct Regex {
+    root: Node,
+    groups: usize,
+}
+
+/// One match in UTF-16 code unit offsets. `groups[0]` is capture group 1.
+#[derive(Clone)]
+pub struct Match {
+    pub start: usize,
+    pub end: usize,
+    pub groups: Vec<Option<(usize, usize)>>,
+}
+
+enum ClassAtom {
+    Cp(u32),
+    Item(ClassItem),
+}
+
+fn decode_units(units: &[u16]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < units.len() {
+        let (cp, length) = next_cp(units, index).unwrap_or((units[index] as u32, 1));
+        out.push(cp);
+        index += length;
+    }
+    out
+}
+
+fn next_cp(units: &[u16], pos: usize) -> Option<(u32, usize)> {
+    let unit = *units.get(pos)?;
+    if (0xd800..=0xdbff).contains(&unit) {
+        if let Some(&low) = units.get(pos + 1) {
+            if (0xdc00..=0xdfff).contains(&low) {
+                let cp = 0x10000
+                    + (((unit as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
+                return Some((cp, 2));
+            }
+        }
+    }
+    Some((unit as u32, 1))
+}
+
+fn prev_cp(units: &[u16], pos: usize) -> Option<u32> {
+    if pos == 0 || pos > units.len() {
+        return None;
+    }
+    let last = units[pos - 1];
+    if (0xdc00..=0xdfff).contains(&last) && pos >= 2 {
+        let high = units[pos - 2];
+        if (0xd800..=0xdbff).contains(&high) {
+            return Some(
+                0x10000 + (((high as u32 - 0xd800) << 10) | (last as u32 - 0xdc00)),
+            );
+        }
+    }
+    Some(last as u32)
+}
+
+fn is_line_terminator(cp: u32) -> bool {
+    matches!(cp, 0x0a | 0x0d | 0x85 | 0x2028 | 0x2029)
+}
+
+fn is_word(cp: u32) -> bool {
+    cp == b'_' as u32
+        || (b'a' as u32..=b'z' as u32).contains(&cp)
+        || (b'A' as u32..=b'Z' as u32).contains(&cp)
+        || (b'0' as u32..=b'9' as u32).contains(&cp)
+}
+
+fn is_space(cp: u32) -> bool {
+    matches!(cp, 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20)
+}
+
+fn is_digit(cp: u32) -> bool {
+    (b'0' as u32..=b'9' as u32).contains(&cp)
+}
+
+struct Parser {
+    cps: Vec<u32>,
+    pos: usize,
+    groups: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<u32> {
+        self.cps.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        let value = self.peek()?;
+        self.pos += 1;
+        Some(value)
+    }
+
+    fn parse_alt(&mut self) -> Result<Node, ()> {
+        let mut branches = vec![self.parse_concat()?];
+        while self.peek() == Some(b'|' as u32) {
+            self.pos += 1;
+            branches.push(self.parse_concat()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.remove(0))
+        } else {
+            Ok(Node::Alt(branches))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Result<Node, ()> {
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                None => break,
+                Some(cp) if cp == b')' as u32 || cp == b'|' as u32 => break,
+                _ => {}
+            }
+            items.push(self.parse_quantified()?);
+        }
+        if items.is_empty() {
+            Ok(Node::Empty)
+        } else if items.len() == 1 {
+            Ok(items.remove(0))
+        } else {
+            Ok(Node::Concat(items))
+        }
+    }
+
+    fn parse_digits(&mut self) -> Result<usize, ()> {
+        let mut value = 0usize;
+        let mut count = 0usize;
+        while let Some(cp) = self.peek() {
+            if !is_digit(cp) {
+                break;
+            }
+            let digit = (cp - b'0' as u32) as usize;
+            value = value.saturating_mul(10).saturating_add(digit);
+            if value > MAX_REPEAT {
+                return Err(());
+            }
+            count += 1;
+            self.pos += 1;
+        }
+        if count == 0 {
+            return Err(());
+        }
+        Ok(value)
+    }
+
+    fn parse_quantified(&mut self) -> Result<Node, ()> {
+        let atom = self.parse_atom()?;
+        let (min, max) = match self.peek() {
+            Some(cp) if cp == b'*' as u32 => {
+                self.pos += 1;
+                (0usize, None)
+            }
+            Some(cp) if cp == b'+' as u32 => {
+                self.pos += 1;
+                (1usize, None)
+            }
+            Some(cp) if cp == b'?' as u32 => {
+                self.pos += 1;
+                (0usize, Some(1usize))
+            }
+            Some(cp) if cp == b'{' as u32 => {
+                self.pos += 1;
+                let min = self.parse_digits()?;
+                let max = if self.peek() == Some(b'}' as u32) {
+                    self.pos += 1;
+                    Some(min)
+                } else if self.peek() == Some(b',' as u32) {
+                    self.pos += 1;
+                    if self.peek() == Some(b'}' as u32) {
+                        self.pos += 1;
+                        None
+                    } else {
+                        let max = self.parse_digits()?;
+                        if self.next() != Some(b'}' as u32) || max < min {
+                            return Err(());
+                        }
+                        Some(max)
+                    }
+                } else {
+                    return Err(());
+                };
+                (min, max)
+            }
+            _ => return Ok(atom),
+        };
+        let greedy = if self.peek() == Some(b'?' as u32) {
+            self.pos += 1;
+            false
+        } else {
+            true
+        };
+        match self.peek() {
+            Some(cp)
+                if cp == b'*' as u32
+                    || cp == b'+' as u32
+                    || cp == b'?' as u32
+                    || cp == b'{' as u32 =>
+            {
+                return Err(());
+            }
+            _ => {}
+        }
+        Ok(Node::Repeat {
+            node: Box::new(atom),
+            min,
+            max,
+            greedy,
+        })
+    }
+
+    fn parse_atom(&mut self) -> Result<Node, ()> {
+        let cp = self.next().ok_or(())?;
+        match cp as u8 {
+            b'(' if cp == b'(' as u32 => {
+                if self.peek() == Some(b'?' as u32) {
+                    self.pos += 1;
+                    if self.next() != Some(b':' as u32) {
+                        return Err(());
+                    }
+                    let node = self.parse_alt()?;
+                    if self.next() != Some(b')' as u32) {
+                        return Err(());
+                    }
+                    Ok(Node::Group {
+                        index: None,
+                        node: Box::new(node),
+                    })
+                } else {
+                    self.groups += 1;
+                    if self.groups > MAX_GROUPS {
+                        return Err(());
+                    }
+                    let index = self.groups;
+                    let node = self.parse_alt()?;
+                    if self.next() != Some(b')' as u32) {
+                        return Err(());
+                    }
+                    Ok(Node::Group {
+                        index: Some(index),
+                        node: Box::new(node),
+                    })
+                }
+            }
+            b'[' if cp == b'[' as u32 => self.parse_class(),
+            b'.' if cp == b'.' as u32 => Ok(Node::Any),
+            b'^' if cp == b'^' as u32 => Ok(Node::Start),
+            b'$' if cp == b'$' as u32 => Ok(Node::End),
+            b'\\' if cp == b'\\' as u32 => self.parse_atom_escape(),
+            b'*' if cp == b'*' as u32 => Err(()),
+            b'+' if cp == b'+' as u32 => Err(()),
+            b'?' if cp == b'?' as u32 => Err(()),
+            b'{' if cp == b'{' as u32 => Err(()),
+            b')' if cp == b')' as u32 => Err(()),
+            _ => Ok(Node::Literal(cp)),
+        }
+    }
+
+    fn escape_cp(&mut self, cp: u32) -> Result<u32, ()> {
+        match cp {
+            0x74 => Ok(0x09),
+            0x6e => Ok(0x0a),
+            0x72 => Ok(0x0d),
+            0x66 => Ok(0x0c),
+            0x65 => Ok(0x1b),
+            0x61 => Ok(0x07),
+            0x78 => {
+                let mut value = 0u32;
+                for _ in 0..2 {
+                    let digit = self.next().ok_or(())?;
+                    let nibble = match digit {
+                        0x30..=0x39 => digit - 0x30,
+                        0x61..=0x66 => digit - 0x61 + 10,
+                        0x41..=0x46 => digit - 0x41 + 10,
+                        _ => return Err(()),
+                    };
+                    value = value * 16 + nibble;
+                }
+                Ok(value)
+            }
+            0x30..=0x39 => Err(()),
+            0x41..=0x5a | 0x61..=0x7a => Err(()),
+            _ => Ok(cp),
+        }
+    }
+
+    fn parse_atom_escape(&mut self) -> Result<Node, ()> {
+        let cp = self.next().ok_or(())?;
+        match cp {
+            0x64 => Ok(Node::Class {
+                negated: false,
+                items: vec![ClassItem::Digit(false)],
+            }),
+            0x44 => Ok(Node::Class {
+                negated: false,
+                items: vec![ClassItem::Digit(true)],
+            }),
+            0x77 => Ok(Node::Class {
+                negated: false,
+                items: vec![ClassItem::Word(false)],
+            }),
+            0x57 => Ok(Node::Class {
+                negated: false,
+                items: vec![ClassItem::Word(true)],
+            }),
+            0x73 => Ok(Node::Class {
+                negated: false,
+                items: vec![ClassItem::Space(false)],
+            }),
+            0x53 => Ok(Node::Class {
+                negated: false,
+                items: vec![ClassItem::Space(true)],
+            }),
+            0x62 => Ok(Node::Boundary(true)),
+            0x42 => Ok(Node::Boundary(false)),
+            0x41 | 0x7a | 0x5a => Ok(Node::End),
+            _ => Ok(Node::Literal(self.escape_cp(cp)?)),
+        }
+    }
+
+    fn parse_class_atom(&mut self) -> Result<ClassAtom, ()> {
+        let cp = self.next().ok_or(())?;
+        if cp != b'\\' as u32 {
+            return Ok(ClassAtom::Cp(cp));
+        }
+        let escaped = self.next().ok_or(())?;
+        match escaped {
+            0x64 => Ok(ClassAtom::Item(ClassItem::Digit(false))),
+            0x44 => Ok(ClassAtom::Item(ClassItem::Digit(true))),
+            0x77 => Ok(ClassAtom::Item(ClassItem::Word(false))),
+            0x57 => Ok(ClassAtom::Item(ClassItem::Word(true))),
+            0x73 => Ok(ClassAtom::Item(ClassItem::Space(false))),
+            0x53 => Ok(ClassAtom::Item(ClassItem::Space(true))),
+            0x62 => Ok(ClassAtom::Cp(0x08)),
+            _ => Ok(ClassAtom::Cp(self.escape_cp(escaped)?)),
+        }
+    }
+
+    fn parse_class(&mut self) -> Result<Node, ()> {
+        let negated = if self.peek() == Some(b'^' as u32) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        let mut first = true;
+        loop {
+            let cp = self.peek().ok_or(())?;
+            if cp == b']' as u32 && !first {
+                self.pos += 1;
+                break;
+            }
+            first = false;
+            match self.parse_class_atom()? {
+                ClassAtom::Item(item) => items.push(item),
+                ClassAtom::Cp(start) => {
+                    let next_is_range_end = self.peek() == Some(b'-' as u32)
+                        && self.cps.get(self.pos + 1).copied().map_or(false, |end| end != b']' as u32)
+                        && self.cps.get(self.pos + 1).is_some();
+                    if next_is_range_end {
+                        self.pos += 1;
+                        let end = match self.parse_class_atom()? {
+                            ClassAtom::Cp(end) => end,
+                            ClassAtom::Item(_) => return Err(()),
+                        };
+                        if end < start {
+                            return Err(());
+                        }
+                        items.push(ClassItem::Range(start, end));
+                    } else if self.peek() == Some(b'-' as u32) {
+                        self.pos += 1;
+                        items.push(ClassItem::Range(start, start));
+                        items.push(ClassItem::Range(b'-' as u32, b'-' as u32));
+                    } else {
+                        items.push(ClassItem::Range(start, start));
+                    }
+                }
+            }
+        }
+        Ok(Node::Class { negated, items })
+    }
+}
+
+fn class_item_matches(item: &ClassItem, cp: u32) -> bool {
+    match *item {
+        ClassItem::Range(start, end) => cp >= start && cp <= end,
+        ClassItem::Digit(negate) => is_digit(cp) != negate,
+        ClassItem::Word(negate) => is_word(cp) != negate,
+        ClassItem::Space(negate) => is_space(cp) != negate,
+    }
+}
+
+fn class_matches(items: &[ClassItem], negated: bool, cp: u32) -> bool {
+    let found = items.iter().any(|item| class_item_matches(item, cp));
+    found != negated
+}
+
+#[derive(Clone)]
+struct State {
+    pos: usize,
+    caps: Vec<Option<(usize, usize)>>,
+}
+
+struct Matcher<'a> {
+    input: &'a [u16],
+    steps: usize,
+}
+
+impl<'a> Matcher<'a> {
+    fn step(&mut self) -> Result<(), ()> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn at_end(&self, pos: usize) -> bool {
+        let len = self.input.len();
+        if pos == len {
+            return true;
+        }
+        if pos + 1 == len {
+            let last = self.input[pos] as u32;
+            if is_line_terminator(last) {
+                return true;
+            }
+        }
+        if pos + 2 == len && self.input[pos] == b'\r' as u16 && self.input[pos + 1] == b'\n' as u16
+        {
+            return true;
+        }
+        false
+    }
+
+    fn match_node(&mut self, node: &Node, state: State) -> Result<Vec<State>, ()> {
+        self.step()?;
+        match node {
+            Node::Empty => Ok(vec![state]),
+            Node::Literal(expected) => match next_cp(self.input, state.pos) {
+                Some((cp, length)) if cp == *expected => Ok(vec![State {
+                    pos: state.pos + length,
+                    caps: state.caps,
+                }]),
+                _ => Ok(Vec::new()),
+            },
+            Node::Any => match next_cp(self.input, state.pos) {
+                Some((cp, length)) if !is_line_terminator(cp) => Ok(vec![State {
+                    pos: state.pos + length,
+                    caps: state.caps,
+                }]),
+                _ => Ok(Vec::new()),
+            },
+            Node::Start => {
+                if state.pos == 0 {
+                    Ok(vec![state])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Node::End => {
+                if self.at_end(state.pos) {
+                    Ok(vec![state])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Node::Boundary(want) => {
+                let before = prev_cp(self.input, state.pos).map(is_word).unwrap_or(false);
+                let after = next_cp(self.input, state.pos)
+                    .map(|(cp, _)| is_word(cp))
+                    .unwrap_or(false);
+                let is_boundary = before != after;
+                if is_boundary == *want {
+                    Ok(vec![state])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Node::Class { negated, items } => match next_cp(self.input, state.pos) {
+                Some((cp, length)) if class_matches(items, *negated, cp) => Ok(vec![State {
+                    pos: state.pos + length,
+                    caps: state.caps,
+                }]),
+                _ => Ok(Vec::new()),
+            },
+            Node::Group { index, node: inner } => {
+                let start = state.pos;
+                let results = self.match_node(inner, state)?;
+                let mut out = Vec::with_capacity(results.len());
+                for mut result in results {
+                    if let Some(group) = index {
+                        if *group >= 1 && *group <= result.caps.len() {
+                            result.caps[*group - 1] = Some((start, result.pos));
+                        }
+                    }
+                    out.push(result);
+                }
+                Ok(out)
+            }
+            Node::Concat(children) => {
+                let mut states = vec![state];
+                for child in children {
+                    let mut next = Vec::new();
+                    for item in states {
+                        next.extend(self.match_node(child, item)?);
+                    }
+                    states = next;
+                    if states.is_empty() {
+                        break;
+                    }
+                }
+                Ok(states)
+            }
+            Node::Alt(branches) => {
+                let mut out = Vec::new();
+                for branch in branches {
+                    out.extend(self.match_node(branch, state.clone())?);
+                }
+                Ok(out)
+            }
+            Node::Repeat {
+                node: inner,
+                min,
+                max,
+                greedy,
+            } => self.match_repeat(inner, *min, *max, *greedy, state),
+        }
+    }
+
+    fn match_repeat(
+        &mut self,
+        node: &Node,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        state: State,
+    ) -> Result<Vec<State>, ()> {
+        let mut levels: Vec<Vec<State>> = vec![vec![state]];
+        loop {
+            let count = levels.len() - 1;
+            if let Some(limit) = max {
+                if count >= limit {
+                    break;
+                }
+            }
+            let previous = levels.last().cloned().unwrap_or_default();
+            let mut next = Vec::new();
+            let mut progress = false;
+            for item in previous {
+                let start_pos = item.pos;
+                for result in self.match_node(node, item)? {
+                    if result.pos != start_pos {
+                        progress = true;
+                    }
+                    next.push(result);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            levels.push(next);
+            if !progress {
+                let current = levels.len() - 1;
+                if current < min {
+                    let last = levels.last().cloned().unwrap_or_default();
+                    for _ in current..min {
+                        levels.push(last.clone());
+                    }
+                }
+                break;
+            }
+        }
+        let max_count = levels.len() - 1;
+        let mut out = Vec::new();
+        if greedy {
+            let mut count = max_count;
+            loop {
+                if count >= min && max.map(|limit| count <= limit).unwrap_or(true) {
+                    out.extend(levels[count].iter().cloned());
+                }
+                if count == 0 {
+                    break;
+                }
+                count -= 1;
+            }
+        } else {
+            for count in min..=max_count {
+                if max.map(|limit| count <= limit).unwrap_or(true) {
+                    out.extend(levels[count].iter().cloned());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Compile a pattern from UTF-16 code units.
+pub fn compile(pattern: &[u16]) -> Result<Regex, ()> {
+    let cps = decode_units(pattern);
+    let mut parser = Parser {
+        cps,
+        pos: 0,
+        groups: 0,
+    };
+    let root = parser.parse_alt()?;
+    if parser.pos != parser.cps.len() {
+        return Err(());
+    }
+    Ok(Regex {
+        root,
+        groups: parser.groups,
+    })
+}
+
+impl Regex {
+    /// True when the whole input matches the pattern, as `String.matches`.
+    pub fn is_full_match(&self, input: &[u16]) -> Result<bool, ()> {
+        let mut matcher = Matcher { input, steps: 0 };
+        let caps = vec![None; self.groups];
+        let states = matcher.match_node(&self.root, State { pos: 0, caps })?;
+        Ok(states.iter().any(|state| state.pos == input.len()))
+    }
+
+    /// Leftmost match at or after `from`, with Java's greedy preference order.
+    pub fn find_from(&self, input: &[u16], from: usize) -> Result<Option<Match>, ()> {
+        if from > input.len() {
+            return Ok(None);
+        }
+        let mut start = from;
+        loop {
+            let mut matcher = Matcher { input, steps: 0 };
+            let caps = vec![None; self.groups];
+            let states = matcher.match_node(&self.root, State { pos: start, caps })?;
+            if let Some(state) = states.into_iter().next() {
+                return Ok(Some(Match {
+                    start,
+                    end: state.pos,
+                    groups: state.caps,
+                }));
+            }
+            if start >= input.len() {
+                return Ok(None);
+            }
+            let step = next_cp(input, start).map(|(_, length)| length).unwrap_or(1);
+            start += step;
+        }
+    }
+}
+
+/// Expand a Java replacement string for one match: `$n` group references and
+/// backslash escapes. Unsupported or invalid references return `Err(())`.
+pub fn expand_replacement(
+    input: &[u16],
+    matched: &Match,
+    replacement: &[u16],
+) -> Result<Vec<u16>, ()> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < replacement.len() {
+        let unit = replacement[index];
+        if unit == b'$' as u16 {
+            index += 1;
+            let first = *replacement.get(index).ok_or(())?;
+            if !(b'0' as u16..=b'9' as u16).contains(&first) {
+                return Err(());
+            }
+            let mut group = (first - b'0' as u16) as usize;
+            index += 1;
+            if group > matched.groups.len() {
+                return Err(());
+            }
+            while index < replacement.len() {
+                let next = replacement[index];
+                if !(b'0' as u16..=b'9' as u16).contains(&next) {
+                    break;
+                }
+                let candidate = group * 10 + (next - b'0' as u16) as usize;
+                if candidate > matched.groups.len() {
+                    break;
+                }
+                group = candidate;
+                index += 1;
+            }
+            let range = if group == 0 {
+                Some((matched.start, matched.end))
+            } else {
+                matched.groups.get(group - 1).copied().flatten()
+            };
+            if let Some((start, end)) = range {
+                out.extend_from_slice(&input[start..end]);
+            }
+        } else if unit == b'\\' as u16 {
+            index += 1;
+            let escaped = *replacement.get(index).ok_or(())?;
+            out.push(escaped);
+            index += 1;
+        } else {
+            out.push(unit);
+            index += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Replace every match, or only the first when `all` is false.
+pub fn replace(
+    input: &[u16],
+    regex: &Regex,
+    replacement: &[u16],
+    all: bool,
+) -> Result<Vec<u16>, ()> {
+    let mut out = Vec::new();
+    let mut search = 0usize;
+    let mut last_end = 0usize;
+    loop {
+        let matched = match regex.find_from(input, search)? {
+            Some(value) => value,
+            None => break,
+        };
+        if matched.start < last_end {
+            break;
+        }
+        out.extend_from_slice(&input[last_end..matched.start]);
+        out.extend_from_slice(&expand_replacement(input, &matched, replacement)?);
+        last_end = matched.end;
+        if !all {
+            break;
+        }
+        if matched.end == matched.start {
+            if matched.end >= input.len() {
+                break;
+            }
+            let step = next_cp(input, matched.end)
+                .map(|(_, length)| length)
+                .unwrap_or(1);
+            search = matched.end + step;
+        } else {
+            search = matched.end;
+        }
+    }
+    out.extend_from_slice(&input[last_end..]);
+    Ok(out)
+}
+
+/// Java `String.split(regex, limit)` over UTF-16 code units.
+pub fn split(input: &[u16], regex: &Regex, limit: i32) -> Result<Vec<Vec<u16>>, ()> {
+    if input.is_empty() {
+        return Ok(vec![Vec::new()]);
+    }
+    let limited = limit > 0;
+    let mut pieces: Vec<Vec<u16>> = Vec::new();
+    let mut index = 0usize;
+    let mut search = 0usize;
+    loop {
+        let matched = match regex.find_from(input, search)? {
+            Some(value) => value,
+            None => break,
+        };
+        if limited && pieces.len() as i32 >= limit - 1 {
+            pieces.push(input[index..].to_vec());
+            index = input.len();
+            break;
+        }
+        if index == 0 && matched.start == 0 && matched.end == 0 {
+            if matched.end >= input.len() {
+                break;
+            }
+            let step = next_cp(input, matched.end)
+                .map(|(_, length)| length)
+                .unwrap_or(1);
+            search = matched.end + step;
+            continue;
+        }
+        pieces.push(input[index..matched.start].to_vec());
+        index = matched.end;
+        if matched.end == matched.start {
+            if matched.end >= input.len() {
+                search = input.len() + 1;
+                continue;
+            }
+            let step = next_cp(input, matched.end)
+                .map(|(_, length)| length)
+                .unwrap_or(1);
+            search = matched.end + step;
+        } else {
+            search = matched.end;
+        }
+    }
+    if index == 0 {
+        return Ok(vec![input.to_vec()]);
+    }
+    if !limited || (pieces.len() as i32) < limit {
+        pieces.push(input[index..].to_vec());
+    }
+    if limit == 0 {
+        while pieces.last().map(|piece| piece.is_empty()).unwrap_or(false) {
+            pieces.pop();
+        }
+    }
+    Ok(pieces)
+}

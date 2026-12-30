@@ -696,3 +696,26 @@ range raises a catchable `IllegalArgumentException`.
 letter, a digit, Han, a letter number, an `Other_Alphabetic` combining mark, a
 non-alphabetic combining mark, a supplementary letter and an invalid code
 point refusal.
+
+### String regex methods (2026-12-29)
+
+`String.matches`, `String.replaceAll`, `String.replaceFirst` and both
+`String.split(String)` and `String.split(String, int)` now use a bounded
+backtracking regex engine in `src/experimental/regex.rs`. It supports
+literals, `.`, `^`, `$`, character classes with ranges and negation, the
+ASCII predefined classes `\d \D \w \W \s \S`, escapes `\t \n \r \f \e
+\a \xhh` and escaped punctuation, capturing groups, non-capturing groups
+`(?:...)`, alternation, greedy and lazy quantifiers `* + ? {m} {m,} {m,n}`,
+and word boundaries `\b \B`. Replacements support `$n` group references and
+backslash escapes. Split follows Java's trailing-empty removal and limit
+rules. Unsupported constructs (lookaround, backreferences, flags, named
+groups, unknown escapes, malformed groups or ranges) and invalid group
+references throw a catchable `IllegalArgumentException`. A null string or
+pattern throws `NullPointerException`. Matching uses Unicode code points
+decoded from UTF-16 and Java's default pattern flags.
+
+`userprog/classes_regex.dex` (built by `tools/make_regex_fixture.py`) proves
+54 cases on every boot: 26 full-match checks, 10 replacement checks including
+groups and lazy quantifiers, 12 split checks including limits and empty
+pieces, and 6 refusals caught as `IllegalArgumentException` or
+`NullPointerException`.

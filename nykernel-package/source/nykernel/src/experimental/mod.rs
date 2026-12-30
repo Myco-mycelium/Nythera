@@ -56,6 +56,7 @@ pub mod isolated_tasks;
 pub mod isolation_demo;
 pub mod input;
 pub mod pe;
+pub mod regex;
 pub mod pe_demo;
 pub mod user_fault;
 pub mod win32;

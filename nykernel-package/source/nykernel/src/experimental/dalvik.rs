@@ -2749,6 +2749,134 @@ impl<'a> Vm<'a> {
     /// not implement (floating point, date/time, hash codes) is refused with
     /// `IllegalArgumentException` instead of being guessed.
     #[inline(never)]
+    /// `String.matches`, `replaceAll`, `replaceFirst` and `split` through the
+    /// bounded regex engine. Kept out of `invoke_external` for stack size.
+    #[inline(never)]
+    fn invoke_string_regex(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+        receiver: Option<u64>,
+        static_call: bool,
+    ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor != b"Ljava/lang/String;" || static_call {
+            return None;
+        }
+        let handle = receiver?;
+        let pattern_arg = |index: usize| -> bool {
+            char_param_is(self.data, params, index, b"Ljava/lang/String;")
+        };
+        if method_name == b"matches"
+            && params.len() == 1
+            && args.len() == 1
+            && pattern_arg(0)
+        {
+            let input = match self.char_sequence_units(handle) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            if args[0] == 0 {
+                return Some(Err(DalvikError::NullReference));
+            }
+            let pattern = match self.char_sequence_units(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::NullReference)),
+            };
+            let regex = match crate::experimental::regex::compile(&pattern) {
+                Ok(value) => value,
+                Err(()) => return Some(Err(DalvikError::IllegalArgument)),
+            };
+            return Some(match regex.is_full_match(&input) {
+                Ok(matched) => Ok(u64::from(matched)),
+                Err(()) => Err(DalvikError::IllegalArgument),
+            });
+        }
+        if (method_name == b"replaceAll" || method_name == b"replaceFirst")
+            && params.len() == 2
+            && args.len() == 2
+            && pattern_arg(0)
+            && pattern_arg(1)
+        {
+            let input = match self.char_sequence_units(handle) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            if args[0] == 0 || args[1] == 0 {
+                return Some(Err(DalvikError::NullReference));
+            }
+            let pattern = match self.char_sequence_units(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::NullReference)),
+            };
+            let replacement = match self.char_sequence_units(args[1]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::NullReference)),
+            };
+            let regex = match crate::experimental::regex::compile(&pattern) {
+                Ok(value) => value,
+                Err(()) => return Some(Err(DalvikError::IllegalArgument)),
+            };
+            let all = method_name == b"replaceAll";
+            let result = match crate::experimental::regex::replace(
+                &input,
+                &regex,
+                &replacement,
+                all,
+            ) {
+                Ok(value) => value,
+                Err(()) => return Some(Err(DalvikError::IllegalArgument)),
+            };
+            let text = mutf8_from_units(&result);
+            return Some(Ok(self.allocate_owned_string(text)));
+        }
+        let split_with_limit = params.len() == 2
+            && args.len() == 2
+            && pattern_arg(0)
+            && char_param_is(self.data, params, 1, b"I");
+        if method_name == b"split"
+            && ((params.len() == 1 && args.len() == 1 && pattern_arg(0))
+                || split_with_limit)
+        {
+            let input = match self.char_sequence_units(handle) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::BadArguments)),
+            };
+            if args[0] == 0 {
+                return Some(Err(DalvikError::NullReference));
+            }
+            let pattern = match self.char_sequence_units(args[0]) {
+                Some(value) => value,
+                None => return Some(Err(DalvikError::NullReference)),
+            };
+            let regex = match crate::experimental::regex::compile(&pattern) {
+                Ok(value) => value,
+                Err(()) => return Some(Err(DalvikError::IllegalArgument)),
+            };
+            let limit = if split_with_limit {
+                args[1] as u32 as i32
+            } else {
+                0
+            };
+            let pieces = match crate::experimental::regex::split(&input, &regex, limit) {
+                Ok(value) => value,
+                Err(()) => return Some(Err(DalvikError::IllegalArgument)),
+            };
+            let array_type = match self.type_index_for_descriptor(b"[Ljava/lang/String;") {
+                Some(index) => index,
+                None => return Some(Err(DalvikError::BadDex)),
+            };
+            let mut handles = Vec::new();
+            for piece in pieces {
+                let text = mutf8_from_units(&piece);
+                handles.push(self.allocate_owned_string(text));
+            }
+            return Some(Ok(self.allocate_array_with(handles, array_type)));
+        }
+        None
+    }
+
     fn invoke_string_format(
         &mut self,
         class_descriptor: &[u8],
@@ -5195,6 +5323,16 @@ impl<'a> Vm<'a> {
             return result;
         }
         if let Some(result) = self.invoke_string_format(
+            class_descriptor,
+            method_name,
+            params,
+            args,
+            receiver,
+            static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_string_regex(
             class_descriptor,
             method_name,
             params,
