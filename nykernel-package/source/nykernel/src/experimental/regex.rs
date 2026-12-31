@@ -7,11 +7,14 @@
 //! named groups `(?<name>...)`, non-capturing groups `(?:...)`, positive and
 //! negative lookahead `(?=...)` `(?!...)`, fixed-width positive and negative
 //! lookbehind `(?<=...)` `(?<!...)`, numbered backreferences `\1`..`\9`,
-//! named backreferences `\k<name>`, and alternation, greedy and lazy
-//! quantifiers `* + ? {m} {m,} {m,n}`, and word boundaries `\b \B`.
-//! Unsupported constructs (flags, variable-width lookbehind, unknown names)
-//! return `Err(())`, so the caller raises a catchable `IllegalArgumentException`
-//! instead of guessing.
+//! named backreferences `\k<name>`, flags `(?i)` `(?m)` `(?s)` `(?x)` and
+//! their scoped `(?i:...)` / negated `(?-i)` forms, the anchors `\A \z \Z`,
+//! alternation, greedy and lazy quantifiers `* + ? {m} {m,} {m,n}`, and word
+//! boundaries `\b \B`. Case-insensitive matching folds ASCII letters only,
+//! matching Java's default without `UNICODE_CASE`.
+//! Unsupported constructs (the `(?u)` and `(?d)` flags, variable-width
+//! lookbehind, unknown names) return `Err(())`, so the caller raises a
+//! catchable `IllegalArgumentException` instead of guessing.
 //!
 //! Matching is on Unicode code points decoded from UTF-16 code units. Without
 //! the Java `MULTILINE`, `DOTALL` or `UNICODE_CHARACTER_CLASS` flags, `^` and
@@ -26,6 +29,23 @@ const MAX_GROUPS: usize = 32;
 const MAX_REPEAT: usize = 1000;
 const MAX_STEPS: usize = 200_000;
 
+#[derive(Clone, Copy)]
+struct Flags {
+    insensitive: bool,
+    multiline: bool,
+    dotall: bool,
+    comments: bool,
+}
+
+impl Flags {
+    const NONE: Flags = Flags {
+        insensitive: false,
+        multiline: false,
+        dotall: false,
+        comments: false,
+    };
+}
+
 #[derive(Clone)]
 enum ClassItem {
     Range(u32, u32),
@@ -37,14 +57,27 @@ enum ClassItem {
 #[derive(Clone)]
 enum Node {
     Empty,
-    Literal(u32),
-    Any,
-    Start,
-    End,
+    Literal {
+        cp: u32,
+        insensitive: bool,
+    },
+    Any {
+        dotall: bool,
+    },
+    Start {
+        multiline: bool,
+    },
+    End {
+        multiline: bool,
+    },
+    BeginInput,
+    EndInput,
+    EndInputFinalTerminator,
     Boundary(bool),
     Class {
         negated: bool,
         items: Vec<ClassItem>,
+        insensitive: bool,
     },
     Group {
         index: Option<usize>,
@@ -66,6 +99,7 @@ enum Node {
     },
     Backref {
         group: usize,
+        insensitive: bool,
     },
 }
 
@@ -149,11 +183,34 @@ fn is_digit(cp: u32) -> bool {
     (b'0' as u32..=b'9' as u32).contains(&cp)
 }
 
+fn ascii_lower(cp: u32) -> u32 {
+    if (b'A' as u32..=b'Z' as u32).contains(&cp) {
+        cp + 32
+    } else {
+        cp
+    }
+}
+
+fn ascii_upper(cp: u32) -> u32 {
+    if (b'a' as u32..=b'z' as u32).contains(&cp) {
+        cp - 32
+    } else {
+        cp
+    }
+}
+
+fn is_flag_symbol(cp: u32) -> bool {
+    cp == b'-' as u32
+        || (b'a' as u32..=b'z' as u32).contains(&cp)
+        || (b'A' as u32..=b'Z' as u32).contains(&cp)
+}
+
 struct Parser {
     cps: Vec<u32>,
     pos: usize,
     groups: usize,
     names: Vec<(Vec<u32>, usize)>,
+    flags: Flags,
 }
 
 impl Parser {
@@ -167,9 +224,36 @@ impl Parser {
         Some(value)
     }
 
+    fn skip_ignorable(&mut self) {
+        if !self.flags.comments {
+            return;
+        }
+        loop {
+            match self.peek() {
+                Some(cp) if is_space(cp) => {
+                    self.pos += 1;
+                }
+                Some(cp) if cp == b'#' as u32 => {
+                    self.pos += 1;
+                    while let Some(next) = self.peek() {
+                        self.pos += 1;
+                        if is_line_terminator(next) {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
     fn parse_alt(&mut self) -> Result<Node, ()> {
         let mut branches = vec![self.parse_concat()?];
-        while self.peek() == Some(b'|' as u32) {
+        loop {
+            self.skip_ignorable();
+            if self.peek() != Some(b'|' as u32) {
+                break;
+            }
             self.pos += 1;
             branches.push(self.parse_concat()?);
         }
@@ -183,6 +267,7 @@ impl Parser {
     fn parse_concat(&mut self) -> Result<Node, ()> {
         let mut items = Vec::new();
         loop {
+            self.skip_ignorable();
             match self.peek() {
                 None => break,
                 Some(cp) if cp == b')' as u32 || cp == b'|' as u32 => break,
@@ -222,6 +307,7 @@ impl Parser {
 
     fn parse_quantified(&mut self) -> Result<Node, ()> {
         let atom = self.parse_atom()?;
+        self.skip_ignorable();
         let (min, max) = match self.peek() {
             Some(cp) if cp == b'*' as u32 => {
                 self.pos += 1;
@@ -237,17 +323,21 @@ impl Parser {
             }
             Some(cp) if cp == b'{' as u32 => {
                 self.pos += 1;
+                self.skip_ignorable();
                 let min = self.parse_digits()?;
+                self.skip_ignorable();
                 let max = if self.peek() == Some(b'}' as u32) {
                     self.pos += 1;
                     Some(min)
                 } else if self.peek() == Some(b',' as u32) {
                     self.pos += 1;
+                    self.skip_ignorable();
                     if self.peek() == Some(b'}' as u32) {
                         self.pos += 1;
                         None
                     } else {
                         let max = self.parse_digits()?;
+                        self.skip_ignorable();
                         if self.next() != Some(b'}' as u32) || max < min {
                             return Err(());
                         }
@@ -260,12 +350,14 @@ impl Parser {
             }
             _ => return Ok(atom),
         };
+        self.skip_ignorable();
         let greedy = if self.peek() == Some(b'?' as u32) {
             self.pos += 1;
             false
         } else {
             true
         };
+        self.skip_ignorable();
         match self.peek() {
             Some(cp)
                 if cp == b'*' as u32
@@ -294,7 +386,9 @@ impl Parser {
                     match self.peek() {
                         Some(glyph) if glyph == b':' as u32 => {
                             self.pos += 1;
+                            let saved = self.flags;
                             let node = self.parse_alt()?;
+                            self.flags = saved;
                             if self.next() != Some(b')' as u32) {
                                 return Err(());
                             }
@@ -306,7 +400,9 @@ impl Parser {
                         Some(glyph) if glyph == b'=' as u32 || glyph == b'!' as u32 => {
                             self.pos += 1;
                             let positive = glyph == b'=' as u32;
+                            let saved = self.flags;
                             let node = self.parse_alt()?;
+                            self.flags = saved;
                             if self.next() != Some(b')' as u32) {
                                 return Err(());
                             }
@@ -323,7 +419,9 @@ impl Parser {
                                 Some(next) if next == b'=' as u32 || next == b'!' as u32 => {
                                     self.pos += 1;
                                     let positive = next == b'=' as u32;
+                                    let saved = self.flags;
                                     let node = self.parse_alt()?;
+                                    self.flags = saved;
                                     if self.next() != Some(b')' as u32) {
                                         return Err(());
                                     }
@@ -368,7 +466,9 @@ impl Parser {
                                     }
                                     let index = self.groups;
                                     self.names.push((name, index));
+                                    let saved = self.flags;
                                     let node = self.parse_alt()?;
+                                    self.flags = saved;
                                     if self.next() != Some(b')' as u32) {
                                         return Err(());
                                     }
@@ -376,6 +476,51 @@ impl Parser {
                                         index: Some(index),
                                         node: Box::new(node),
                                     });
+                                }
+                            }
+                        }
+                        Some(glyph) if is_flag_symbol(glyph) => {
+                            let mut new_flags = self.flags;
+                            let mut negate = false;
+                            loop {
+                                let symbol = self.peek().ok_or(())?;
+                                if symbol == b'-' as u32 {
+                                    if negate {
+                                        return Err(());
+                                    }
+                                    negate = true;
+                                    self.pos += 1;
+                                } else if symbol == b'i' as u32 {
+                                    new_flags.insensitive = !negate;
+                                    self.pos += 1;
+                                } else if symbol == b'm' as u32 {
+                                    new_flags.multiline = !negate;
+                                    self.pos += 1;
+                                } else if symbol == b's' as u32 {
+                                    new_flags.dotall = !negate;
+                                    self.pos += 1;
+                                } else if symbol == b'x' as u32 {
+                                    new_flags.comments = !negate;
+                                    self.pos += 1;
+                                } else if symbol == b':' as u32 || symbol == b')' as u32 {
+                                    self.pos += 1;
+                                    if symbol == b')' as u32 {
+                                        self.flags = new_flags;
+                                        return Ok(Node::Empty);
+                                    }
+                                    let saved = self.flags;
+                                    self.flags = new_flags;
+                                    let node = self.parse_alt()?;
+                                    self.flags = saved;
+                                    if self.next() != Some(b')' as u32) {
+                                        return Err(());
+                                    }
+                                    return Ok(Node::Group {
+                                        index: None,
+                                        node: Box::new(node),
+                                    });
+                                } else {
+                                    return Err(());
                                 }
                             }
                         }
@@ -387,7 +532,9 @@ impl Parser {
                         return Err(());
                     }
                     let index = self.groups;
+                    let saved = self.flags;
                     let node = self.parse_alt()?;
+                    self.flags = saved;
                     if self.next() != Some(b')' as u32) {
                         return Err(());
                     }
@@ -398,16 +545,25 @@ impl Parser {
                 }
             }
             b'[' if cp == b'[' as u32 => self.parse_class(),
-            b'.' if cp == b'.' as u32 => Ok(Node::Any),
-            b'^' if cp == b'^' as u32 => Ok(Node::Start),
-            b'$' if cp == b'$' as u32 => Ok(Node::End),
+            b'.' if cp == b'.' as u32 => Ok(Node::Any {
+                dotall: self.flags.dotall,
+            }),
+            b'^' if cp == b'^' as u32 => Ok(Node::Start {
+                multiline: self.flags.multiline,
+            }),
+            b'$' if cp == b'$' as u32 => Ok(Node::End {
+                multiline: self.flags.multiline,
+            }),
             b'\\' if cp == b'\\' as u32 => self.parse_atom_escape(),
             b'*' if cp == b'*' as u32 => Err(()),
             b'+' if cp == b'+' as u32 => Err(()),
             b'?' if cp == b'?' as u32 => Err(()),
             b'{' if cp == b'{' as u32 => Err(()),
             b')' if cp == b')' as u32 => Err(()),
-            _ => Ok(Node::Literal(cp)),
+            _ => Ok(Node::Literal {
+                cp,
+                insensitive: self.flags.insensitive,
+            }),
         }
     }
 
@@ -441,34 +597,43 @@ impl Parser {
 
     fn parse_atom_escape(&mut self) -> Result<Node, ()> {
         let cp = self.next().ok_or(())?;
+        let insensitive = self.flags.insensitive;
         match cp {
             0x64 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Digit(false)],
+                insensitive,
             }),
             0x44 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Digit(true)],
+                insensitive,
             }),
             0x77 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Word(false)],
+                insensitive,
             }),
             0x57 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Word(true)],
+                insensitive,
             }),
             0x73 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Space(false)],
+                insensitive,
             }),
             0x53 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Space(true)],
+                insensitive,
             }),
             0x62 => Ok(Node::Boundary(true)),
             0x42 => Ok(Node::Boundary(false)),
-            0x41 | 0x7a | 0x5a => Ok(Node::End),
+            0x41 => Ok(Node::BeginInput),
+            0x7a => Ok(Node::EndInput),
+            0x5a => Ok(Node::EndInputFinalTerminator),
             0x31..=0x39 => {
                 let mut group = (cp - b'0' as u32) as usize;
                 while let Some(next) = self.peek() {
@@ -483,7 +648,7 @@ impl Parser {
                     }
                     self.pos += 1;
                 }
-                Ok(Node::Backref { group })
+                Ok(Node::Backref { group, insensitive })
             }
             0x6b => {
                 if self.next() != Some(b'<' as u32) {
@@ -506,9 +671,12 @@ impl Parser {
                     .find(|(existing, _)| *existing == name)
                     .map(|(_, index)| *index)
                     .ok_or(())?;
-                Ok(Node::Backref { group })
+                Ok(Node::Backref { group, insensitive })
             }
-            _ => Ok(Node::Literal(self.escape_cp(cp)?)),
+            _ => Ok(Node::Literal {
+                cp: self.escape_cp(cp)?,
+                insensitive,
+            }),
         }
     }
 
@@ -540,6 +708,7 @@ impl Parser {
         let mut items = Vec::new();
         let mut first = true;
         loop {
+            self.skip_ignorable();
             let cp = self.peek().ok_or(())?;
             if cp == b']' as u32 && !first {
                 self.pos += 1;
@@ -549,11 +718,36 @@ impl Parser {
             match self.parse_class_atom()? {
                 ClassAtom::Item(item) => items.push(item),
                 ClassAtom::Cp(start) => {
-                    let next_is_range_end = self.peek() == Some(b'-' as u32)
-                        && self.cps.get(self.pos + 1).copied().map_or(false, |end| end != b']' as u32)
-                        && self.cps.get(self.pos + 1).is_some();
-                    if next_is_range_end {
+                    self.skip_ignorable();
+                    let is_range = if self.peek() == Some(b'-' as u32) {
+                        let mut probe = self.pos + 1;
+                        if self.flags.comments {
+                            loop {
+                                match self.cps.get(probe).copied() {
+                                    Some(chunk) if is_space(chunk) => probe += 1,
+                                    Some(chunk) if chunk == b'#' as u32 => {
+                                        probe += 1;
+                                        while let Some(unit) = self.cps.get(probe).copied() {
+                                            probe += 1;
+                                            if is_line_terminator(unit) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        self.cps
+                            .get(probe)
+                            .copied()
+                            .map_or(false, |end| end != b']' as u32)
+                    } else {
+                        false
+                    };
+                    if is_range {
                         self.pos += 1;
+                        self.skip_ignorable();
                         let end = match self.parse_class_atom()? {
                             ClassAtom::Cp(end) => end,
                             ClassAtom::Item(_) => return Err(()),
@@ -572,21 +766,26 @@ impl Parser {
                 }
             }
         }
-        Ok(Node::Class { negated, items })
+        Ok(Node::Class {
+            negated,
+            items,
+            insensitive: self.flags.insensitive,
+        })
     }
 }
 
-fn class_item_matches(item: &ClassItem, cp: u32) -> bool {
-    match *item {
-        ClassItem::Range(start, end) => cp >= start && cp <= end,
-        ClassItem::Digit(negate) => is_digit(cp) != negate,
-        ClassItem::Word(negate) => is_word(cp) != negate,
-        ClassItem::Space(negate) => is_space(cp) != negate,
-    }
-}
-
-fn class_matches(items: &[ClassItem], negated: bool, cp: u32) -> bool {
-    let found = items.iter().any(|item| class_item_matches(item, cp));
+fn class_matches(items: &[ClassItem], negated: bool, cp: u32, insensitive: bool) -> bool {
+    let matches_candidate = |candidate: u32| {
+        items.iter().any(|item| match *item {
+            ClassItem::Range(start, end) => candidate >= start && candidate <= end,
+            ClassItem::Digit(negate) => is_digit(cp) != negate,
+            ClassItem::Word(negate) => is_word(cp) != negate,
+            ClassItem::Space(negate) => is_space(cp) != negate,
+        })
+    };
+    let found = matches_candidate(cp)
+        || (insensitive
+            && (matches_candidate(ascii_lower(cp)) || matches_candidate(ascii_upper(cp))));
     found != negated
 }
 
@@ -611,6 +810,31 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    fn line_start(&self, pos: usize) -> bool {
+        if pos == 0 {
+            return true;
+        }
+        let prev = self.input[pos - 1] as u32;
+        if prev == b'\r' as u32
+            && pos < self.input.len()
+            && self.input[pos] == b'\n' as u16
+        {
+            return false;
+        }
+        is_line_terminator(prev)
+    }
+
+    fn line_end(&self, pos: usize) -> bool {
+        if pos >= self.input.len() {
+            return true;
+        }
+        let cp = self.input[pos] as u32;
+        if cp == b'\n' as u32 && pos > 0 && self.input[pos - 1] == b'\r' as u16 {
+            return false;
+        }
+        is_line_terminator(cp)
+    }
+
     fn at_end(&self, pos: usize) -> bool {
         let len = self.input.len();
         if pos == len {
@@ -633,28 +857,65 @@ impl<'a> Matcher<'a> {
         self.step()?;
         match node {
             Node::Empty => Ok(vec![state]),
-            Node::Literal(expected) => match next_cp(self.input, state.pos) {
-                Some((cp, length)) if cp == *expected => Ok(vec![State {
+            Node::Literal { cp: expected, insensitive } => match next_cp(self.input, state.pos) {
+                Some((cp, length))
+                    if cp == *expected
+                        || (*insensitive
+                            && ascii_lower(cp) == ascii_lower(*expected)) =>
+                {
+                    Ok(vec![State {
+                        pos: state.pos + length,
+                        caps: state.caps,
+                    }])
+                }
+                _ => Ok(Vec::new()),
+            },
+            Node::Any { dotall } => match next_cp(self.input, state.pos) {
+                Some((cp, length)) if *dotall || !is_line_terminator(cp) => Ok(vec![State {
                     pos: state.pos + length,
                     caps: state.caps,
                 }]),
                 _ => Ok(Vec::new()),
             },
-            Node::Any => match next_cp(self.input, state.pos) {
-                Some((cp, length)) if !is_line_terminator(cp) => Ok(vec![State {
-                    pos: state.pos + length,
-                    caps: state.caps,
-                }]),
-                _ => Ok(Vec::new()),
-            },
-            Node::Start => {
+            Node::Start { multiline } => {
+                let matched = if *multiline {
+                    self.line_start(state.pos)
+                } else {
+                    state.pos == 0
+                };
+                if matched {
+                    Ok(vec![state])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Node::End { multiline } => {
+                let matched = if *multiline {
+                    self.line_end(state.pos)
+                } else {
+                    self.at_end(state.pos)
+                };
+                if matched {
+                    Ok(vec![state])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Node::BeginInput => {
                 if state.pos == 0 {
                     Ok(vec![state])
                 } else {
                     Ok(Vec::new())
                 }
             }
-            Node::End => {
+            Node::EndInput => {
+                if state.pos == self.input.len() {
+                    Ok(vec![state])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Node::EndInputFinalTerminator => {
                 if self.at_end(state.pos) {
                     Ok(vec![state])
                 } else {
@@ -673,11 +934,19 @@ impl<'a> Matcher<'a> {
                     Ok(Vec::new())
                 }
             }
-            Node::Class { negated, items } => match next_cp(self.input, state.pos) {
-                Some((cp, length)) if class_matches(items, *negated, cp) => Ok(vec![State {
-                    pos: state.pos + length,
-                    caps: state.caps,
-                }]),
+            Node::Class {
+                negated,
+                items,
+                insensitive,
+            } => match next_cp(self.input, state.pos) {
+                Some((cp, length))
+                    if class_matches(items, *negated, cp, *insensitive) =>
+                {
+                    Ok(vec![State {
+                        pos: state.pos + length,
+                        caps: state.caps,
+                    }])
+                }
                 _ => Ok(Vec::new()),
             },
             Node::Group { index, node: inner } => {
@@ -767,15 +1036,27 @@ impl<'a> Matcher<'a> {
                     }
                 }
             }
-            Node::Backref { group } => {
+            Node::Backref { group, insensitive } => {
                 let range = state.caps.get(*group - 1).copied().flatten();
                 match range {
                     Some((start, end)) if start <= end && end <= self.input.len() => {
                         let expected = &self.input[start..end];
                         let pos = state.pos;
-                        if pos + expected.len() <= self.input.len()
-                            && &self.input[pos..pos + expected.len()] == expected
-                        {
+                        let same = if pos + expected.len() <= self.input.len() {
+                            let candidate = &self.input[pos..pos + expected.len()];
+                            if *insensitive {
+                                candidate.iter().zip(expected.iter()).all(|(a, b)| {
+                                    let left = *a as u32;
+                                    let right = *b as u32;
+                                    left == right || ascii_lower(left) == ascii_lower(right)
+                                })
+                            } else {
+                                candidate == expected
+                            }
+                        } else {
+                            false
+                        };
+                        if same {
                             let mut next = state;
                             next.pos = pos + expected.len();
                             Ok(vec![next])
@@ -858,8 +1139,14 @@ impl<'a> Matcher<'a> {
 
 fn fixed_width(node: &Node) -> Result<usize, ()> {
     match node {
-        Node::Empty | Node::Start | Node::End | Node::Boundary(_) => Ok(0),
-        Node::Literal(cp) => Ok(if *cp > 0xFFFF { 2 } else { 1 }),
+        Node::Empty
+        | Node::Start { .. }
+        | Node::End { .. }
+        | Node::BeginInput
+        | Node::EndInput
+        | Node::EndInputFinalTerminator
+        | Node::Boundary(_) => Ok(0),
+        Node::Literal { cp, .. } => Ok(if *cp > 0xFFFF { 2 } else { 1 }),
         Node::Class { items, .. } => {
             if items.iter().all(|item| match *item {
                 ClassItem::Range(_, end) => end <= 0xFFFF,
@@ -902,13 +1189,13 @@ fn fixed_width(node: &Node) -> Result<usize, ()> {
             }
             fixed_width(inner)?.checked_mul(*min).ok_or(())
         }
-        Node::Any | Node::Backref { .. } => Err(()),
+        Node::Any { .. } | Node::Backref { .. } => Err(()),
     }
 }
 
 fn validate_refs(node: &Node, groups: usize) -> Result<(), ()> {
     match node {
-        Node::Backref { group } => {
+        Node::Backref { group, .. } => {
             if *group == 0 || *group > groups {
                 Err(())
             } else {
@@ -937,6 +1224,7 @@ pub fn compile(pattern: &[u16]) -> Result<Regex, ()> {
         pos: 0,
         groups: 0,
         names: Vec::new(),
+        flags: Flags::NONE,
     };
     let root = parser.parse_alt()?;
     if parser.pos != parser.cps.len() {

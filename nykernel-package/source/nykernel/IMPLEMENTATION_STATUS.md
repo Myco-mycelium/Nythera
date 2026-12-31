@@ -10999,8 +10999,9 @@ and word boundaries `\b \B`. Lookahead, lookbehind, backreferences and named
 groups are described in the next regex section. Replacements support `$n`
 group references, `${name}` named group references and backslash escapes.
 Split follows Java's trailing-empty removal and limit rules. Unsupported
-constructs (flags, unknown escapes, malformed groups or ranges, variable-width
-lookbehind) and invalid group references throw a catchable
+constructs (the `(?u)` and `(?d)` flags, unknown escapes, malformed groups or
+ranges, variable-width lookbehind) and invalid group references throw a
+catchable
 `IllegalArgumentException`. A null string or pattern throws
 `NullPointerException`. Matching uses Unicode code points decoded from UTF-16
 and Java's default pattern flags.
@@ -11106,3 +11107,22 @@ cases now check variable-width lookbehind and an undefined group reference.
 51 cases on every boot: 27 full-match checks for lookahead, lookbehind,
 numbered and named backreferences, 15 replacement checks including capture
 groups inside lookaround and `${name}` references, and 9 catchable refusals.
+
+### Regex flags and anchors (2026-12-30)
+
+`String.matches`, `String.replaceAll`, `String.replaceFirst` and `String.split`
+now support the inline regex flags `(?i)` case-insensitive (ASCII letters only,
+as Java without `UNICODE_CASE`), `(?m)` multiline `^`/`$`, `(?s)` dot-all and
+`(?x)` comments mode, scoped forms such as `(?i:...)`, and negation such as
+`(?-i)`. Flags apply to the rest of the enclosing group, do not leak out of a
+group, and apply to literals, character-class ranges and backreferences. The
+`(?u)` and `(?d)` flags, unknown flags and malformed flag groups throw a
+catchable `IllegalArgumentException`. The anchors `\A` (start of input),
+`\z` (end of input) and `\Z` (end of input or before the final line
+terminator) now follow Java rules; they no longer all act as end of input.
+
+`userprog/classes_regex3.dex` (built by `tools/make_regex3_fixture.py`) proves
+50 cases on every boot: 31 full-match checks for flags, scoping and flag
+interaction with lookaround, classes, named groups and backreferences, 13
+replacement checks including multiline anchors and `\A` `\z` `\Z`, and 6
+catchable refusals.
