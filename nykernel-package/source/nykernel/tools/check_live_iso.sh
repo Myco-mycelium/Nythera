@@ -43,6 +43,10 @@
 #                 back, then deletes notes.txt and proves the panel is
 #                 restored. A second tablet boot proves the home Recent Files
 #                 panel changes when a file is saved and returns after delete.
+#                 The default desktop boot also screenshots the settled home
+#                 before the welcome popup, the welcome card during its hold,
+#                 and the home after the popup closes: the popup rect must
+#                 change during the popup and match the home again after it.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -1242,7 +1246,146 @@ power_key_check() {
     ok "the $name check: sendkey $keys reached the live shell, the shell named the request, and QEMU exited"
 }
 
+# Compare the welcome popup's rect across three screenshots: the settled
+# home before the popup, the card during the popup, and the home after it.
+welcome_popup_python() {
+    python3 - "$@" <<'PY'
+import sys
+
+base_path, during_path, after_path = sys.argv[1:4]
+x, y, rw, rh = (int(v) for v in sys.argv[4:8])
+
+
+def read_ppm(path):
+    with open(path, 'rb') as f:
+        data = f.read()
+    fields = []
+    i = 0
+    while len(fields) < 4:
+        while i < len(data) and data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b'#':
+            while i < len(data) and data[i] != 0x0A:
+                i += 1
+            continue
+        start = i
+        while i < len(data) and not data[i:i + 1].isspace():
+            i += 1
+        fields.append(data[start:i])
+    i += 1
+    if fields[0] != b'P6' or int(fields[3]) != 255:
+        raise SystemExit('%s is not an 8-bit P6 PPM' % path)
+    w, h = int(fields[1]), int(fields[2])
+    return w, h, data[i:]
+
+
+base = read_ppm(base_path)
+during = read_ppm(during_path)
+after = read_ppm(after_path)
+w, h, pa = base
+for name, shot in (('during', during), ('after', after)):
+    if (shot[0], shot[1]) != (w, h):
+        raise SystemExit('%s screenshot size differs: %dx%d vs %dx%d' % (name, shot[0], shot[1], w, h))
+if x < 0 or y < 0 or x + rw > w or y + rh > h:
+    raise SystemExit('popup rect %d,%d,%d,%d is outside %dx%d' % (x, y, rw, rh, w, h))
+
+def rect_diff(pb):
+    count = 0
+    for yy in range(y, y + rh):
+        row = yy * w * 3
+        for xx in range(x, x + rw):
+            off = row + xx * 3
+            if pa[off:off + 3] != pb[off:off + 3]:
+                count += 1
+    return count
+
+during_diff = rect_diff(during[2])
+after_diff = rect_diff(after[2])
+errors = []
+if during_diff <= 20:
+    errors.append('the card changed no pixels in the popup rect during the popup (%d px)' % during_diff)
+if after_diff != 0:
+    errors.append('%d pixel(s) differ from the home screen in the popup rect after the popup closed' % after_diff)
+if errors:
+    print('; '.join(errors))
+    sys.exit(1)
+print('card %d px changed during the popup; after close 0 px differ' % during_diff)
+PY
+}
+
+# The welcome popup is part of the --boot gate: the home card must show on the
+# settled desktop home screen, then leave the pixels it covered exactly as the
+# home screen drew them. The kernel names the popup's whole rect (card plus
+# slide travel) on serial; the check screenshots the settled home before the
+# popup, the card during its hold, and the home after the popup closes.
+welcome_popup_check() {
+    local log="target/live-iso-popup.log"
+    local qlog="target/live-iso-popup.qemu.log"
+    local base="target/live-iso-popup-baseline.ppm"
+    local during="target/live-iso-popup-during.ppm"
+    local after="target/live-iso-popup-after.ppm"
+    rm -f "$base" "$during" "$after"
+
+    if ! qemu_monitor_start "$log" "$qlog" -vga std; then
+        bad "the popup check could not open the QEMU monitor (see $qlog)"
+        return 1
+    fi
+    if ! qemu_wait_log "screen: settled -- desktop with identity nyrqis" 600; then
+        qemu_monitor_stop
+        bad "the popup check did not reach the settled home screen (see $log)"
+        return 1
+    fi
+    if ! monitor_screendump "$base"; then
+        qemu_monitor_stop
+        bad "the popup check could not take the baseline screenshot (see $qlog)"
+        return 1
+    fi
+    if ! qemu_wait_log "shell: welcome popup -- rect " 300; then
+        qemu_monitor_stop
+        bad "the popup check saw no welcome popup line (see $log)"
+        return 1
+    fi
+    local geom x y w h
+    geom="$(tr -d '\r' < "$log" | sed -n 's/^  shell: welcome popup -- rect \([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\),\([0-9][0-9]*\),.*$/\1 \2 \3 \4/p' | tail -1)"
+    if [[ -z "$geom" ]]; then
+        qemu_monitor_stop
+        bad "the popup check found no popup rect in the welcome popup line (see $log)"
+        return 1
+    fi
+    read -r x y w h <<< "$geom"
+    # The card holds fully drawn from 0.3 s to 2.3 s into the animation; a
+    # screenshot at 0.9 s lands inside that hold on a normal host.
+    sleep 0.9
+    if ! monitor_screendump "$during"; then
+        qemu_monitor_stop
+        bad "the popup check could not take the during-popup screenshot (see $qlog)"
+        return 1
+    fi
+    if ! qemu_wait_log "shell: live session" 300; then
+        qemu_monitor_stop
+        bad "the popup check did not reach the live session line (see $log)"
+        return 1
+    fi
+    sleep 0.3
+    if ! monitor_screendump "$after"; then
+        qemu_monitor_stop
+        bad "the popup check could not take the after-popup screenshot (see $qlog)"
+        return 1
+    fi
+    qemu_monitor_stop
+
+    local verdict
+    if verdict="$(welcome_popup_python "$base" "$during" "$after" "$x" "$y" "$w" "$h" 2>&1)"; then
+        ok "the welcome popup check: the card changed pixels during the popup and the home screen returned after it closed ($verdict)"
+    else
+        bad "the welcome popup check failed: $verdict (screenshots in target/live-iso-popup-*.ppm, log $log)"
+    fi
+}
+
 if [[ "$BOOT" == "1" ]]; then
+    echo
+    echo "==> welcome popup (default desktop entry, card shown then home restored)"
+    command -v qemu-system-x86_64 >/dev/null 2>&1 && welcome_popup_check
     echo
     echo "==> pointer (tablet entry with a USB mouse, no ghost arrow after clock repaints)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 && pointer_ghost_check

@@ -208,6 +208,16 @@ fn welcome_popup_animate(fb: &mut Framebuffer, posture: crate::shell::Posture) {
         return;
     }
     let (x, y, w, h) = crate::shell::welcome_rect(fb.width as i32, fb.height as i32, posture);
+    // Name the popup's whole rect (card plus slide travel) before the first
+    // frame, so the gate can screenshot the card and the pixels it restores.
+    crate::serial_println!(
+        "  shell: welcome popup -- rect {},{},{},{}, slides {}px, fades in 300 ms, holds 2000 ms, fades out 300 ms",
+        x,
+        y,
+        w,
+        h,
+        crate::shell::WELCOME_RISE
+    );
     let (cx, cy, cw, ch) = (x as u32, y as u32, w as u32, h as u32);
     let was = crate::cursor::suspend_arrow(fb);
     let mut saved: Vec<u32> = Vec::new();
