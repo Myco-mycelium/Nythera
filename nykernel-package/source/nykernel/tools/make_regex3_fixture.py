@@ -15,7 +15,7 @@ import make_dex_fixture as dexfix
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "userprog" / "classes_regex3.dex"
 
-EXPECTED_SHA256 = "7709615b409780553568f7ee223dc1e132a9231122696788e0299299eabf5f43"
+EXPECTED_SHA256 = "f8a27e8eb1715840392964ef9017cb804704014cacc497f2c380a7b76db0842e"
 EXPECTED_SIZE = 6100
 
 OBJECT = b"Ljava/lang/Object;"
@@ -88,7 +88,7 @@ REPLACE_CASES = [
 ]
 SPLIT_CASES = []
 CATCH_CASES = [
-    (b"flagUnicodeCase", IAE, b"a", b"(?u)a", b"x", True),
+    (b"flagUnicodeClass", IAE, b"a", b"(?U)a", b"x", True),
     (b"flagUnixLines", IAE, b"a", b"(?d)a", b"x", True),
     (b"flagUnknown", IAE, b"a", b"(?q)a", b"x", True),
     (b"flagMissingTerminator", IAE, b"a", b"(?i", b"x", True),

@@ -20,7 +20,7 @@ Proves the next real `java.lang.String` methods:
         joinEmpty()I           String.join("-", {}).equals("") == 1
         joinEmptyElem()I       String.join("-", {"a","","b"}).equals("a--b") == 1
         joinNullDelim()I       String.join(null, {}) catches NullPointerException
-        joinNullElem()I        String.join("-", {"a",null,"b"}) catches NullPointerException
+        joinNullElem()I        String.join("-", {"a",null,"b"}).equals("a-null-b") == 1
 
 All tables are sorted the way the format requires; checksum and signature
 are written the same way as the other fixtures. Re-running must reproduce the
@@ -37,8 +37,8 @@ import make_dex_fixture as dexfix
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "userprog" / "classes_strjoin.dex"
 
-EXPECTED_SHA256 = "fdf12cf213d64bd275d4e23f817299f797f52c26f233fab5cc8141e48403a12a"
-EXPECTED_SIZE = 2612
+EXPECTED_SHA256 = "a27125298273d9f0074626c737fec6b7e0786bc16de77660697232d9ff45d3d6"
+EXPECTED_SIZE = 2620
 
 OBJECT = b"Ljava/lang/Object;"
 STRING = b"Ljava/lang/String;"
@@ -68,6 +68,7 @@ B = b"b"
 C = b"c"
 JOIN_BASIC_RESULT = b"a-b-c"
 JOIN_EMPTY_ELEM_RESULT = b"a--b"
+JOIN_NULL_ELEM_RESULT = b"a-null-b"
 EMPTY = b""
 
 
@@ -256,6 +257,7 @@ def build_dex() -> bytes:
         C,
         JOIN_BASIC_RESULT,
         JOIN_EMPTY_ELEM_RESULT,
+        JOIN_NULL_ELEM_RESULT,
         EMPTY,
         b"V",
         b"I",
@@ -448,17 +450,15 @@ def build_dex() -> bytes:
         return units_catch(build, NPE, 2, 2)
 
     def join_null_elem():
-        def build():
-            units = const_string(0, S[DASH])
-            units += const_string(1, S[A])
-            units += c4(2, 0)
-            units += const_string(3, S[B])
-            units += filled_new_array([1, 2, 3], T[CHAR_SEQUENCE_ARRAY])
-            units += move_result_object(4)
-            units += invoke(0x71, [0, 4], M[S_JOIN])
-            return units
-
-        return units_catch(build, NPE, 5, 2)
+        units = const_string(0, S[DASH])
+        units += const_string(1, S[A])
+        units += c4(2, 0)
+        units += const_string(3, S[B])
+        units += filled_new_array([1, 2, 3], T[CHAR_SEQUENCE_ARRAY])
+        units += move_result_object(4)
+        units += invoke(0x71, [0, 4], M[S_JOIN])
+        units += move_result_object(5)
+        return finish_equals(units, 5, JOIN_NULL_ELEM_RESULT)
 
     builders = {
         (FLOW, b"<init>"): init_method,

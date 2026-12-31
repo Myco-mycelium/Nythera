@@ -7,12 +7,14 @@
 //! named groups `(?<name>...)`, non-capturing groups `(?:...)`, positive and
 //! negative lookahead `(?=...)` `(?!...)`, fixed-width positive and negative
 //! lookbehind `(?<=...)` `(?<!...)`, numbered backreferences `\1`..`\9`,
-//! named backreferences `\k<name>`, flags `(?i)` `(?m)` `(?s)` `(?x)` and
-//! their scoped `(?i:...)` / negated `(?-i)` forms, the anchors `\A \z \Z`,
-//! alternation, greedy and lazy quantifiers `* + ? {m} {m,} {m,n}`, and word
-//! boundaries `\b \B`. Case-insensitive matching folds ASCII letters only,
-//! matching Java's default without `UNICODE_CASE`.
-//! Unsupported constructs (the `(?u)` and `(?d)` flags, variable-width
+//! named backreferences `\k<name>`, flags `(?i)` `(?m)` `(?s)` `(?x)` `(?u)`
+//! and their scoped `(?i:...)` / negated `(?-i)` forms, the anchors
+//! `\A \z \Z`, alternation, greedy and lazy quantifiers
+//! `* + ? {m} {m,} {m,n}`, and word boundaries `\b \B`. Case-insensitive
+//! matching folds ASCII letters only unless `(?u)` (`UNICODE_CASE`) is on, in
+//! which case it uses Unicode simple case folding (one code point to one code
+//! point, as Java's Pattern does).
+//! Unsupported constructs (the `(?U)` and `(?d)` flags, variable-width
 //! lookbehind, unknown names) return `Err(())`, so the caller raises a
 //! catchable `IllegalArgumentException` instead of guessing.
 //!
@@ -35,6 +37,7 @@ struct Flags {
     multiline: bool,
     dotall: bool,
     comments: bool,
+    unicode_case: bool,
 }
 
 impl Flags {
@@ -43,6 +46,7 @@ impl Flags {
         multiline: false,
         dotall: false,
         comments: false,
+        unicode_case: false,
     };
 }
 
@@ -60,6 +64,7 @@ enum Node {
     Literal {
         cp: u32,
         insensitive: bool,
+        unicode_case: bool,
     },
     Any {
         dotall: bool,
@@ -78,6 +83,7 @@ enum Node {
         negated: bool,
         items: Vec<ClassItem>,
         insensitive: bool,
+        unicode_case: bool,
     },
     Group {
         index: Option<usize>,
@@ -100,6 +106,7 @@ enum Node {
     Backref {
         group: usize,
         insensitive: bool,
+        unicode_case: bool,
     },
 }
 
@@ -196,6 +203,38 @@ fn ascii_upper(cp: u32) -> u32 {
         cp - 32
     } else {
         cp
+    }
+}
+
+fn simple_upper(cp: u32) -> u32 {
+    match crate::experimental::case_map::upper(cp) {
+        Some(mapped) if mapped.len == 1 => mapped.units[0],
+        _ => cp,
+    }
+}
+
+fn simple_lower(cp: u32) -> u32 {
+    match crate::experimental::case_map::lower(cp) {
+        Some(mapped) if mapped.len == 1 => mapped.units[0],
+        _ => cp,
+    }
+}
+
+fn case_fold(cp: u32) -> u32 {
+    simple_lower(simple_upper(cp))
+}
+
+fn literal_matches(expected: u32, cp: u32, insensitive: bool, unicode_case: bool) -> bool {
+    if cp == expected {
+        return true;
+    }
+    if !insensitive {
+        return false;
+    }
+    if unicode_case {
+        case_fold(cp) == case_fold(expected)
+    } else {
+        ascii_lower(cp) == ascii_lower(expected)
     }
 }
 
@@ -502,6 +541,9 @@ impl Parser {
                                 } else if symbol == b'x' as u32 {
                                     new_flags.comments = !negate;
                                     self.pos += 1;
+                                } else if symbol == b'u' as u32 {
+                                    new_flags.unicode_case = !negate;
+                                    self.pos += 1;
                                 } else if symbol == b':' as u32 || symbol == b')' as u32 {
                                     self.pos += 1;
                                     if symbol == b')' as u32 {
@@ -563,6 +605,7 @@ impl Parser {
             _ => Ok(Node::Literal {
                 cp,
                 insensitive: self.flags.insensitive,
+                unicode_case: self.flags.unicode_case,
             }),
         }
     }
@@ -598,36 +641,43 @@ impl Parser {
     fn parse_atom_escape(&mut self) -> Result<Node, ()> {
         let cp = self.next().ok_or(())?;
         let insensitive = self.flags.insensitive;
+        let unicode_case = self.flags.unicode_case;
         match cp {
             0x64 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Digit(false)],
                 insensitive,
+                unicode_case,
             }),
             0x44 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Digit(true)],
                 insensitive,
+                unicode_case,
             }),
             0x77 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Word(false)],
                 insensitive,
+                unicode_case,
             }),
             0x57 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Word(true)],
                 insensitive,
+                unicode_case,
             }),
             0x73 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Space(false)],
                 insensitive,
+                unicode_case,
             }),
             0x53 => Ok(Node::Class {
                 negated: false,
                 items: vec![ClassItem::Space(true)],
                 insensitive,
+                unicode_case,
             }),
             0x62 => Ok(Node::Boundary(true)),
             0x42 => Ok(Node::Boundary(false)),
@@ -648,7 +698,7 @@ impl Parser {
                     }
                     self.pos += 1;
                 }
-                Ok(Node::Backref { group, insensitive })
+                Ok(Node::Backref { group, insensitive, unicode_case })
             }
             0x6b => {
                 if self.next() != Some(b'<' as u32) {
@@ -671,11 +721,12 @@ impl Parser {
                     .find(|(existing, _)| *existing == name)
                     .map(|(_, index)| *index)
                     .ok_or(())?;
-                Ok(Node::Backref { group, insensitive })
+                Ok(Node::Backref { group, insensitive, unicode_case })
             }
             _ => Ok(Node::Literal {
                 cp: self.escape_cp(cp)?,
                 insensitive,
+                unicode_case,
             }),
         }
     }
@@ -770,11 +821,18 @@ impl Parser {
             negated,
             items,
             insensitive: self.flags.insensitive,
+            unicode_case: self.flags.unicode_case,
         })
     }
 }
 
-fn class_matches(items: &[ClassItem], negated: bool, cp: u32, insensitive: bool) -> bool {
+fn class_matches(
+    items: &[ClassItem],
+    negated: bool,
+    cp: u32,
+    insensitive: bool,
+    unicode_case: bool,
+) -> bool {
     let matches_candidate = |candidate: u32| {
         items.iter().any(|item| match *item {
             ClassItem::Range(start, end) => candidate >= start && candidate <= end,
@@ -783,9 +841,17 @@ fn class_matches(items: &[ClassItem], negated: bool, cp: u32, insensitive: bool)
             ClassItem::Space(negate) => is_space(cp) != negate,
         })
     };
-    let found = matches_candidate(cp)
-        || (insensitive
-            && (matches_candidate(ascii_lower(cp)) || matches_candidate(ascii_upper(cp))));
+    let mut found = matches_candidate(cp);
+    if !found && insensitive {
+        if unicode_case {
+            found = matches_candidate(case_fold(cp))
+                || matches_candidate(simple_upper(cp))
+                || matches_candidate(simple_lower(cp));
+        } else {
+            found = matches_candidate(ascii_lower(cp))
+                || matches_candidate(ascii_upper(cp));
+        }
+    }
     found != negated
 }
 
@@ -857,11 +923,13 @@ impl<'a> Matcher<'a> {
         self.step()?;
         match node {
             Node::Empty => Ok(vec![state]),
-            Node::Literal { cp: expected, insensitive } => match next_cp(self.input, state.pos) {
+            Node::Literal {
+                cp: expected,
+                insensitive,
+                unicode_case,
+            } => match next_cp(self.input, state.pos) {
                 Some((cp, length))
-                    if cp == *expected
-                        || (*insensitive
-                            && ascii_lower(cp) == ascii_lower(*expected)) =>
+                    if literal_matches(*expected, cp, *insensitive, *unicode_case) =>
                 {
                     Ok(vec![State {
                         pos: state.pos + length,
@@ -938,9 +1006,16 @@ impl<'a> Matcher<'a> {
                 negated,
                 items,
                 insensitive,
+                unicode_case,
             } => match next_cp(self.input, state.pos) {
                 Some((cp, length))
-                    if class_matches(items, *negated, cp, *insensitive) =>
+                    if class_matches(
+                        items,
+                        *negated,
+                        cp,
+                        *insensitive,
+                        *unicode_case,
+                    ) =>
                 {
                     Ok(vec![State {
                         pos: state.pos + length,
@@ -1036,7 +1111,11 @@ impl<'a> Matcher<'a> {
                     }
                 }
             }
-            Node::Backref { group, insensitive } => {
+            Node::Backref {
+                group,
+                insensitive,
+                unicode_case,
+            } => {
                 let range = state.caps.get(*group - 1).copied().flatten();
                 match range {
                     Some((start, end)) if start <= end && end <= self.input.len() => {
@@ -1044,7 +1123,14 @@ impl<'a> Matcher<'a> {
                         let pos = state.pos;
                         let same = if pos + expected.len() <= self.input.len() {
                             let candidate = &self.input[pos..pos + expected.len()];
-                            if *insensitive {
+                            if *insensitive && *unicode_case {
+                                let left = decode_units(candidate);
+                                let right = decode_units(expected);
+                                left.len() == right.len()
+                                    && left.iter().zip(right.iter()).all(|(a, b)| {
+                                        literal_matches(*b, *a, true, true)
+                                    })
+                            } else if *insensitive {
                                 candidate.iter().zip(expected.iter()).all(|(a, b)| {
                                     let left = *a as u32;
                                     let right = *b as u32;

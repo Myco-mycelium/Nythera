@@ -145,6 +145,10 @@ pub enum DalvikError {
     IllegalCharsetName,
     /// A string operation would allocate more than the runtime limit.
     OutOfMemory,
+    /// A known method on a synthetic collection handle has no implementation.
+    UnsupportedOperation,
+    /// An iterator has no further element.
+    NoSuchElement,
 }
 
 #[derive(Debug)]
@@ -179,6 +183,10 @@ struct Object {
     /// Set for a synthetic runtime-exception handle whose descriptor has no
     /// class definition in this DEX file.
     exception_descriptor: Option<&'static [u8]>,
+    /// Items held by a synthetic Stream, List or Iterator handle.
+    items: Option<Vec<u64>>,
+    /// Cursor of a synthetic Iterator handle.
+    cursor: usize,
     /// Nesting depth of the object's intrinsic monitor; zero means unlocked.
     monitor_depth: u32,
 }
@@ -320,6 +328,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -341,6 +351,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -362,6 +374,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -383,6 +397,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -404,6 +420,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -425,6 +443,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -446,6 +466,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -471,6 +493,8 @@ impl<'a> Vm<'a> {
             array_type: Some(array_type),
             class_object: None,
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -492,6 +516,8 @@ impl<'a> Vm<'a> {
             array_type: None,
             class_object: Some(type_index),
             exception_descriptor: None,
+            items: None,
+            cursor: 0,
             monitor_depth: 0,
         });
         self.heap.len() as u64
@@ -1413,7 +1439,9 @@ impl<'a> Vm<'a> {
                     array_type: None,
                     class_object: None,
                     exception_descriptor: Some(descriptor),
-                    monitor_depth: 0,
+                    items: None,
+            cursor: 0,
+            monitor_depth: 0,
                 });
                 Some(self.heap.len() as u64)
             }
@@ -1807,6 +1835,7 @@ impl<'a> Vm<'a> {
                 receiver,
                 &args,
                 static_call,
+                depth,
             );
         }
         self.invoke_with_values(target_method, receiver, &args, depth)
@@ -2875,6 +2904,297 @@ impl<'a> Vm<'a> {
             return Some(Ok(self.allocate_array_with(handles, array_type)));
         }
         None
+    }
+
+    fn find_declared_method_named(
+        &self,
+        class_def: u32,
+        method_name: &[u8],
+        arg_count: usize,
+    ) -> Option<u32> {
+        let members = dex::class_data(self.data, class_def).ok()??;
+        for member in members
+            .direct_methods
+            .iter()
+            .chain(members.virtual_methods.iter())
+        {
+            let method = dex::method_id(self.data, member.index).ok()?;
+            if dex::string(self.data, method.name_idx).ok()? != method_name {
+                continue;
+            }
+            let params = self.param_types(member.index).ok()?;
+            if params.len() == arg_count {
+                return Some(member.index);
+            }
+        }
+        None
+    }
+
+    /// Calls a method the object's own class defines, using the receiver's
+    /// class chain. Used for Iterable/Iterator/Consumer callbacks.
+    fn call_object_named(
+        &mut self,
+        receiver: u64,
+        method_name: &[u8],
+        args: &[u64],
+        depth: u32,
+    ) -> Result<Option<u64>, DalvikError> {
+        let class_def = match self.object(receiver) {
+            Ok(object) => object.class_def,
+            Err(_) => return Ok(None),
+        };
+        if class_def == NO_TYPE {
+            return Ok(None);
+        }
+        let mut current = Some(class_def);
+        for _ in 0..64 {
+            let def_index = match current {
+                Some(value) => value,
+                None => break,
+            };
+            if let Some(method) =
+                self.find_declared_method_named(def_index, method_name, args.len())
+            {
+                let result =
+                    self.invoke_with_values(method, Some(receiver), args, depth + 1)?;
+                return Ok(Some(result));
+            }
+            current = dex::class_def(self.data, def_index)
+                .ok()
+                .and_then(|item| item.superclass_idx)
+                .and_then(|super_idx| self.class_def_index_for_type(super_idx));
+        }
+        Ok(None)
+    }
+
+    fn allocate_synthetic_items(
+        &mut self,
+        descriptor: &'static [u8],
+        items: Vec<u64>,
+        cursor: usize,
+    ) -> u64 {
+        self.heap.push(Object {
+            class_def: NO_TYPE,
+            fields: Vec::new(),
+            string_index: None,
+            owned_string: None,
+            builder_text: None,
+            builder_capacity: None,
+            locale_tag: None,
+            charset_name: None,
+            external_class: Some(descriptor),
+            boxed_value: None,
+            array: None,
+            array_type: None,
+            class_object: None,
+            exception_descriptor: None,
+            items: Some(items),
+            cursor,
+            monitor_depth: 0,
+        });
+        self.heap.len() as u64
+    }
+
+    /// `String.join(CharSequence, Iterable)` walks a real user object that
+    /// implements `iterator()`, calling `hasNext()` and `next()` on its
+    /// iterator. A null element appends the text `null`, as Java does.
+    #[inline(never)]
+    fn invoke_string_join_iterable(
+        &mut self,
+        delimiter_handle: u64,
+        elements: u64,
+        depth: u32,
+    ) -> Result<u64, DalvikError> {
+        let delimiter = self
+            .char_sequence_units(delimiter_handle)
+            .ok_or(DalvikError::BadArguments)?;
+        let iterator = self
+            .call_object_named(elements, b"iterator", &[], depth)?
+            .ok_or(DalvikError::ClassCast)?;
+        if iterator == 0 {
+            return Err(DalvikError::NullReference);
+        }
+        let mut units: Vec<u16> = Vec::new();
+        let mut count = 0usize;
+        loop {
+            let has_next = self
+                .call_object_named(iterator, b"hasNext", &[], depth)?
+                .ok_or(DalvikError::ClassCast)?;
+            if has_next == 0 {
+                break;
+            }
+            count += 1;
+            if count > MAX_ARRAY_LENGTH {
+                return Err(DalvikError::OutOfMemory);
+            }
+            let element = self
+                .call_object_named(iterator, b"next", &[], depth)?
+                .ok_or(DalvikError::ClassCast)?;
+            if count > 1 {
+                units.extend_from_slice(&delimiter);
+            }
+            if element == 0 {
+                for byte in b"null" {
+                    units.push(*byte as u16);
+                }
+            } else {
+                let text = self
+                    .char_sequence_units(element)
+                    .ok_or(DalvikError::ClassCast)?;
+                units.extend_from_slice(&text);
+            }
+            if units.len() > MAX_STRING_BYTES {
+                return Err(DalvikError::OutOfMemory);
+            }
+        }
+        let bytes = mutf8_from_units(&units);
+        Ok(self.allocate_owned_string(bytes))
+    }
+
+    /// Serves the real subset of `java.util.stream.Stream`, `java.util.List`
+    /// and `java.util.Iterator` handles that String.lines() produces. Unknown
+    /// methods throw a catchable UnsupportedOperationException.
+    #[inline(never)]
+    fn invoke_collections(
+        &mut self,
+        class_descriptor: &[u8],
+        method_name: &[u8],
+        params: &[u32],
+        receiver: Option<u64>,
+        args: &[u64],
+        depth: u32,
+    ) -> Option<Result<u64, DalvikError>> {
+        let kind = if class_descriptor == b"Ljava/util/stream/Stream;" {
+            0u8
+        } else if class_descriptor == b"Ljava/util/List;" {
+            1u8
+        } else if class_descriptor == b"Ljava/util/Iterator;" {
+            2u8
+        } else {
+            return None;
+        };
+        let handle = match receiver {
+            Some(value) => value,
+            None => return Some(Err(DalvikError::BadArguments)),
+        };
+        let (items, cursor) = match self.object(handle) {
+            Ok(object) => match &object.items {
+                Some(items) => (items.clone(), object.cursor),
+                None => return Some(Err(DalvikError::BadArguments)),
+            },
+            Err(error) => return Some(Err(error)),
+        };
+        let result = match kind {
+            0 => match (method_name, params.len(), args.len()) {
+                (b"count", 0, 0) => Ok(items.len() as u64),
+                (b"toList", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/List;",
+                    items,
+                    0,
+                )),
+                (b"iterator", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/Iterator;",
+                    items,
+                    0,
+                )),
+                (b"forEach", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut outcome = Ok(0);
+                        for item in items {
+                            match self.call_object_named(args[0], b"accept", &[item], depth) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        outcome
+                    }
+                }
+                _ => Err(DalvikError::UnsupportedOperation),
+            },
+            1 => match (method_name, params.len(), args.len()) {
+                (b"size", 0, 0) => Ok(items.len() as u64),
+                (b"isEmpty", 0, 0) => Ok(u64::from(items.is_empty())),
+                (b"get", 1, 1) => {
+                    let index = args[0] as u32 as i32;
+                    if index < 0 || index as usize >= items.len() {
+                        Err(DalvikError::IndexOutOfBounds)
+                    } else {
+                        Ok(items[index as usize])
+                    }
+                }
+                (b"contains", 1, 1) => {
+                    let target = args[0];
+                    let mut found = false;
+                    for item in &items {
+                        if *item == target {
+                            found = true;
+                            break;
+                        }
+                        if let (Some(left), Some(right)) =
+                            (self.string_bytes(*item), self.string_bytes(target))
+                        {
+                            if left == right {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(u64::from(found))
+                }
+                (b"iterator", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/Iterator;",
+                    items,
+                    0,
+                )),
+                (b"toString", 0, 0) => {
+                    let mut units: Vec<u16> = Vec::new();
+                    units.push(b'[' as u16);
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            units.push(b',' as u16);
+                            units.push(b' ' as u16);
+                        }
+                        match self.char_sequence_units(*item) {
+                            Some(text) => units.extend_from_slice(&text),
+                            None => {
+                                for byte in b"null" {
+                                    units.push(*byte as u16);
+                                }
+                            }
+                        }
+                    }
+                    units.push(b']' as u16);
+                    Ok(self.allocate_owned_string(mutf8_from_units(&units)))
+                }
+                _ => Err(DalvikError::UnsupportedOperation),
+            },
+            _ => match (method_name, params.len(), args.len()) {
+                (b"hasNext", 0, 0) => Ok(u64::from(cursor < items.len())),
+                (b"next", 0, 0) => {
+                    if cursor >= items.len() {
+                        Err(DalvikError::NoSuchElement)
+                    } else {
+                        let item = items[cursor];
+                        if let Ok(object) = self.object_mut(handle) {
+                            object.cursor = cursor + 1;
+                        }
+                        Ok(item)
+                    }
+                }
+                (b"remove", 0, 0) => Err(DalvikError::UnsupportedOperation),
+                _ => Err(DalvikError::UnsupportedOperation),
+            },
+        };
+        Some(result)
     }
 
     fn invoke_string_format(
@@ -4050,6 +4370,21 @@ impl<'a> Vm<'a> {
                         None => return Some(Err(DalvikError::IndexOutOfBounds)),
                     };
                     return Some(Ok(moved as u32 as u64));
+                }
+                b"getName"
+                    if params.len() == 1
+                        && args.len() == 1
+                        && char_param_is(self.data, params, 0, b"I") =>
+                {
+                    let code_point = args[0] as u32 as i32;
+                    if !(0..=0x10FFFF).contains(&code_point) {
+                        return Some(Err(DalvikError::IllegalArgument));
+                    }
+                    let name = match algorithmic_character_name(code_point as u32) {
+                        Some(text) => text,
+                        None => return Some(Err(DalvikError::UnsupportedOperation)),
+                    };
+                    return Some(Ok(self.allocate_owned_string(name)));
                 }
                 _ => return None,
             }
@@ -5611,6 +5946,7 @@ impl<'a> Vm<'a> {
         receiver: Option<u64>,
         args: &[u64],
         static_call: bool,
+        depth: u32,
     ) -> Result<u64, DalvikError> {
         if let Some(result) = self.invoke_string_bytes(
             class_descriptor,
@@ -5649,6 +5985,16 @@ impl<'a> Vm<'a> {
             args,
             receiver,
             static_call,
+        ) {
+            return result;
+        }
+        if let Some(result) = self.invoke_collections(
+            class_descriptor,
+            method_name,
+            params,
+            receiver,
+            args,
+            depth,
         ) {
             return result;
         }
@@ -6042,13 +6388,17 @@ impl<'a> Vm<'a> {
                     .map_err(|_| DalvikError::BadDex)?;
                 let elements_type = dex::type_descriptor(self.data, params[1])
                     .map_err(|_| DalvikError::BadDex)?;
-                if delimiter_type != b"Ljava/lang/CharSequence;"
-                    || elements_type != b"[Ljava/lang/CharSequence;"
-                {
+                if delimiter_type != b"Ljava/lang/CharSequence;" {
                     return Err(DalvikError::ExternalCall(method_idx));
                 }
                 if args[0] == 0 || args[1] == 0 {
                     return Err(DalvikError::NullReference);
+                }
+                if elements_type == b"Ljava/lang/Iterable;" {
+                    return self.invoke_string_join_iterable(args[0], args[1], depth);
+                }
+                if elements_type != b"[Ljava/lang/CharSequence;" {
+                    return Err(DalvikError::ExternalCall(method_idx));
                 }
                 let delimiter = match self.char_sequence_units(args[0]) {
                     Some(value) => value,
@@ -6067,17 +6417,23 @@ impl<'a> Vm<'a> {
                 let elements = elements.ok_or(DalvikError::NotAnArray)?;
                 let mut units = Vec::new();
                 for (index, element) in elements.iter().enumerate() {
-                    if *element == 0 {
-                        return Err(DalvikError::NullReference);
-                    }
                     if index > 0 {
                         units.extend_from_slice(&delimiter);
                     }
-                    let text = match self.char_sequence_units(*element) {
-                        Some(value) => value,
-                        None => return Err(DalvikError::BadArguments),
-                    };
-                    units.extend_from_slice(&text);
+                    if *element == 0 {
+                        for byte in b"null" {
+                            units.push(*byte as u16);
+                        }
+                    } else {
+                        let text = match self.char_sequence_units(*element) {
+                            Some(value) => value,
+                            None => return Err(DalvikError::BadArguments),
+                        };
+                        units.extend_from_slice(&text);
+                        if units.len() > MAX_STRING_BYTES {
+                            return Err(DalvikError::OutOfMemory);
+                        }
+                    }
                 }
                 let bytes = mutf8_from_units(&units);
                 return Ok(self.allocate_owned_string(bytes));
@@ -7549,6 +7905,19 @@ impl<'a> Vm<'a> {
                         return Ok(self.allocate_owned_string(text));
                     }
                 }
+                (b"lines", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    let mut handles = Vec::new();
+                    for line in split_line_units(&units) {
+                        handles.push(self.allocate_owned_string(mutf8_from_units(&line)));
+                    }
+                    let stream = self.allocate_synthetic_items(
+                        b"Ljava/util/stream/Stream;",
+                        handles,
+                        0,
+                    );
+                    return Ok(stream);
+                }
                 (b"toString", 0, 0) => return Ok(handle),
                 (b"isEmpty", 0, 0) => {
                     return Ok(if bytes.is_empty() { 1 } else { 0 });
@@ -8588,6 +8957,125 @@ fn group_decimal_units(digits: Vec<u16>) -> Vec<u16> {
 
 /// The descriptor a runtime fault would have as a Java exception, or `None`
 /// when the fault is a VM limit and not a Java exception.
+fn push_hex_upper(bytes: &mut Vec<u8>, mut value: u32) {
+    if value == 0 {
+        bytes.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 8];
+    let mut count = 0usize;
+    while value > 0 {
+        let digit = (value & 0xF) as u8;
+        digits[count] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'A' + digit - 10
+        };
+        count += 1;
+        value >>= 4;
+    }
+    for index in (0..count).rev() {
+        bytes.push(digits[index]);
+    }
+}
+
+fn push_decimal_padded(bytes: &mut Vec<u8>, value: usize, width: usize) {
+    let mut digits = [0u8; 8];
+    let mut count = 0usize;
+    let mut rest = value;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count < width {
+        digits[count] = b'0';
+        count += 1;
+    }
+    for index in (0..count).rev() {
+        bytes.push(digits[index]);
+    }
+}
+
+const CJK_UNIFIED_RANGES: &[(u32, u32)] = &[
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0x20000, 0x2A6DF),
+    (0x2A700, 0x2B739),
+    (0x2B740, 0x2B81D),
+    (0x2B820, 0x2CEA1),
+    (0x2CEB0, 0x2EBE0),
+    (0x30000, 0x3134A),
+    (0x31350, 0x323AF),
+];
+
+const CJK_COMPATIBILITY_RANGES: &[(u32, u32)] = &[
+    (0xF900, 0xFA6D),
+    (0xFA70, 0xFAD9),
+    (0x2F800, 0x2FA1D),
+];
+
+/// Algorithmic Unicode character names Java derives without a name table:
+/// Hangul syllables, CJK unified and compatibility ideographs, Tangut
+/// components, Khitan small script characters and Nushu characters. Other
+/// code points return `None`, which the bridge refuses instead of guessing.
+fn algorithmic_character_name(cp: u32) -> Option<Vec<u8>> {
+    const HANGUL_L: [&[u8]; 19] = [
+        b"G", b"GG", b"N", b"D", b"DD", b"R", b"M", b"B", b"BB", b"S", b"SS", b"", b"J",
+        b"JJ", b"C", b"K", b"T", b"P", b"H",
+    ];
+    const HANGUL_V: [&[u8]; 21] = [
+        b"A", b"AE", b"YA", b"YAE", b"EO", b"E", b"YEO", b"YE", b"O", b"WA", b"WAE",
+        b"OE", b"YO", b"U", b"WEO", b"WE", b"WI", b"YU", b"EU", b"YI", b"I",
+    ];
+    const HANGUL_T: [&[u8]; 28] = [
+        b"", b"G", b"GG", b"GS", b"N", b"NJ", b"NH", b"D", b"L", b"LG", b"LM", b"LB",
+        b"LS", b"LT", b"LP", b"LH", b"M", b"B", b"BS", b"S", b"SS", b"NG", b"J", b"C",
+        b"K", b"T", b"P", b"H",
+    ];
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        let index = (cp - 0xAC00) as usize;
+        let mut out = b"HANGUL SYLLABLE ".to_vec();
+        out.extend_from_slice(HANGUL_L[index / 588]);
+        out.extend_from_slice(HANGUL_V[(index % 588) / 28]);
+        out.extend_from_slice(HANGUL_T[index % 28]);
+        return Some(out);
+    }
+    for (start, end) in CJK_UNIFIED_RANGES {
+        if (*start..=*end).contains(&cp) {
+            let mut out = b"CJK UNIFIED IDEOGRAPH-".to_vec();
+            push_hex_upper(&mut out, cp);
+            return Some(out);
+        }
+    }
+    for (start, end) in CJK_COMPATIBILITY_RANGES {
+        if (*start..=*end).contains(&cp) {
+            let mut out = b"CJK COMPATIBILITY IDEOGRAPH-".to_vec();
+            push_hex_upper(&mut out, cp);
+            return Some(out);
+        }
+    }
+    if (0x18800..=0x18AFF).contains(&cp) {
+        let mut out = b"TANGUT COMPONENT-".to_vec();
+        push_decimal_padded(&mut out, (cp - 0x18800) as usize + 1, 3);
+        return Some(out);
+    }
+    if (0x18B00..=0x18CD5).contains(&cp) {
+        let mut out = b"KHITAN SMALL SCRIPT CHARACTER-".to_vec();
+        push_hex_upper(&mut out, cp);
+        return Some(out);
+    }
+    if (0x1B170..=0x1B2FB).contains(&cp) {
+        let mut out = b"NUSHU CHARACTER-".to_vec();
+        push_hex_upper(&mut out, cp);
+        return Some(out);
+    }
+    None
+}
+
 fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
     match error {
                     DalvikError::DivideByZero | DalvikError::ArithmeticOverflow => {
@@ -8623,6 +9111,10 @@ fn runtime_exception_descriptor(error: &DalvikError) -> Option<&'static [u8]> {
             }
             DalvikError::OutOfMemory => Some(b"Ljava/lang/OutOfMemoryError;"),
             DalvikError::NumberFormat => Some(b"Ljava/lang/NumberFormatException;"),
+            DalvikError::UnsupportedOperation => {
+                Some(b"Ljava/lang/UnsupportedOperationException;")
+            }
+            DalvikError::NoSuchElement => Some(b"Ljava/util/NoSuchElementException;"),
             _ => None,
     }
 }

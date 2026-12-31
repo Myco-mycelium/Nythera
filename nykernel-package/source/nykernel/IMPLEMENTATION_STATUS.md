@@ -10723,13 +10723,14 @@ real MUTF-8 text, returns an empty string for zero, throws
 `OutOfMemoryError` when the result would exceed the 1 MiB runtime string
 limit. Static `String.join(CharSequence, CharSequence...)` reads a real
 `CharSequence[]` array (String and builder elements), uses a String or builder
-delimiter, and throws a catchable `NullPointerException` for a null delimiter,
-null array or null element.
+delimiter, throws a catchable `NullPointerException` for a null delimiter or
+null array, and renders a null element as the text `null` (as Java does).
 
 `userprog/classes_strjoin.dex` (built by `tools/make_strjoin_fixture.py`)
 proves on every boot: ASCII, Unicode and length-difference compare,
 `contentEquals` true/false/builder/null, repeat zero/three/Unicode/negative,
-and join basic, empty array, empty element, null delimiter and null element.
+and join basic, empty array, empty element, null delimiter and null element
+(rendered as `null`).
 
 ### Whitespace-aware String strip and isBlank (2026-12-27)
 
@@ -11111,13 +11112,13 @@ groups inside lookaround and `${name}` references, and 9 catchable refusals.
 ### Regex flags and anchors (2026-12-30)
 
 `String.matches`, `String.replaceAll`, `String.replaceFirst` and `String.split`
-now support the inline regex flags `(?i)` case-insensitive (ASCII letters only,
-as Java without `UNICODE_CASE`), `(?m)` multiline `^`/`$`, `(?s)` dot-all and
-`(?x)` comments mode, scoped forms such as `(?i:...)`, and negation such as
-`(?-i)`. Flags apply to the rest of the enclosing group, do not leak out of a
-group, and apply to literals, character-class ranges and backreferences. The
-`(?u)` and `(?d)` flags, unknown flags and malformed flag groups throw a
-catchable `IllegalArgumentException`. The anchors `\A` (start of input),
+now support the inline regex flags `(?i)` case-insensitive (ASCII letters only
+unless `(?u)` is also set), `(?m)` multiline `^`/`$`, `(?s)` dot-all,
+`(?x)` comments mode and `(?u)` Unicode case folding, scoped forms such as
+`(?i:...)`, and negation such as `(?-i)`. Flags apply to the rest of the
+enclosing group, do not leak out of a group, and apply to literals,
+character-class ranges and backreferences. The `(?U)` and `(?d)` flags, unknown
+flags and malformed flag groups throw a catchable `IllegalArgumentException`. The anchors `\A` (start of input),
 `\z` (end of input) and `\Z` (end of input or before the final line
 terminator) now follow Java rules; they no longer all act as end of input.
 
@@ -11126,3 +11127,69 @@ terminator) now follow Java rules; they no longer all act as end of input.
 interaction with lookaround, classes, named groups and backreferences, 13
 replacement checks including multiline anchors and `\A` `\z` `\Z`, and 6
 catchable refusals.
+
+### String.lines() and join(CharSequence, Iterable) (2026-12-31)
+
+`String.lines()` now splits real UTF-16 text on `\n`, `\r` and `\r\n` with
+Java's trailing-empty-line rule and returns a synthetic
+`java.util.stream.Stream` handle. Stream supports `count()`, `toList()`,
+`iterator()` and `forEach(Consumer)` with real callbacks into DEX classes;
+`toList()` returns a synthetic `java.util.List` handle that supports `size()`,
+`isEmpty()`, `get(int)` (catchable `IndexOutOfBoundsException`), `contains`,
+`iterator()` and `toString()`; the iterator supports `hasNext()` and `next()`
+(catchable `NoSuchElementException`). Other Stream/List/Iterator methods throw
+a catchable `UnsupportedOperationException`; no stream pipeline operations are
+faked. `String.join(CharSequence, Iterable)` calls `iterator()`, `hasNext()`
+and `next()` on a real DEX object that implements the interface (and a null
+element appends the text `null`). The array form of `String.join` was also
+corrected to append `null` for a null element instead of throwing, and
+`classes_strjoin.dex` was updated to prove that result.
+
+`userprog/classes_strlines.dex` (built by `tools/make_strlines_fixture.py`)
+proves 27 cases on every boot: line splitting for LF/CRLF/CR, empty, trailing
+and missing final newlines; Stream count, toList size/get/isEmpty/contains and
+toString; iterator hasNext/next/end and refused remove; List.get out-of-range
+and List.add refusals; `forEach` callback execution and null-consumer refusal;
+and Iterable join for basic, empty, null-element, null-delimiter,
+null-elements and repeated-iteration cases, using real `ArrayIterable`,
+`ArrayIterator` and `Collector` classes declared with instance/static fields,
+interfaces and constructors.
+
+### Regex Unicode case flag (2026-12-31)
+
+`(?u)` (`UNICODE_CASE`) now works in inline, scoped and negated forms. Without
+`(?i)`, `(?u)` has no effect, as in Java. With `(?i)` it replaces ASCII-only
+folding by Unicode simple case folding for literals, character-class ranges,
+lookaround and backreferences: one code point folds to one code point using
+the existing Unicode case tables, so `Ä`/`ä`, `Σ`/`σ`/`ς`, Cyrillic pairs and
+the Kelvin sign match, while non-ASCII pairs still fail under `(?i)` alone.
+`(?U)` (`UNICODE_CHARACTER_CLASS`) and `(?d)` remain refused with a catchable
+`IllegalArgumentException`. The old `classes_regex3.dex` refusal case now uses
+`(?U)` and is named `flagUnicodeClass`.
+
+`userprog/classes_regex4.dex` (built by `tools/make_regex4_fixture.py`) proves
+26 cases on every boot: Unicode literal folding and ASCII-only misses, Greek
+and Cyrillic pairs, Kelvin sign, Unicode class ranges with ASCII miss, negated
+and scoped `u` flags, Unicode lookahead and named backreference matches, exact
+`(?u)`-only behavior, 3 Unicode replacements with captured-group expansion,
+and 3 catchable refusals (`(?U)`, `(?d)` and an unclosed `(?iu`).
+
+### Character.getName(int) algorithmic names (2026-12-31)
+
+`Character.getName(int)` now returns Java's algorithmic names for the ranges
+that Java derives without a name table: Hangul syllables (L/V/T composition),
+CJK unified ideographs (BMP and supplementary planes), CJK compatibility
+ideographs, Tangut components (decimal `TANGUT COMPONENT-001`..`768`), Khitan
+small script characters and Nushu characters. A code point outside these
+ranges throws a catchable `UnsupportedOperationException`; an invalid code
+point (below 0 or above `0x10FFFF`) throws a catchable
+`IllegalArgumentException`. Explicit names for other scripts still need a
+real Unicode name table, so they are refused instead of guessed.
+
+`userprog/classes_character7.dex` (built by `tools/make_character7_fixture.py`)
+proves 25 cases on every boot: four Hangul syllables, CJK unified and
+compatibility start/middle/end cases across BMP and supplementary planes,
+the three Tangut component boundaries, Khitan and Nushu boundaries, and
+catchable refusals for Latin text, the unassigned Hangul gap and invalid code
+points.
+
