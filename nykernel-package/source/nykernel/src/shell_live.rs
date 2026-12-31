@@ -194,6 +194,93 @@ fn repaint_home_clock(fb: &mut Framebuffer, clock: &[u8; 8]) {
     );
 }
 
+/// Popup timing, in milliseconds.
+const POPUP_FADE_MS: u64 = 300;
+const POPUP_HOLD_MS: u64 = 2000;
+
+/// The welcome popup shown once when the home screen appears: a glass card
+/// with the identity wordmark, the clock and the date. It slides up
+/// `WELCOME_RISE` pixels and fades in over 300 ms, stays 2 s, then fades out
+/// over 300 ms. Every pixel it covers is saved first and put back before it
+/// returns, so the home screen is left exactly as it was.
+fn welcome_popup_animate(fb: &mut Framebuffer, posture: crate::shell::Posture) {
+    if crate::device_mode::lock_screen() {
+        return;
+    }
+    let (x, y, w, h) = crate::shell::welcome_rect(fb.width as i32, fb.height as i32, posture);
+    let (cx, cy, cw, ch) = (x as u32, y as u32, w as u32, h as u32);
+    let was = crate::cursor::suspend_arrow(fb);
+    let mut saved: Vec<u32> = Vec::new();
+    saved.reserve((w as usize).saturating_mul(h as usize));
+    for yy in cy..cy.saturating_add(ch) {
+        for xx in cx..cx.saturating_add(cw) {
+            saved.push(fb.get(xx, yy).unwrap_or(0));
+        }
+    }
+    let platform = crate::platform_mode::current();
+    let name = platform.wordmark();
+    let clock_all = crate::shell::clock_text();
+    let clock: Vec<u8> = clock_all.into_iter().take(5).collect();
+    let date = crate::shell::home_date_text();
+    // The RTC periodic interrupt runs at 1024 Hz, so one tick is about 1 ms.
+    let start = crate::rtc::ticks();
+    let fade_ticks = POPUP_FADE_MS * 1024 / 1000;
+    let hold_ticks = POPUP_HOLD_MS * 1024 / 1000;
+    let total = hold_ticks + 2 * fade_ticks;
+    let rise = crate::shell::WELCOME_RISE;
+    let mut shown: Option<(i32, u32)> = None;
+    let mut next = start + 34;
+    loop {
+        let elapsed = crate::rtc::ticks().saturating_sub(start);
+        if elapsed >= total {
+            break;
+        }
+        // Fade in: four steps of 75 ms each, the card rising 6 px per step.
+        // Hold: fully opaque at rest. Fade out: two steps of 150 ms.
+        let state = if elapsed < fade_ticks {
+            let step = ((elapsed * 4) / fade_ticks).min(3) as i32;
+            (rise - rise * (step + 1) / 4, ((step + 1) * 64) as u32)
+        } else if elapsed < fade_ticks + hold_ticks {
+            (0, 255)
+        } else if total - elapsed > fade_ticks / 2 {
+            (0, 170)
+        } else {
+            (0, 85)
+        };
+        if shown != Some(state) {
+            // Put the home pixels back, then draw the card at this frame.
+            write_console_pixels(fb, cx, cy, cw, ch, &saved);
+            let (base, pitch) = fb.surface();
+            let mut surface = crate::shell::Fb {
+                base,
+                pitch,
+                w: fb.width as i32,
+                h: fb.height as i32,
+            };
+            crate::shell::welcome_popup(
+                &mut surface,
+                posture,
+                name,
+                &clock,
+                &date,
+                state.0,
+                state.1,
+            );
+            fb.convert_scanout_region(cx, cy, cw, ch);
+            shown = Some(state);
+        }
+        while crate::rtc::ticks() < next {
+            x86_64::instructions::hlt();
+        }
+        next = next.saturating_add(34);
+    }
+    if shown.is_some() {
+        write_console_pixels(fb, cx, cy, cw, ch, &saved);
+        fb.convert_scanout_region(cx, cy, cw, ch);
+    }
+    crate::cursor::resume_arrow(fb, was);
+}
+
 fn format(h: u8, m: u8, s: u8) -> [u8; 8] {
     [
         b'0' + h / 10,
@@ -950,17 +1037,18 @@ pub fn run() -> ! {
     };
     let mode = crate::device_mode::current();
 
-    // One clean chrome for the session: the same switch path a hotkey uses,
-    // so the identity read-back is re-verified here rather than assumed.
+    // The boot already painted the home screen once with this identity in
+    // it; the session hand-off reads those pixels back instead of painting
+    // the same home screen a second time.
     let identity = crate::platform_mode::current();
     let (mut h, mut m, mut s) = read_clock();
     crate::shell::set_clock(&format(h, m, s));
     // The home screen's clock reads the bar's text and its date line reads
     // the same RTC, so the first chrome frame is already the real time.
     publish_date(read_date());
-    let skin = crate::platform_mode::switch(&mut fb, mode, identity);
-    // A whole-chrome repaint paints over any arrow the pointer left on
-    // screen; tell the tick service so it does not restore stale pixels.
+    let skin = crate::platform_mode::verify_drawn(&fb, identity);
+    // No repaint happened, so tell the tick service the pointer arrow on
+    // screen (none at boot) is still what it drew.
     crate::cursor::forget_arrow();
 
     x86_64::instructions::interrupts::enable();
@@ -1023,6 +1111,10 @@ pub fn run() -> ! {
         core::str::from_utf8(&oem_table).unwrap_or("????????").trim_end(),
         if crate::acpi::poweroff_available() { "available" } else { "unavailable" }
     );
+
+    // The welcome popup runs once before the session line: it restores the
+    // home screen before the gate (or a user) sees the session as live.
+    welcome_popup_animate(&mut fb, posture);
 
     crate::serial_println!(
         "  shell: live session -- identity {} (read-back {}), keys 1..5 switch it, F2 opens the file console, the pointer is served by IRQ0, clock {}:{:02} follows the CMOS RTC",

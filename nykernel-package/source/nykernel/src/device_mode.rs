@@ -117,6 +117,19 @@ impl DeviceMode {
 /// desktop until `select` runs, which every boot does before any draw.
 static MODE: AtomicU8 = AtomicU8::new(DeviceMode::Desktop.code());
 
+/// Whether this boot asked for the lock screen (`nyrqis.lock=1`). The live
+/// session skips the welcome popup on a locked screen: the lock screen is the
+/// session's face, not the home screen.
+static LOCKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_lock_screen(lock: bool) {
+    LOCKED.store(lock, Ordering::Relaxed);
+}
+
+pub fn lock_screen() -> bool {
+    LOCKED.load(Ordering::Relaxed)
+}
+
 /// Publishes a runtime form-factor request. The caller (the `0x84`
 /// `PLATFORM_MODE_SET` row) has already re-rendered and verified the new
 /// layout; this makes the override the value every later consumer reads,
@@ -318,9 +331,18 @@ fn scratch_surface(w: u32, h: u32) -> Option<Vec<u32>> {
 }
 
 /// The shell's one draw entry point, over a surface of any backing memory.
-fn draw_shell(surface: &mut shell::Fb, lock: bool, posture: shell::Posture) -> shell::Info {
+/// `identity` is the session's wordmark and accent when the frame is drawn
+/// for a chosen identity (`render_named`); `None` draws the default frame.
+fn draw_shell(
+    surface: &mut shell::Fb,
+    lock: bool,
+    posture: shell::Posture,
+    identity: Option<(&[u8], u32)>,
+) -> shell::Info {
     if lock {
         shell::render_lockscreen(surface, shell::Theme::Dark)
+    } else if let Some((name, accent)) = identity {
+        shell::render_named(surface, shell::Theme::Dark, posture, Some((name, accent)))
     } else {
         shell::render_posture(surface, shell::Theme::Dark, posture)
     }
@@ -375,14 +397,20 @@ fn draw_frame<T>(
     Some(out)
 }
 
-fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mode: DeviceMode) -> Option<Shell> {
+fn render_shell(
+    fb: &mut Framebuffer,
+    pane: (u32, u32, u32, u32),
+    lock: bool,
+    mode: DeviceMode,
+    identity: Option<(&[u8], u32)>,
+) -> Option<Shell> {
     let (x, y, w, h) = pane;
     if w < 64 || h < 64 {
         return None;
     }
     let posture = posture_of(mode);
     let drawn = draw_frame(fb, x, y, w, h, |surface| {
-        let info = draw_shell(surface, lock, posture);
+        let info = draw_shell(surface, lock, posture, identity);
         (info, shell::hash(surface))
     });
     let (info, hash) = match drawn {
@@ -395,7 +423,7 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mo
                 w: w as i32,
                 h: h as i32,
             };
-            let info = draw_shell(&mut surface, lock, posture);
+            let info = draw_shell(&mut surface, lock, posture, identity);
             let hash = shell::hash(&surface);
             fb.convert_scanout_region(x, y, w, h);
             (info, hash)
@@ -417,8 +445,10 @@ fn render_shell(fb: &mut Framebuffer, pane: (u32, u32, u32, u32), lock: bool, mo
         fb.get(x, y) == Some(0x0007_1319) && accent_pixels(fb, x, y, w, 120) > 20
     } else {
         let glass_top = shell::overlay(shell::DARK.w0, shell::DARK.glass, shell::GLASS_A);
+        let accent = identity.map(|(_, a)| a).unwrap_or(shell::DARK.accent);
         fb.get(x, y) == Some(glass_top)
             && accent_pixels(fb, x, y, w, shell::TOP as u32) >= BAR_ACCENT_MIN
+            && fb_accent_count(fb, x, y, w, accent) >= BAR_ACCENT_MIN
     };
     Some(Shell {
         pane,
@@ -494,6 +524,32 @@ pub fn render_identity(mode: DeviceMode, fb: &mut Framebuffer, name: &[u8], acce
     n >= BAR_ACCENT_MIN
 }
 
+/// Counts pixels of one accent colour in the top bar rows: the read-back for
+/// a chosen identity, after the boot rendered the frame with it.
+pub fn verify_identity(fb: &Framebuffer, accent: u32) -> bool {
+    if fb.width == 0 || fb.height < shell::TOP as u32 {
+        return false;
+    }
+    fb_accent_count(fb, 0, 0, fb.width, accent) >= BAR_ACCENT_MIN
+}
+
+/// Counts exact `accent` pixels in the top-bar rows of a band.
+fn fb_accent_count(fb: &Framebuffer, x: u32, y: u32, w: u32, accent: u32) -> u32 {
+    let mut n = 0;
+    let mut xx = 0;
+    while xx < w {
+        let mut yy = 0;
+        while yy < shell::TOP as u32 && y + yy < fb.height {
+            if fb.get(x + xx, y + yy) == Some(accent) {
+                n += 1;
+            }
+            yy += 1;
+        }
+        xx += 1;
+    }
+    n
+}
+
 /// Counts pixels of the shell's accent in a band: a cheap way to assert that a
 /// stroke of the brand (or the boot console's warm text) really landed, without
 /// pinning a single antialiased pixel.
@@ -536,7 +592,14 @@ fn fnv1a(mut h: u32, v: u32) -> u32 {
 /// and whether the pixels read back. Drawing is idempotent: the same
 /// mode on the same display always produces the same checksum.
 pub fn render(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
-    render_with(mode, fb, false)
+    render_with(mode, fb, false, None)
+}
+
+/// The one home-screen frame at boot: the same render with the session's
+/// identity wordmark and accent in it. The display changes once, not once for
+/// the frame and again for the identity repaint.
+pub fn render_named(mode: DeviceMode, fb: &mut Framebuffer, name: &[u8], accent: u32) -> Rendered {
+    render_with(mode, fb, false, Some((name, accent)))
 }
 
 /// The same render with the shell's LOCK SCREEN in the content pane
@@ -546,10 +609,15 @@ pub fn render(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
 /// chrome, the layout and the read-back contract are identical, so a
 /// lock-screen boot is still a device-mode boot.
 pub fn render_locked(mode: DeviceMode, fb: &mut Framebuffer) -> Rendered {
-    render_with(mode, fb, true)
+    render_with(mode, fb, true, None)
 }
 
-fn render_with(mode: DeviceMode, fb: &mut Framebuffer, lock: bool) -> Rendered {
+fn render_with(
+    mode: DeviceMode,
+    fb: &mut Framebuffer,
+    lock: bool,
+    identity: Option<(&[u8], u32)>,
+) -> Rendered {
     let l = layout(mode, fb.width, fb.height);
     let w = fb.width;
     let h = fb.height;
@@ -560,7 +628,7 @@ fn render_with(mode: DeviceMode, fb: &mut Framebuffer, lock: bool) -> Rendered {
     // it in one pass, so the boot screen stays on the display until the shell's
     // own text replaces it.
     let pane = content_pane(mode, &l, w, h);
-    let shell_render = render_shell(fb, pane, lock, mode);
+    let shell_render = render_shell(fb, pane, lock, mode, identity);
 
     // Read the pixels back through the same mapping and verify each
     // mode's OWN invariants -- the strip, the accent block every mode

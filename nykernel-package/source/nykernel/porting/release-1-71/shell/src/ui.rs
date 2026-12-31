@@ -441,6 +441,46 @@ fn atype_r(fb: &mut Fb, right: i32, y: i32, s: &[u8], font: Font, px: i32, color
     atype(fb, right - atype_w(s, font, px), y, s, font, px, color);
 }
 
+/// `atype` with the whole run faded by `alpha` (0..=255): the glyph coverage
+/// and the fade multiply, so a fading card's text fades with it.
+fn atype_a(fb: &mut Fb, x: i32, y: i32, s: &[u8], font: Font, px: i32, color: u32, alpha: u32) {
+    if alpha == 0 {
+        return;
+    }
+    let Some(f) = face(font, px) else { return };
+    let base = y + f.ascent;
+    let mut pen = 0i32;
+    for &ch in s {
+        let Some((adv, w, h, ox, oy, data)) = glyph(&f, ch) else { continue };
+        let cx = x + pen / 16;
+        if w > 0 && h > 0 {
+            for row in 0..h {
+                for col in 0..w {
+                    let a = data[(row * w + col) as usize] as u32;
+                    if a > 8 {
+                        let a = (a * alpha + 127) / 255;
+                        fb.blend(cx + ox + col, base + oy + row, color, a);
+                    }
+                }
+            }
+        }
+        pen += adv;
+    }
+}
+
+fn atype_a_r(
+    fb: &mut Fb,
+    right: i32,
+    y: i32,
+    s: &[u8],
+    font: Font,
+    px: i32,
+    color: u32,
+    alpha: u32,
+) {
+    atype_a(fb, right - atype_w(s, font, px), y, s, font, px, color, alpha);
+}
+
 // ---------------------------------------------------------------------------
 // Palette: the mock's `:root` and its `prefers-color-scheme:dark` block.
 // ---------------------------------------------------------------------------
@@ -938,6 +978,48 @@ pub fn repaint_home_clock(fb: &mut Fb, posture: Posture, clock: &[u8], date: &[u
         }
     }
     draw_home_clock(fb, posture, clock, date);
+}
+
+/// How far below its resting place the welcome popup starts while it slides
+/// up. The saved rect under the popup covers this travel as well.
+pub const WELCOME_RISE: i32 = 24;
+
+/// The welcome popup card's resting rect on a display `w` wide: centred near
+/// the top, just below the top bar. The returned height includes the slide
+/// travel below the resting place, so it is the whole area the popup touches.
+pub fn welcome_rect(w: i32, _h: i32, posture: Posture) -> (i32, i32, i32, i32) {
+    let cw = if w - 44 < 360 { w - 44 } else { 360 };
+    let cw = if cw < 160 { 160 } else { cw };
+    let ch = 80;
+    let x = (w - cw) / 2;
+    let y = top_h(posture) + 12;
+    (x, y, cw, ch + WELCOME_RISE)
+}
+
+/// The welcome popup: a glass card with the identity wordmark, the clock and
+/// the date, drawn `rise` pixels below its resting place and faded as a whole
+/// by `alpha` (0..=255). The caller saves and restores the rect underneath.
+pub fn welcome_popup(
+    fb: &mut Fb,
+    posture: Posture,
+    name: &[u8],
+    clock: &[u8],
+    date: &[u8],
+    rise: i32,
+    alpha: u32,
+) {
+    if alpha == 0 {
+        return;
+    }
+    let k = *theme_colors(Theme::Dark);
+    let (x, y0, w, rh) = welcome_rect(fb.w, fb.h, posture);
+    let h = rh - WELCOME_RISE;
+    let y = y0 + rise;
+    fb.panel(x, y, w, h, 20, k.win, alpha, k.line, alpha);
+    atype_a(fb, x + 22, y + 16, name, Font::Display700, 22, k.fg, alpha);
+    atype_a_r(fb, x + w - 22, y + 14, clock, Font::Display700, 26, k.fg, alpha);
+    atype_a(fb, x + 22, y + 46, date, Font::Body500, 13, k.fg2, alpha);
+    fb.rect_a(x + 22, y + 40, 28, 3, k.accent, alpha);
 }
 
 /// Height of the top bar for a posture -- the strip a live session must

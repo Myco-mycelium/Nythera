@@ -364,6 +364,24 @@ pub fn apply(platform: Platform, mode: DeviceMode, fb: &mut Framebuffer) -> Skin
     }
 }
 
+/// Verifies a frame that is ALREADY on the display with this identity in it:
+/// the same facts as `apply`, with no pixels written. Boot draws the home
+/// screen once with the selected identity (`device_mode::render_named`), and
+/// the session hand-off reads those pixels back through this instead of
+/// repainting the home screen a second time.
+pub fn verify_drawn(fb: &Framebuffer, platform: Platform) -> Skin {
+    let p = platform.palette();
+    let verified = device_mode::verify_identity(fb, p.accent);
+    let hash = surface_hash(fb);
+    CURRENT.store(platform.code(), Ordering::Relaxed);
+    Skin {
+        platform,
+        bar: crate::shell::TOP as u32,
+        hash,
+        verified,
+    }
+}
+
 /// Runtime switch: repaints the device chrome (so no pixel of the old
 /// posture can survive), then applies the requested identity. This is
 /// the public switch the hotkey window and a future session owner use.

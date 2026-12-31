@@ -567,21 +567,35 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             mode.as_str()
         );
     }
+    // The identity is chosen BEFORE the first frame, so the home screen is
+    // painted once with the session's own wordmark and accent: no default
+    // frame followed by a second identity repaint of the same screen.
+    let (platform, platform_source, platform_problem) =
+        platform_mode::select(&devices.hardware, acpi_info.as_ref(), cmdline, mode);
+    if let Some(problem) = platform_problem {
+        serial_println!(
+            "  platform: {} -- falling back to {} ({})",
+            problem,
+            platform.as_str(),
+            platform_source
+        );
+    }
+    // `nyrqis.lock=1` boots to the shell's lock screen instead of its home
+    // screen. It is a boot entry rather than a key because no input reaches
+    // the shell yet: the screen can be shown and verified, and the gesture
+    // hint on it is the part still waiting on a session.
+    let lock_screen = cmdline.windows(b"nyrqis.lock=1".len())
+        .any(|w| w == b"nyrqis.lock=1");
+    device_mode::set_lock_screen(lock_screen);
     match devices.framebuffer.as_mut() {
         Some(fb) => {
-            // `nyrqis.lock=1` boots to the shell's lock screen instead of its
-            // home screen. It is a boot entry rather than a key because no
-            // input reaches the shell yet: the screen can be shown and verified,
-            // and the gesture hint on it is the part still waiting on a session.
-            let lock_screen = cmdline.windows(b"nyrqis.lock=1".len())
-                .any(|w| w == b"nyrqis.lock=1");
             // Last checkpoint: the bar is full at the instant the shell
             // takes the screen, so "done" is the shell's first frame.
             boot_splash::paint(fb, boot_splash::FULL);
             let rendered = if lock_screen {
                 device_mode::render_locked(mode, fb)
             } else {
-                device_mode::render(mode, fb)
+                device_mode::render_named(mode, fb, platform.wordmark(), platform.palette().accent)
             };
             devices.display_verified = Some(rendered.probes_ok);
             let l = rendered.layout;
@@ -622,22 +636,12 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
     // by default (ACPI OEM ID, PCI vendor, display class), an explicit
     // `nyrqis.persona=` wins, and keys 1..5 move between identities at
     // runtime -- each switch repaints and re-verifies, so "the switch
-    // works" is a measured fact rather than a menu entry.
-    let (platform, platform_source, platform_problem) =
-        platform_mode::select(&devices.hardware, acpi_info.as_ref(), cmdline, mode);
-    if let Some(problem) = platform_problem {
-        serial_println!(
-            "  platform: {} -- falling back to {} ({})",
-            problem,
-            platform.as_str(),
-            platform_source
-        );
-    }
+    // works" is a measured fact rather than a menu entry. The identity was
+    // already selected and drawn into the frame above, so this step verifies
+    // the pixels on the display instead of painting them a second time.
     // A locked screen shows no session, so there is no identity to badge on it:
     // the lock screen is Tide's, not a persona's, and painting one over it would
     // replace the very pixels the lock gate reads back.
-    let lock_screen = cmdline.windows(b"nyrqis.lock=1".len())
-        .any(|w| w == b"nyrqis.lock=1");
     let persona_ok = match devices.framebuffer.as_mut() {
         Some(_) if lock_screen => {
             serial_println!(
@@ -648,7 +652,7 @@ pub extern "C" fn kernel_main(_multiboot_magic: u64, multiboot_info_addr: u64) -
             true
         }
         Some(fb) => {
-            let skin = platform_mode::apply(platform, mode, fb);
+            let skin = platform_mode::verify_drawn(fb, platform);
             serial_println!(
                 "  platform: {} (source: {}) -- bar {}px, accent #{:06x}, surface hash {:#010x}, read-back {}",
                 skin.platform.as_str(),
