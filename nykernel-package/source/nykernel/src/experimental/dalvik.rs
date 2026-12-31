@@ -2995,6 +2995,15 @@ impl<'a> Vm<'a> {
         self.heap.len() as u64
     }
 
+    fn allocate_int_stream_units(&mut self, units: &[u16], code_points: bool) -> u64 {
+        let items = if code_points {
+            code_point_items_from_units(units)
+        } else {
+            units.iter().map(|unit| u64::from(*unit)).collect()
+        };
+        self.allocate_synthetic_items(b"Ljava/util/stream/IntStream;", items, 0)
+    }
+
     /// `String.join(CharSequence, Iterable)` walks a real user object that
     /// implements `iterator()`, calling `hasNext()` and `next()` on its
     /// iterator. A null element appends the text `null`, as Java does.
@@ -3070,6 +3079,10 @@ impl<'a> Vm<'a> {
             1u8
         } else if class_descriptor == b"Ljava/util/Iterator;" {
             2u8
+        } else if class_descriptor == b"Ljava/util/stream/IntStream;" {
+            3u8
+        } else if class_descriptor == b"Ljava/util/PrimitiveIterator$OfInt;" {
+            4u8
         } else {
             return None;
         };
@@ -3175,6 +3188,63 @@ impl<'a> Vm<'a> {
                     units.push(b']' as u16);
                     Ok(self.allocate_owned_string(mutf8_from_units(&units)))
                 }
+                _ => Err(DalvikError::UnsupportedOperation),
+            },
+            3 => match (method_name, params.len(), args.len()) {
+                (b"count", 0, 0) => Ok(items.len() as u64),
+                (b"sum", 0, 0) => {
+                    let mut sum = 0i32;
+                    for item in &items {
+                        sum = sum.wrapping_add(*item as u32 as i32);
+                    }
+                    Ok(sum as u32 as u64)
+                }
+                (b"toArray", 0, 0) => match self.type_index_for_descriptor(b"[I") {
+                    Some(array_type) => Ok(self.allocate_array_with(items, array_type)),
+                    None => Err(DalvikError::UnsupportedOperation),
+                },
+                (b"iterator", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/PrimitiveIterator$OfInt;",
+                    items,
+                    0,
+                )),
+                (b"forEach", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut outcome = Ok(0);
+                        for item in items {
+                            match self.call_object_named(args[0], b"accept", &[item], depth) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        outcome
+                    }
+                }
+                _ => Err(DalvikError::UnsupportedOperation),
+            },
+            4 => match (method_name, params.len(), args.len()) {
+                (b"hasNext", 0, 0) => Ok(u64::from(cursor < items.len())),
+                (b"nextInt", 0, 0) => {
+                    if cursor >= items.len() {
+                        Err(DalvikError::NoSuchElement)
+                    } else {
+                        let item = items[cursor];
+                        if let Ok(object) = self.object_mut(handle) {
+                            object.cursor = cursor + 1;
+                        }
+                        Ok(item)
+                    }
+                }
+                (b"remove", 0, 0) => Err(DalvikError::UnsupportedOperation),
                 _ => Err(DalvikError::UnsupportedOperation),
             },
             _ => match (method_name, params.len(), args.len()) {
@@ -7575,6 +7645,24 @@ impl<'a> Vm<'a> {
                         .ok_or(DalvikError::IndexOutOfBounds)?;
                     return Ok(moved as u32 as u64);
                 }
+                (b"chars", 0, 0) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    return Ok(self.allocate_int_stream_units(&units, false));
+                }
+                (b"codePoints", 0, 0) => {
+                    let units = mutf8_utf16_units(
+                        self.object(handle)?
+                            .builder_text
+                            .as_ref()
+                            .ok_or(DalvikError::BadArguments)?,
+                    );
+                    return Ok(self.allocate_int_stream_units(&units, true));
+                }
                 _ => {}
             }
         }
@@ -8086,6 +8174,14 @@ impl<'a> Vm<'a> {
                         0,
                     );
                     return Ok(stream);
+                }
+                (b"chars", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    return Ok(self.allocate_int_stream_units(&units, false));
+                }
+                (b"codePoints", 0, 0) => {
+                    let units = mutf8_utf16_units(&bytes);
+                    return Ok(self.allocate_int_stream_units(&units, true));
                 }
                 (b"toString", 0, 0) => return Ok(handle),
                 (b"isEmpty", 0, 0) => {
@@ -9738,6 +9834,26 @@ fn offset_by_code_points_units(units: &[u16], index: usize, offset: i32) -> Opti
         remaining += 1;
     }
     Some(at as i32)
+}
+
+/// Turns UTF-16 code units into the integer items of a code-point stream.
+fn code_point_items_from_units(units: &[u16]) -> Vec<u64> {
+    let mut items = Vec::new();
+    let mut index = 0usize;
+    while index < units.len() {
+        let first = units[index] as u32;
+        if (0xD800..=0xDBFF).contains(&first) && index + 1 < units.len() {
+            let second = units[index + 1] as u32;
+            if (0xDC00..=0xDFFF).contains(&second) {
+                items.push(u64::from(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)));
+                index += 2;
+                continue;
+            }
+        }
+        items.push(u64::from(first));
+        index += 1;
+    }
+    items
 }
 
 /// Splits UTF-16 text into lines on Java line terminators (`\n`, `\r`, `\r\n`).

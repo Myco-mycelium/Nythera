@@ -11210,3 +11210,23 @@ and without a start index, `codePointCount` ranges including split surrogate
 pairs and empty ranges, `offsetByCodePoints` forward/backward and inside a
 subarray, and the typed refusals.
 
+### String and StringBuilder IntStream (2026-12-31)
+
+`String.chars()`, `String.codePoints()`, `StringBuilder.chars()` and
+`StringBuilder.codePoints()` now return a synthetic
+`java.util.stream.IntStream`. The stream supports `count()`, `sum()`,
+`toArray()`, `forEach(IntConsumer)` and `iterator()`. The iterator is a
+`java.util.PrimitiveIterator.OfInt` that supports `hasNext()` and
+`nextInt()`, and refuses `remove()` with a catchable
+`UnsupportedOperationException`. `chars()` yields UTF-16 code units and
+`codePoints()` yields Unicode code points, including surrogate pairs.
+Stream methods that are not implemented yet throw a catchable
+`UnsupportedOperationException`; they do not return fake data.
+
+`userprog/classes_intstream.dex` (built by
+`tools/make_intstream_fixture.py`) proves 38 cases on every boot: plain,
+empty and surrogate text for both `String` and `StringBuilder`, `count`,
+`sum`, `toArray` length and elements, `forEach` with a real `IntConsumer`
+and a null-consumer refusal, iterator traversal and end checks, `remove`
+refusal, and one catchable refusal of an unimplemented stream method.
+
