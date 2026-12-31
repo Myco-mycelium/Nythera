@@ -11193,3 +11193,20 @@ the three Tangut component boundaries, Khitan and Nushu boundaries, and
 catchable refusals for Latin text, the unassigned Hangul gap and invalid code
 points.
 
+### Character char[] code-point overloads (2026-12-31)
+
+`Character.codePointAt(char[], int)`, `Character.codePointAt(char[], int, int)`,
+`Character.codePointBefore(char[], int)`, `Character.codePointBefore(char[], int, int)`,
+`Character.codePointCount(char[], int, int)` and
+`Character.offsetByCodePoints(char[], int, int, int, int)` now decode the real
+`char[]` array handle. They cover surrogate pairs, exclusive limits and
+subarray starts, and throw catchable `NullPointerException` or
+`IndexOutOfBoundsException` for null arrays and invalid ranges.
+
+`userprog/classes_character8.dex` (built by
+`tools/make_character8_fixture.py`) proves 41 cases on every boot: BMP and
+supplementary `codePointAt` with and without a limit, `codePointBefore` with
+and without a start index, `codePointCount` ranges including split surrogate
+pairs and empty ranges, `offsetByCodePoints` forward/backward and inside a
+subarray, and the typed refusals.
+

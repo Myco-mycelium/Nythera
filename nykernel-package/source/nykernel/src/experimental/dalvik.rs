@@ -4278,6 +4278,175 @@ impl<'a> Vm<'a> {
                 b"codePointAt"
                     if params.len() == 2
                         && args.len() == 2
+                        && char_param_is(self.data, params, 0, b"[C")
+                        && char_param_is(self.data, params, 1, b"I") =>
+                {
+                    if args[0] == 0 {
+                        return Some(Err(DalvikError::NullReference));
+                    }
+                    let units = match self.char_array_units(args[0]) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let index = args[1] as u32 as i32;
+                    if index < 0 || index as usize >= units.len() {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let cp = match code_point_at_units(&units, index as usize) {
+                        Some(value) => value,
+                        None => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    return Some(Ok(cp as u32 as u64));
+                }
+                b"codePointAt"
+                    if params.len() == 3
+                        && args.len() == 3
+                        && char_param_is(self.data, params, 0, b"[C")
+                        && char_param_is(self.data, params, 1, b"I")
+                        && char_param_is(self.data, params, 2, b"I") =>
+                {
+                    if args[0] == 0 {
+                        return Some(Err(DalvikError::NullReference));
+                    }
+                    let units = match self.char_array_units(args[0]) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let index = args[1] as u32 as i32;
+                    let limit = args[2] as u32 as i32;
+                    if index < 0
+                        || limit < 0
+                        || limit as usize > units.len()
+                        || index >= limit
+                    {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let cp = match code_point_at_units(&units[..limit as usize], index as usize) {
+                        Some(value) => value,
+                        None => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    return Some(Ok(cp as u32 as u64));
+                }
+                b"codePointBefore"
+                    if params.len() == 2
+                        && args.len() == 2
+                        && char_param_is(self.data, params, 0, b"[C")
+                        && char_param_is(self.data, params, 1, b"I") =>
+                {
+                    if args[0] == 0 {
+                        return Some(Err(DalvikError::NullReference));
+                    }
+                    let units = match self.char_array_units(args[0]) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let index = args[1] as u32 as i32;
+                    if index < 1 || index as usize > units.len() {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let cp = match code_point_before_units(&units, index as usize) {
+                        Some(value) => value,
+                        None => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    return Some(Ok(cp as u32 as u64));
+                }
+                b"codePointBefore"
+                    if params.len() == 3
+                        && args.len() == 3
+                        && char_param_is(self.data, params, 0, b"[C")
+                        && char_param_is(self.data, params, 1, b"I")
+                        && char_param_is(self.data, params, 2, b"I") =>
+                {
+                    if args[0] == 0 {
+                        return Some(Err(DalvikError::NullReference));
+                    }
+                    let units = match self.char_array_units(args[0]) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let index = args[1] as u32 as i32;
+                    let start = args[2] as u32 as i32;
+                    if index <= start || start < 0 || index as usize > units.len() {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let slice = &units[start as usize..index as usize];
+                    let cp = match code_point_before_units(slice, slice.len()) {
+                        Some(value) => value,
+                        None => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    return Some(Ok(cp as u32 as u64));
+                }
+                b"codePointCount"
+                    if params.len() == 3
+                        && args.len() == 3
+                        && char_param_is(self.data, params, 0, b"[C")
+                        && char_param_is(self.data, params, 1, b"I")
+                        && char_param_is(self.data, params, 2, b"I") =>
+                {
+                    if args[0] == 0 {
+                        return Some(Err(DalvikError::NullReference));
+                    }
+                    let units = match self.char_array_units(args[0]) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let offset = args[1] as u32 as i32;
+                    let count = args[2] as u32 as i32;
+                    if offset < 0 || count < 0 {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let begin = offset as usize;
+                    let end = match begin.checked_add(count as usize) {
+                        Some(value) if value <= units.len() => value,
+                        _ => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    let counted = match code_point_count_units(&units, begin, end) {
+                        Some(value) => value,
+                        None => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    return Some(Ok(counted as u32 as u64));
+                }
+                b"offsetByCodePoints"
+                    if params.len() == 5
+                        && args.len() == 5
+                        && char_param_is(self.data, params, 0, b"[C")
+                        && char_param_is(self.data, params, 1, b"I")
+                        && char_param_is(self.data, params, 2, b"I")
+                        && char_param_is(self.data, params, 3, b"I")
+                        && char_param_is(self.data, params, 4, b"I") =>
+                {
+                    if args[0] == 0 {
+                        return Some(Err(DalvikError::NullReference));
+                    }
+                    let units = match self.char_array_units(args[0]) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let start = args[1] as u32 as i32;
+                    let count = args[2] as u32 as i32;
+                    let index = args[3] as u32 as i32;
+                    let offset = args[4] as u32 as i32;
+                    if start < 0 || count < 0 || index < start {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let begin = start as usize;
+                    let end = match begin.checked_add(count as usize) {
+                        Some(value) if value <= units.len() => value,
+                        _ => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    if index as usize > end {
+                        return Some(Err(DalvikError::IndexOutOfBounds));
+                    }
+                    let slice = &units[begin..end];
+                    let moved = match offset_by_code_points_units(slice, index as usize - begin, offset) {
+                        Some(value) => value,
+                        None => return Some(Err(DalvikError::IndexOutOfBounds)),
+                    };
+                    return Some(Ok(moved as u32 as u64 + start as u32 as u64));
+                }
+                b"codePointAt"
+                    if params.len() == 2
+                        && args.len() == 2
                         && char_param_is(self.data, params, 0, b"Ljava/lang/CharSequence;")
                         && char_param_is(self.data, params, 1, b"I") =>
                 {
