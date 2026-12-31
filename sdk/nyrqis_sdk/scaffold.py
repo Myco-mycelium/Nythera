@@ -143,6 +143,52 @@ Then open http://localhost:8080 in your browser.
 ''',
         },
     },
+    "blood": {
+        "description": "Blood application for Nyrqis",
+        "files": {
+            "package.blood": '''Package {{
+    name: "{name}"
+    src: "src"
+    entry: "{package_name}.main"
+}}
+''',
+            "src/main.blood": '''namespace {package_name}
+
+pub fn greet(name: str) -> str {{
+    "Hello, $name!"
+}}
+
+pub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
+    std.sys.Stdio.write_out("${{greet("Nyrqis")}}\\n")?
+}}
+
+test "greets" {{
+    assert greet("Nyrqis") == "Hello, Nyrqis!"
+}}
+''',
+            "README.md": '''# {name}
+
+{description}
+
+## Requirements
+
+Blood 0.0.26 or newer and Clang 16 or newer. Install Blood from
+<https://blood-lang.org> and put `blood` on your PATH.
+
+## Build and test
+
+```bash
+blood test
+blood check
+blood lint
+blood build {package_name}.main -o {name}
+blood run
+```
+''',
+            ".gitignore": '''build/
+''',
+        },
+    },
     "rust": {
         "description": "Rust library for Nyrqis",
         "files": {
@@ -223,7 +269,7 @@ def generate_project(
     name : str
         Project name (used for directory and package name).
     template : str
-        Template type: "app", "shell", or "rust".
+        Template type: "app", "shell", "rust", or "blood".
     description : str
         Project description.
     output_dir : str, optional
@@ -324,6 +370,10 @@ def main():
         print(f"  cd {project_dir}")
         if args.template == "rust":
             print(f"  cargo build --release")
+        elif args.template == "blood":
+            package_name = args.name.replace("-", "_")
+            print(f"  blood test")
+            print(f"  blood build {package_name}.main -o {args.name}")
         else:
             print(f"  pip install -e .")
     except Exception as e:

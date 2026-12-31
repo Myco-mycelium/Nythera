@@ -51,6 +51,16 @@ administration, research) is recorded in the ADR's component view — it
 is always **above the boundary**, never an execution language for a
 platform layer.
 
+## Application languages
+
+Applications that target Nyrqis through the SDK can use the languages in the
+SDK templates. The `blood` template (`nyq new <name> -t blood`) creates a real
+Blood package with `package.blood`, `src/main.blood`, an inline test and a
+`README.md`. Blood is early pre-alpha and compiles to native code and
+WebAssembly through its own `blood` toolchain; it has no freestanding target,
+so it is not a platform or kernel language. See the
+[SDK README](../../sdk/README.md) for the template and toolchain steps.
+
 ## How to decide for a NEW component
 
 1. **Which side of the platform boundary does it run on?** If it ships

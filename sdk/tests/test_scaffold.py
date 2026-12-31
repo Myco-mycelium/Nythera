@@ -20,6 +20,7 @@ class TestTemplates(unittest.TestCase):
         self.assertIn("app", TEMPLATES)
         self.assertIn("shell", TEMPLATES)
         self.assertIn("rust", TEMPLATES)
+        self.assertIn("blood", TEMPLATES)
 
     def test_template_descriptions(self):
         """All templates have descriptions."""
@@ -85,6 +86,24 @@ class TestGenerateProject(unittest.TestCase):
         self.assertTrue((project_dir / "Cargo.toml").exists())
         self.assertTrue((project_dir / "src" / "lib.rs").exists())
         self.assertTrue((project_dir / "README.md").exists())
+
+    def test_generate_blood_template(self):
+        """Generate blood project from template."""
+        with tempfile.TemporaryDirectory() as tmp:
+            project = generate_project(
+                name="blood-demo",
+                template="blood",
+                description="Test blood app",
+                output_dir=tmp,
+            )
+            package = (project / "package.blood").read_text()
+            source = (project / "src" / "main.blood").read_text()
+            self.assertIn('name: "blood-demo"', package)
+            self.assertIn('entry: "blood_demo.main"', package)
+            self.assertIn("namespace blood_demo", source)
+            self.assertIn("pub fn main()", source)
+            self.assertIn("test \"greets\"", source)
+            self.assertTrue((project / "README.md").exists())
 
     def test_invalid_template_raises(self):
         """Invalid template raises ValueError."""

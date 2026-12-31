@@ -19,6 +19,9 @@ nyq new my-shell -t shell
 # Create a Rust library
 nyq new my-lib -t rust
 
+# Create a Blood application
+nyq new my-blood-app -t blood
+
 # Build and test
 nyq build
 nyq test
@@ -142,6 +145,7 @@ Per ADR-0020, the SDK uses:
 - **Rust**: Core implementation (behind FFI boundary)
 - **C++**: Platform services
 - **C#**: Secondary bindings (future)
+- **Blood**: Application language through the `blood` template (Blood 0.0.26+, pre-alpha; compiles to native code and WebAssembly with the `blood` toolchain). Blood is not a kernel or firmware language because it has no freestanding target yet.
 
 ## Testing
 
