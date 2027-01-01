@@ -77,6 +77,7 @@ static REGEX_DEX: &[u8] = include_bytes!("../../userprog/classes_regex.dex");
 static REGEX2_DEX: &[u8] = include_bytes!("../../userprog/classes_regex2.dex");
 static REGEX3_DEX: &[u8] = include_bytes!("../../userprog/classes_regex3.dex");
 static REGEX4_DEX: &[u8] = include_bytes!("../../userprog/classes_regex4.dex");
+static REGEX5_DEX: &[u8] = include_bytes!("../../userprog/classes_regex5.dex");
 static FORMATLOCALE_DEX: &[u8] = include_bytes!("../../userprog/classes_formatlocale.dex");
 static CHARACTER4_DEX: &[u8] = include_bytes!("../../userprog/classes_character4.dex");
 static CHARACTER5_DEX: &[u8] = include_bytes!("../../userprog/classes_character5.dex");
@@ -1933,8 +1934,8 @@ fn run_regex3() -> bool {
         b"flagLookaheadReplace",
         b"commentsReplace",
         b"multilineAlternation",
-        b"flagUnicodeClass",
-        b"flagUnixLines",
+        b"flagUnknownUpper",
+        b"flagScopedUnknown",
         b"flagUnknown",
         b"flagMissingTerminator",
         b"flagMissingGroupParen",
@@ -1999,8 +2000,8 @@ fn run_regex4() -> bool {
         b"unicodeInsensitiveReplace",
         b"unicodeClassReplace",
         b"unicodeNamedReplace",
-        b"catchUnicodeClassFlag",
-        b"catchUnixLinesFlag",
+        b"catchUnknownFlag",
+        b"catchUnclosedUnixFlag",
         b"catchMalformedUnicodeFlag",
     ];
     let mut passed = 0usize;
@@ -2019,6 +2020,79 @@ fn run_regex4() -> bool {
     let ok = passed == cases.len();
     serial_println!(
         "  experimental apk-demo: Dalvik String regex unicode case -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_regex5() -> bool {
+    let mut vm = match Vm::new(REGEX5_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_regex5.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/Regex5Flow;";
+    let cases: [&[u8]; 36] = [
+        b"unicodeDigitArabic",
+        b"unicodeDigitAscii",
+        b"defaultDigitMissArabic",
+        b"unicodeWordGreek",
+        b"defaultWordMissGreek",
+        b"unicodeSpaceNbsp",
+        b"defaultSpaceMissNbsp",
+        b"unicodeWordGreekRun",
+        b"unicodeWordJoiner",
+        b"unicodeWordMark",
+        b"unicodeWordConnector",
+        b"unicodeCaseImplied",
+        b"unicodeScoped",
+        b"unicodeNegated",
+        b"unixDotCarriageReturn",
+        b"defaultDotCarriageReturn",
+        b"unixDotNEL",
+        b"unixDotLineSeparator",
+        b"unixDotStillSkipsLF",
+        b"unixScopedDot",
+        b"unixNegatedDot",
+        b"unicodeWordReplace",
+        b"defaultMultilineCaretReplace",
+        b"unixMultilineCaretReplace",
+        b"defaultMultilineLineReplace",
+        b"unixMultilineCRLineReplace",
+        b"unixMultilineLFLineReplace",
+        b"defaultDollarReplace",
+        b"unixDollarReplace",
+        b"unixDollarLFReplace",
+        b"defaultEndReplace",
+        b"unixEndReplace",
+        b"defaultDotReplaceTerminators",
+        b"unixDotReplaceTerminators",
+        b"catchUnknownFlag",
+        b"catchUnclosedUnixFlag",
+    ];
+    let mut passed = 0usize;
+    for name in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(1) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: String regex unicode class case {} FAILED: {:?} (expect 1)",
+                text,
+                result
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik String regex unicode class -- {}/{} cases passed -- {}",
         passed,
         cases.len(),
         verdict(ok)
@@ -4707,6 +4781,7 @@ pub fn run() -> bool {
     let regex2_ok = run_regex2();
     let regex3_ok = run_regex3();
     let regex4_ok = run_regex4();
+    let regex5_ok = run_regex5();
     let formatlocale_ok = run_formatlocale();
     let character4_ok = run_character4();
     let character5_ok = run_character5();
@@ -4828,6 +4903,7 @@ pub fn run() -> bool {
         && regex2_ok
         && regex3_ok
         && regex4_ok
+        && regex5_ok
         && formatlocale_ok
         && character4_ok
         && character5_ok
@@ -4840,7 +4916,7 @@ pub fn run() -> bool {
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String lines {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String regex lookaround {}, Dalvik String regex flags {}, Dalvik String regex unicode case {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik Character code points {}, Dalvik Character names {}, Dalvik Character char arrays {}, Dalvik String/Builder IntStream {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String lines {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String regex lookaround {}, Dalvik String regex flags {}, Dalvik String regex unicode case {}, Dalvik String regex unicode class {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik Character code points {}, Dalvik Character names {}, Dalvik Character char arrays {}, Dalvik String/Builder IntStream {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -4912,6 +4988,7 @@ pub fn run() -> bool {
         verdict(regex2_ok),
         verdict(regex3_ok),
         verdict(regex4_ok),
+        verdict(regex5_ok),
         verdict(formatlocale_ok),
         verdict(character4_ok),
         verdict(character5_ok),

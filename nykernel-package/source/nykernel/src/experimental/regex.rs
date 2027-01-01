@@ -8,20 +8,23 @@
 //! negative lookahead `(?=...)` `(?!...)`, fixed-width positive and negative
 //! lookbehind `(?<=...)` `(?<!...)`, numbered backreferences `\1`..`\9`,
 //! named backreferences `\k<name>`, flags `(?i)` `(?m)` `(?s)` `(?x)` `(?u)`
-//! and their scoped `(?i:...)` / negated `(?-i)` forms, the anchors
-//! `\A \z \Z`, alternation, greedy and lazy quantifiers
+//! `(?U)` `(?d)` and their scoped `(?i:...)` / negated `(?-i)` forms, the
+//! anchors `\A \z \Z`, alternation, greedy and lazy quantifiers
 //! `* + ? {m} {m,} {m,n}`, and word boundaries `\b \B`. Case-insensitive
 //! matching folds ASCII letters only unless `(?u)` (`UNICODE_CASE`) is on, in
 //! which case it uses Unicode simple case folding (one code point to one code
-//! point, as Java's Pattern does).
-//! Unsupported constructs (the `(?U)` and `(?d)` flags, variable-width
-//! lookbehind, unknown names) return `Err(())`, so the caller raises a
-//! catchable `IllegalArgumentException` instead of guessing.
+//! point, as Java's Pattern does). `(?U)` (`UNICODE_CHARACTER_CLASS`) makes
+//! `\d`, `\w`, `\s` and `\b` use Unicode definitions and implies
+//! `(?u)`. `(?d)` (`UNIX_LINES`) makes only `\n` a line terminator.
+//! Unsupported constructs (variable-width lookbehind, unknown flags or names)
+//! return `Err(())`, so the caller raises a catchable `IllegalArgumentException`
+//! instead of guessing.
 //!
 //! Matching is on Unicode code points decoded from UTF-16 code units. Without
-//! the Java `MULTILINE`, `DOTALL` or `UNICODE_CHARACTER_CLASS` flags, `^` and
-//! `$` use the default input boundaries, `.` does not match line terminators,
-//! and `\d`, `\w`, `\s` are ASCII classes, as in Java's default pattern.
+//! the Java `MULTILINE`, `DOTALL`, `UNICODE_CHARACTER_CLASS` or `UNIX_LINES`
+//! flags, `^` and `$` use the default input boundaries, `.` does not match
+//! line terminators, and `\d`, `\w`, `\s` are ASCII classes, as in Java's
+//! default pattern.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -38,6 +41,8 @@ struct Flags {
     dotall: bool,
     comments: bool,
     unicode_case: bool,
+    unicode_class: bool,
+    unix_lines: bool,
 }
 
 impl Flags {
@@ -47,15 +52,17 @@ impl Flags {
         dotall: false,
         comments: false,
         unicode_case: false,
+        unicode_class: false,
+        unix_lines: false,
     };
 }
 
 #[derive(Clone)]
 enum ClassItem {
     Range(u32, u32),
-    Digit(bool),
-    Word(bool),
-    Space(bool),
+    Digit { negate: bool, unicode: bool },
+    Word { negate: bool, unicode: bool },
+    Space { negate: bool, unicode: bool },
 }
 
 #[derive(Clone)]
@@ -68,17 +75,25 @@ enum Node {
     },
     Any {
         dotall: bool,
+        unix_lines: bool,
     },
     Start {
         multiline: bool,
+        unix_lines: bool,
     },
     End {
         multiline: bool,
+        unix_lines: bool,
     },
     BeginInput,
     EndInput,
-    EndInputFinalTerminator,
-    Boundary(bool),
+    EndInputFinalTerminator {
+        unix_lines: bool,
+    },
+    Boundary {
+        want: bool,
+        unicode_class: bool,
+    },
     Class {
         negated: bool,
         items: Vec<ClassItem>,
@@ -171,23 +186,76 @@ fn prev_cp(units: &[u16], pos: usize) -> Option<u32> {
     Some(last as u32)
 }
 
-fn is_line_terminator(cp: u32) -> bool {
-    matches!(cp, 0x0a | 0x0d | 0x85 | 0x2028 | 0x2029)
+fn is_line_terminator(cp: u32, unix_lines: bool) -> bool {
+    if unix_lines {
+        cp == 0x0a
+    } else {
+        matches!(cp, 0x0a | 0x0d | 0x85 | 0x2028 | 0x2029)
+    }
 }
 
-fn is_word(cp: u32) -> bool {
+fn is_ascii_word(cp: u32) -> bool {
     cp == b'_' as u32
         || (b'a' as u32..=b'z' as u32).contains(&cp)
         || (b'A' as u32..=b'Z' as u32).contains(&cp)
         || (b'0' as u32..=b'9' as u32).contains(&cp)
 }
 
+fn is_unicode_word(cp: u32) -> bool {
+    use crate::experimental::char_map;
+    if char_map::is_alphabetic(cp) || cp == 0x200c || cp == 0x200d {
+        return true;
+    }
+    matches!(char_map::type_of(cp), 6 | 7 | 8 | 9 | 23)
+}
+
+fn is_word_class(cp: u32, unicode: bool) -> bool {
+    if unicode {
+        is_unicode_word(cp)
+    } else {
+        is_ascii_word(cp)
+    }
+}
+
 fn is_space(cp: u32) -> bool {
     matches!(cp, 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20)
 }
 
+fn is_unicode_space(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x09..=0x0d
+            | 0x20
+            | 0x85
+            | 0xa0
+            | 0x1680
+            | 0x2000..=0x200a
+            | 0x2028
+            | 0x2029
+            | 0x202f
+            | 0x205f
+            | 0x3000
+    )
+}
+
+fn is_space_class(cp: u32, unicode: bool) -> bool {
+    if unicode {
+        is_unicode_space(cp)
+    } else {
+        is_space(cp)
+    }
+}
+
 fn is_digit(cp: u32) -> bool {
     (b'0' as u32..=b'9' as u32).contains(&cp)
+}
+
+fn is_digit_class(cp: u32, unicode: bool) -> bool {
+    if unicode {
+        crate::experimental::char_map::is_digit(cp)
+    } else {
+        is_digit(cp)
+    }
 }
 
 fn ascii_lower(cp: u32) -> u32 {
@@ -276,7 +344,7 @@ impl Parser {
                     self.pos += 1;
                     while let Some(next) = self.peek() {
                         self.pos += 1;
-                        if is_line_terminator(next) {
+                        if is_line_terminator(next, self.flags.unix_lines) {
                             break;
                         }
                     }
@@ -544,6 +612,15 @@ impl Parser {
                                 } else if symbol == b'u' as u32 {
                                     new_flags.unicode_case = !negate;
                                     self.pos += 1;
+                                } else if symbol == b'U' as u32 {
+                                    new_flags.unicode_class = !negate;
+                                    if !negate {
+                                        new_flags.unicode_case = true;
+                                    }
+                                    self.pos += 1;
+                                } else if symbol == b'd' as u32 {
+                                    new_flags.unix_lines = !negate;
+                                    self.pos += 1;
                                 } else if symbol == b':' as u32 || symbol == b')' as u32 {
                                     self.pos += 1;
                                     if symbol == b')' as u32 {
@@ -589,12 +666,15 @@ impl Parser {
             b'[' if cp == b'[' as u32 => self.parse_class(),
             b'.' if cp == b'.' as u32 => Ok(Node::Any {
                 dotall: self.flags.dotall,
+                unix_lines: self.flags.unix_lines,
             }),
             b'^' if cp == b'^' as u32 => Ok(Node::Start {
                 multiline: self.flags.multiline,
+                unix_lines: self.flags.unix_lines,
             }),
             b'$' if cp == b'$' as u32 => Ok(Node::End {
                 multiline: self.flags.multiline,
+                unix_lines: self.flags.unix_lines,
             }),
             b'\\' if cp == b'\\' as u32 => self.parse_atom_escape(),
             b'*' if cp == b'*' as u32 => Err(()),
@@ -642,48 +722,75 @@ impl Parser {
         let cp = self.next().ok_or(())?;
         let insensitive = self.flags.insensitive;
         let unicode_case = self.flags.unicode_case;
+        let unicode_class = self.flags.unicode_class;
         match cp {
             0x64 => Ok(Node::Class {
                 negated: false,
-                items: vec![ClassItem::Digit(false)],
+                items: vec![ClassItem::Digit {
+                    negate: false,
+                    unicode: unicode_class,
+                }],
                 insensitive,
                 unicode_case,
             }),
             0x44 => Ok(Node::Class {
                 negated: false,
-                items: vec![ClassItem::Digit(true)],
+                items: vec![ClassItem::Digit {
+                    negate: true,
+                    unicode: unicode_class,
+                }],
                 insensitive,
                 unicode_case,
             }),
             0x77 => Ok(Node::Class {
                 negated: false,
-                items: vec![ClassItem::Word(false)],
+                items: vec![ClassItem::Word {
+                    negate: false,
+                    unicode: unicode_class,
+                }],
                 insensitive,
                 unicode_case,
             }),
             0x57 => Ok(Node::Class {
                 negated: false,
-                items: vec![ClassItem::Word(true)],
+                items: vec![ClassItem::Word {
+                    negate: true,
+                    unicode: unicode_class,
+                }],
                 insensitive,
                 unicode_case,
             }),
             0x73 => Ok(Node::Class {
                 negated: false,
-                items: vec![ClassItem::Space(false)],
+                items: vec![ClassItem::Space {
+                    negate: false,
+                    unicode: unicode_class,
+                }],
                 insensitive,
                 unicode_case,
             }),
             0x53 => Ok(Node::Class {
                 negated: false,
-                items: vec![ClassItem::Space(true)],
+                items: vec![ClassItem::Space {
+                    negate: true,
+                    unicode: unicode_class,
+                }],
                 insensitive,
                 unicode_case,
             }),
-            0x62 => Ok(Node::Boundary(true)),
-            0x42 => Ok(Node::Boundary(false)),
+            0x62 => Ok(Node::Boundary {
+                want: true,
+                unicode_class,
+            }),
+            0x42 => Ok(Node::Boundary {
+                want: false,
+                unicode_class,
+            }),
             0x41 => Ok(Node::BeginInput),
             0x7a => Ok(Node::EndInput),
-            0x5a => Ok(Node::EndInputFinalTerminator),
+            0x5a => Ok(Node::EndInputFinalTerminator {
+                unix_lines: self.flags.unix_lines,
+            }),
             0x31..=0x39 => {
                 let mut group = (cp - b'0' as u32) as usize;
                 while let Some(next) = self.peek() {
@@ -737,13 +844,32 @@ impl Parser {
             return Ok(ClassAtom::Cp(cp));
         }
         let escaped = self.next().ok_or(())?;
+        let unicode = self.flags.unicode_class;
         match escaped {
-            0x64 => Ok(ClassAtom::Item(ClassItem::Digit(false))),
-            0x44 => Ok(ClassAtom::Item(ClassItem::Digit(true))),
-            0x77 => Ok(ClassAtom::Item(ClassItem::Word(false))),
-            0x57 => Ok(ClassAtom::Item(ClassItem::Word(true))),
-            0x73 => Ok(ClassAtom::Item(ClassItem::Space(false))),
-            0x53 => Ok(ClassAtom::Item(ClassItem::Space(true))),
+            0x64 => Ok(ClassAtom::Item(ClassItem::Digit {
+                negate: false,
+                unicode,
+            })),
+            0x44 => Ok(ClassAtom::Item(ClassItem::Digit {
+                negate: true,
+                unicode,
+            })),
+            0x77 => Ok(ClassAtom::Item(ClassItem::Word {
+                negate: false,
+                unicode,
+            })),
+            0x57 => Ok(ClassAtom::Item(ClassItem::Word {
+                negate: true,
+                unicode,
+            })),
+            0x73 => Ok(ClassAtom::Item(ClassItem::Space {
+                negate: false,
+                unicode,
+            })),
+            0x53 => Ok(ClassAtom::Item(ClassItem::Space {
+                negate: true,
+                unicode,
+            })),
             0x62 => Ok(ClassAtom::Cp(0x08)),
             _ => Ok(ClassAtom::Cp(self.escape_cp(escaped)?)),
         }
@@ -780,7 +906,7 @@ impl Parser {
                                         probe += 1;
                                         while let Some(unit) = self.cps.get(probe).copied() {
                                             probe += 1;
-                                            if is_line_terminator(unit) {
+                                            if is_line_terminator(unit, self.flags.unix_lines) {
                                                 break;
                                             }
                                         }
@@ -836,9 +962,9 @@ fn class_matches(
     let matches_candidate = |candidate: u32| {
         items.iter().any(|item| match *item {
             ClassItem::Range(start, end) => candidate >= start && candidate <= end,
-            ClassItem::Digit(negate) => is_digit(cp) != negate,
-            ClassItem::Word(negate) => is_word(cp) != negate,
-            ClassItem::Space(negate) => is_space(cp) != negate,
+            ClassItem::Digit { negate, unicode } => is_digit_class(cp, unicode) != negate,
+            ClassItem::Word { negate, unicode } => is_word_class(cp, unicode) != negate,
+            ClassItem::Space { negate, unicode } => is_space_class(cp, unicode) != negate,
         })
     };
     let mut found = matches_candidate(cp);
@@ -876,43 +1002,47 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn line_start(&self, pos: usize) -> bool {
+    fn line_start(&self, pos: usize, unix_lines: bool) -> bool {
         if pos == 0 {
             return true;
         }
         let prev = self.input[pos - 1] as u32;
-        if prev == b'\r' as u32
+        if !unix_lines
+            && prev == b'\r' as u32
             && pos < self.input.len()
             && self.input[pos] == b'\n' as u16
         {
             return false;
         }
-        is_line_terminator(prev)
+        is_line_terminator(prev, unix_lines)
     }
 
-    fn line_end(&self, pos: usize) -> bool {
+    fn line_end(&self, pos: usize, unix_lines: bool) -> bool {
         if pos >= self.input.len() {
             return true;
         }
         let cp = self.input[pos] as u32;
-        if cp == b'\n' as u32 && pos > 0 && self.input[pos - 1] == b'\r' as u16 {
+        if !unix_lines && cp == b'\n' as u32 && pos > 0 && self.input[pos - 1] == b'\r' as u16 {
             return false;
         }
-        is_line_terminator(cp)
+        is_line_terminator(cp, unix_lines)
     }
 
-    fn at_end(&self, pos: usize) -> bool {
+    fn at_end(&self, pos: usize, unix_lines: bool) -> bool {
         let len = self.input.len();
         if pos == len {
             return true;
         }
         if pos + 1 == len {
             let last = self.input[pos] as u32;
-            if is_line_terminator(last) {
+            if is_line_terminator(last, unix_lines) {
                 return true;
             }
         }
-        if pos + 2 == len && self.input[pos] == b'\r' as u16 && self.input[pos + 1] == b'\n' as u16
+        if !unix_lines
+            && pos + 2 == len
+            && self.input[pos] == b'\r' as u16
+            && self.input[pos + 1] == b'\n' as u16
         {
             return true;
         }
@@ -938,16 +1068,23 @@ impl<'a> Matcher<'a> {
                 }
                 _ => Ok(Vec::new()),
             },
-            Node::Any { dotall } => match next_cp(self.input, state.pos) {
-                Some((cp, length)) if *dotall || !is_line_terminator(cp) => Ok(vec![State {
-                    pos: state.pos + length,
-                    caps: state.caps,
-                }]),
+            Node::Any { dotall, unix_lines } => match next_cp(self.input, state.pos) {
+                Some((cp, length))
+                    if *dotall || !is_line_terminator(cp, *unix_lines) =>
+                {
+                    Ok(vec![State {
+                        pos: state.pos + length,
+                        caps: state.caps,
+                    }])
+                }
                 _ => Ok(Vec::new()),
             },
-            Node::Start { multiline } => {
+            Node::Start {
+                multiline,
+                unix_lines,
+            } => {
                 let matched = if *multiline {
-                    self.line_start(state.pos)
+                    self.line_start(state.pos, *unix_lines)
                 } else {
                     state.pos == 0
                 };
@@ -957,11 +1094,14 @@ impl<'a> Matcher<'a> {
                     Ok(Vec::new())
                 }
             }
-            Node::End { multiline } => {
+            Node::End {
+                multiline,
+                unix_lines,
+            } => {
                 let matched = if *multiline {
-                    self.line_end(state.pos)
+                    self.line_end(state.pos, *unix_lines)
                 } else {
-                    self.at_end(state.pos)
+                    self.at_end(state.pos, *unix_lines)
                 };
                 if matched {
                     Ok(vec![state])
@@ -983,17 +1123,22 @@ impl<'a> Matcher<'a> {
                     Ok(Vec::new())
                 }
             }
-            Node::EndInputFinalTerminator => {
-                if self.at_end(state.pos) {
+            Node::EndInputFinalTerminator { unix_lines } => {
+                if self.at_end(state.pos, *unix_lines) {
                     Ok(vec![state])
                 } else {
                     Ok(Vec::new())
                 }
             }
-            Node::Boundary(want) => {
-                let before = prev_cp(self.input, state.pos).map(is_word).unwrap_or(false);
+            Node::Boundary {
+                want,
+                unicode_class,
+            } => {
+                let before = prev_cp(self.input, state.pos)
+                    .map(|cp| is_word_class(cp, *unicode_class))
+                    .unwrap_or(false);
                 let after = next_cp(self.input, state.pos)
-                    .map(|(cp, _)| is_word(cp))
+                    .map(|(cp, _)| is_word_class(cp, *unicode_class))
                     .unwrap_or(false);
                 let is_boundary = before != after;
                 if is_boundary == *want {
@@ -1230,13 +1375,13 @@ fn fixed_width(node: &Node) -> Result<usize, ()> {
         | Node::End { .. }
         | Node::BeginInput
         | Node::EndInput
-        | Node::EndInputFinalTerminator
-        | Node::Boundary(_) => Ok(0),
+        | Node::EndInputFinalTerminator { .. }
+        | Node::Boundary { .. } => Ok(0),
         Node::Literal { cp, .. } => Ok(if *cp > 0xFFFF { 2 } else { 1 }),
         Node::Class { items, .. } => {
             if items.iter().all(|item| match *item {
                 ClassItem::Range(_, end) => end <= 0xFFFF,
-                ClassItem::Digit(_) | ClassItem::Word(_) | ClassItem::Space(_) => true,
+                ClassItem::Digit { .. } | ClassItem::Word { .. } | ClassItem::Space { .. } => true,
             }) {
                 Ok(1)
             } else {

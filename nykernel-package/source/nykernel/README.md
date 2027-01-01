@@ -710,8 +710,8 @@ and word boundaries `\b \B`. Lookahead, lookbehind, backreferences and named
 groups are described in the next regex section. Replacements support `$n`
 group references, `${name}` named group references and backslash escapes.
 Split follows Java's trailing-empty removal and limit rules. Unsupported
-constructs (the `(?U)` and `(?d)` flags, unknown escapes, malformed groups or
-ranges, variable-width lookbehind) and invalid group references throw a
+constructs (unknown escapes, malformed groups or ranges, variable-width
+lookbehind) and invalid group references throw a
 catchable
 `IllegalArgumentException`. A null string or pattern throws
 `NullPointerException`. Matching uses Unicode code points decoded from UTF-16
@@ -827,8 +827,8 @@ unless `(?u)` is also set), `(?m)` multiline `^`/`$`, `(?s)` dot-all,
 `(?x)` comments mode and `(?u)` Unicode case folding, scoped forms such as
 `(?i:...)`, and negation such as `(?-i)`. Flags apply to the rest of the enclosing group, do not leak out of a
 group, and apply to literals, character-class ranges and backreferences. The
-`(?U)` and `(?d)` flags, unknown flags and malformed flag groups throw a
-catchable `IllegalArgumentException`. The anchors `\A` (start of input),
+`(?U)` and `(?d)` flags are supported, unknown flags and malformed flag groups
+throw a catchable `IllegalArgumentException`. The anchors `\A` (start of input),
 `\z` (end of input) and `\Z` (end of input or before the final line
 terminator) now follow Java rules; they no longer all act as end of input.
 
@@ -873,16 +873,16 @@ folding by Unicode simple case folding for literals, character-class ranges,
 lookaround and backreferences: one code point folds to one code point using
 the existing Unicode case tables, so `Ä`/`ä`, `Σ`/`σ`/`ς`, Cyrillic pairs and
 the Kelvin sign match, while non-ASCII pairs still fail under `(?i)` alone.
-`(?U)` (`UNICODE_CHARACTER_CLASS`) and `(?d)` remain refused with a catchable
-`IllegalArgumentException`. The old `classes_regex3.dex` refusal case now uses
-`(?U)` and is named `flagUnicodeClass`.
+`(?U)` (`UNICODE_CHARACTER_CLASS`) and `(?d)` (`UNIX_LINES`) are now
+implemented; the old `classes_regex3.dex` refusal cases now use unknown flags
+`flagUnknownUpper` and `flagScopedUnknown`.
 
 `userprog/classes_regex4.dex` (built by `tools/make_regex4_fixture.py`) proves
 26 cases on every boot: Unicode literal folding and ASCII-only misses, Greek
 and Cyrillic pairs, Kelvin sign, Unicode class ranges with ASCII miss, negated
 and scoped `u` flags, Unicode lookahead and named backreference matches, exact
 `(?u)`-only behavior, 3 Unicode replacements with captured-group expansion,
-and 3 catchable refusals (`(?U)`, `(?d)` and an unclosed `(?iu`).
+and 3 catchable refusals (two unknown flags and an unclosed `(?iu`).
 
 ### Character.getName(int) algorithmic names (2026-12-31)
 
@@ -939,4 +939,24 @@ empty and surrogate text for both `String` and `StringBuilder`, `count`,
 `sum`, `toArray` length and elements, `forEach` with a real `IntConsumer`
 and a null-consumer refusal, iterator traversal and end checks, `remove`
 refusal, and one catchable refusal of an unimplemented stream method.
+
+### Regex Unicode character class and UNIX_LINES flags (2026-12-31)
+
+`(?U)` (`UNICODE_CHARACTER_CLASS`) now works in inline, scoped and negated
+forms. It makes `\d` match any Unicode decimal digit, `\w` match Unicode
+alphabetic characters, marks, decimal digits, connector punctuation and the
+ZWNJ/ZWJ joiners, `\s` match Unicode white space, and `\b`/`\B` use the
+same Unicode word definition. `(?U)` also implies `(?u)` Unicode case folding.
+`(?d)` (`UNIX_LINES`) now makes only `\n` a line terminator for `.`, `^`,
+`$` and `\Z`, so `\r`, `\u0085`, `\u2028` and `\u2029` are literal
+characters and line boundaries only follow `\n`. Both flags support scoped
+and negated forms. Unknown flags still throw a catchable
+`IllegalArgumentException`.
+
+`userprog/classes_regex5.dex` (built by `tools/make_regex5_fixture.py`)
+proves 36 cases on every boot: Unicode digit, word, space, mark, connector
+and joiner matches with ASCII-only misses, implied Unicode case, scoped and
+negated `U`, dot matching or skipping terminators with and without `d`,
+multiline `^`/`$` replacement boundaries on CR/LF/NEL/LS text, `\Z` behavior
+with and without `d`, and 2 catchable refusals for unknown and unclosed flags.
 
