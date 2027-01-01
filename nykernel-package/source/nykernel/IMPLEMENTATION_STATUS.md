@@ -11250,3 +11250,24 @@ negated `U`, dot matching or skipping terminators with and without `d`,
 multiline `^`/`$` replacement boundaries on CR/LF/NEL/LS text, `\Z` behavior
 with and without `d`, and 2 catchable refusals for unknown and unclosed flags.
 
+
+### Stream pipeline operations (2027-01-01)
+
+The synthetic `java.util.stream.Stream` from `String.lines()` now supports
+`filter(Predicate)`, `map(Function)`, `toArray()`, `limit(long)`,
+`skip(long)`, `anyMatch(Predicate)`, `allMatch(Predicate)` and
+`noneMatch(Predicate)`. Callbacks invoke the real DEX `test(Object)` and
+`apply(Object)` methods. The match methods stop early once the result is
+known. A null predicate or function throws a catchable
+`NullPointerException`; a negative count for `limit` or `skip` throws a
+catchable `IllegalArgumentException`. Methods that are not implemented yet,
+such as `sorted()` and `distinct()`, still throw a catchable
+`UnsupportedOperationException`; they do not return fake data.
+
+`userprog/classes_streampipeline.dex` (built by
+`tools/make_streampipeline_fixture.py`) proves 49 cases on every boot: filter
+and map results through `toList().toString()`, chained pipelines, `toArray()`
+length and elements, empty streams, the three match methods with true/false
+results and callback call counts for short-circuit proofs, `limit`/`skip`
+boundaries and combinations, and catchable refusals for null arguments,
+negative counts and unimplemented methods.

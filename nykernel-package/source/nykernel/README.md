@@ -847,9 +847,12 @@ Java's trailing-empty-line rule and returns a synthetic
 `toList()` returns a synthetic `java.util.List` handle that supports `size()`,
 `isEmpty()`, `get(int)` (catchable `IndexOutOfBoundsException`), `contains`,
 `iterator()` and `toString()`; the iterator supports `hasNext()` and `next()`
-(catchable `NoSuchElementException`). Other Stream/List/Iterator methods throw
-a catchable `UnsupportedOperationException`; no stream pipeline operations are
-faked. `String.join(CharSequence, Iterable)` calls `iterator()`, `hasNext()`
+(catchable `NoSuchElementException`). Stream also supports `filter(Predicate)`,
+`map(Function)`, `toArray()`, `limit(long)`, `skip(long)`,
+`anyMatch(Predicate)`, `allMatch(Predicate)` and `noneMatch(Predicate)` with
+real callbacks into DEX classes and short-circuit evaluation. Other
+Stream/List/Iterator methods throw a catchable `UnsupportedOperationException`;
+unimplemented stream pipeline operations are not faked. `String.join(CharSequence, Iterable)` calls `iterator()`, `hasNext()`
 and `next()` on a real DEX object that implements the interface (and a null
 element appends the text `null`). The array form of `String.join` was also
 corrected to append `null` for a null element instead of throwing, and
@@ -959,4 +962,24 @@ and joiner matches with ASCII-only misses, implied Unicode case, scoped and
 negated `U`, dot matching or skipping terminators with and without `d`,
 multiline `^`/`$` replacement boundaries on CR/LF/NEL/LS text, `\Z` behavior
 with and without `d`, and 2 catchable refusals for unknown and unclosed flags.
+
+### Stream pipeline operations (2027-01-01)
+
+The synthetic `java.util.stream.Stream` now supports `filter(Predicate)`,
+`map(Function)`, `toArray()`, `limit(long)`, `skip(long)`, `anyMatch(Predicate)`,
+`allMatch(Predicate)` and `noneMatch(Predicate)`. Callbacks call the real DEX
+methods `test(Object)` and `apply(Object)`. The match methods stop early when
+the result is known. A null predicate or function throws a catchable
+`NullPointerException`, and a negative `limit` or `skip` count throws a
+catchable `IllegalArgumentException`. Methods not implemented yet, such as
+`sorted()` and `distinct()`, still throw a catchable
+`UnsupportedOperationException`.
+
+`userprog/classes_streampipeline.dex` (built by
+`tools/make_streampipeline_fixture.py`) proves 49 cases on every boot: filter
+and map results through `toList().toString()`, chained pipelines,
+`toArray()` length and elements, empty streams, the three match methods with
+true/false results and callback call counts for short-circuit proofs,
+`limit`/`skip` boundaries and combinations, and catchable refusals for null
+arguments, negative counts and unimplemented methods.
 

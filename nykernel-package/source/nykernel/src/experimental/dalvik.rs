@@ -3131,6 +3131,149 @@ impl<'a> Vm<'a> {
                         outcome
                     }
                 }
+                (b"filter", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut kept = Vec::new();
+                        let mut outcome = Ok(0);
+                        for item in items {
+                            match self.call_object_named(args[0], b"test", &[item], depth) {
+                                Ok(Some(value)) => {
+                                    if value != 0 {
+                                        kept.push(item);
+                                    }
+                                }
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/stream/Stream;",
+                                kept,
+                                0,
+                            ));
+                        }
+                        outcome
+                    }
+                }
+                (b"map", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut mapped = Vec::new();
+                        let mut outcome = Ok(0);
+                        for item in items {
+                            match self.call_object_named(args[0], b"apply", &[item], depth) {
+                                Ok(Some(value)) => mapped.push(value),
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/stream/Stream;",
+                                mapped,
+                                0,
+                            ));
+                        }
+                        outcome
+                    }
+                }
+                (b"toArray", 0, 0) => {
+                    match self.type_index_for_descriptor(b"[Ljava/lang/Object;") {
+                        Some(array_type) => Ok(self.allocate_array_with(items, array_type)),
+                        None => Err(DalvikError::UnsupportedOperation),
+                    }
+                }
+                (b"limit", 1, 1) => {
+                    let count = args[0] as i64;
+                    if count < 0 {
+                        Err(DalvikError::IllegalArgument)
+                    } else {
+                        let take = if count as u64 >= items.len() as u64 {
+                            items.len()
+                        } else {
+                            count as usize
+                        };
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/stream/Stream;",
+                            items[..take].to_vec(),
+                            0,
+                        ))
+                    }
+                }
+                (b"skip", 1, 1) => {
+                    let count = args[0] as i64;
+                    if count < 0 {
+                        Err(DalvikError::IllegalArgument)
+                    } else {
+                        let start = if count as u64 >= items.len() as u64 {
+                            items.len()
+                        } else {
+                            count as usize
+                        };
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/stream/Stream;",
+                            items[start..].to_vec(),
+                            0,
+                        ))
+                    }
+                }
+                (b"anyMatch", 1, 1)
+                | (b"allMatch", 1, 1)
+                | (b"noneMatch", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut result = method_name != b"anyMatch";
+                        let mut outcome = Ok(0);
+                        for item in items {
+                            match self.call_object_named(args[0], b"test", &[item], depth) {
+                                Ok(Some(value)) => {
+                                    if value != 0 {
+                                        if method_name == b"anyMatch" {
+                                            result = true;
+                                            break;
+                                        }
+                                        if method_name == b"noneMatch" {
+                                            result = false;
+                                            break;
+                                        }
+                                    } else if method_name == b"allMatch" {
+                                        result = false;
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(u64::from(result));
+                        }
+                        outcome
+                    }
+                }
                 _ => Err(DalvikError::UnsupportedOperation),
             },
             1 => match (method_name, params.len(), args.len()) {

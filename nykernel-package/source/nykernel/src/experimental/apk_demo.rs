@@ -85,6 +85,7 @@ static CHARACTER6_DEX: &[u8] = include_bytes!("../../userprog/classes_character6
 static CHARACTER7_DEX: &[u8] = include_bytes!("../../userprog/classes_character7.dex");
 static CHARACTER8_DEX: &[u8] = include_bytes!("../../userprog/classes_character8.dex");
 static INTSTREAM_DEX: &[u8] = include_bytes!("../../userprog/classes_intstream.dex");
+static STREAMPIPE_DEX: &[u8] = include_bytes!("../../userprog/classes_streampipeline.dex");
 static STRCHARSET_DEX: &[u8] = include_bytes!("../../userprog/classes_strcharset.dex");
 static STRCASE_DEX: &[u8] = include_bytes!("../../userprog/classes_strcase.dex");
 static STRJOIN_DEX: &[u8] = include_bytes!("../../userprog/classes_strjoin.dex");
@@ -2643,6 +2644,93 @@ fn run_intstream() -> bool {
     ok
 }
 
+fn run_streampipeline() -> bool {
+    let mut vm = match Vm::new(STREAMPIPE_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_streampipeline.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StreamPipeFlow;";
+    let cases: [(&[u8], u64); 49] = [
+        (b"filterCount", 1),
+        (b"filterToListString", 1),
+        (b"filterNoneCount", 1),
+        (b"filterEmptyCount", 1),
+        (b"filterRepeatCount", 1),
+        (b"mapToListString", 1),
+        (b"mapCount", 1),
+        (b"mapThenFilterCount", 1),
+        (b"filterThenMapString", 1),
+        (b"toArrayLen", 3),
+        (b"toArrayFirst", 1),
+        (b"toArrayLast", 1),
+        (b"toArrayEmptyLen", 0),
+        (b"toArrayMappedSecond", 1),
+        (b"anyMatchTrue", 1),
+        (b"anyMatchFalse", 0),
+        (b"anyMatchEmpty", 0),
+        (b"allMatchMixed", 0),
+        (b"allMatchTrue", 1),
+        (b"allMatchEmpty", 1),
+        (b"noneMatchTrue", 1),
+        (b"noneMatchFalse", 0),
+        (b"noneMatchEmpty", 1),
+        (b"anyShortResult", 1),
+        (b"anyShortCalls", 1),
+        (b"allShortResult", 0),
+        (b"allShortCalls", 1),
+        (b"noneShortResult", 0),
+        (b"noneShortCalls", 1),
+        (b"limitTwoString", 1),
+        (b"limitTwoCount", 1),
+        (b"limitZeroCount", 1),
+        (b"limitLargeCount", 1),
+        (b"limitNegativeCatch", 1),
+        (b"limitMapString", 1),
+        (b"skipOneString", 1),
+        (b"skipOneCount", 1),
+        (b"skipAllCount", 1),
+        (b"skipLargeCount", 1),
+        (b"skipNegativeCatch", 1),
+        (b"skipMapString", 1),
+        (b"skipLimitCombo", 1),
+        (b"filterNullCatch", 1),
+        (b"mapNullCatch", 1),
+        (b"anyNullCatch", 1),
+        (b"allNullCatch", 1),
+        (b"noneNullCatch", 1),
+        (b"sortedRefusedCatch", 1),
+        (b"distinctRefusedCatch", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: Stream pipeline case {} FAILED: {:?} (expect {})",
+                text,
+                result,
+                expected
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik Stream pipeline -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
 fn run_builder10() -> bool {
     let mut vm = match Vm::new(BUILDER10_DEX) {
         Ok(value) => value,
@@ -4789,6 +4877,7 @@ pub fn run() -> bool {
     let character7_ok = run_character7();
     let character8_ok = run_character8();
     let intstream_ok = run_intstream();
+    let streampipe_ok = run_streampipeline();
     let builder10_ok = run_builder10();
     let stringcodepoints_ok = run_stringcodepoints();
     let mathedge_ok = run_mathedge();
@@ -4911,12 +5000,13 @@ pub fn run() -> bool {
         && character7_ok
         && character8_ok
         && intstream_ok
+        && streampipe_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String lines {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String regex lookaround {}, Dalvik String regex flags {}, Dalvik String regex unicode case {}, Dalvik String regex unicode class {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik Character code points {}, Dalvik Character names {}, Dalvik Character char arrays {}, Dalvik String/Builder IntStream {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String lines {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String regex lookaround {}, Dalvik String regex flags {}, Dalvik String regex unicode case {}, Dalvik String regex unicode class {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik Character code points {}, Dalvik Character names {}, Dalvik Character char arrays {}, Dalvik String/Builder IntStream {}, Dalvik Stream pipeline {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -4996,6 +5086,7 @@ pub fn run() -> bool {
         verdict(character7_ok),
         verdict(character8_ok),
         verdict(intstream_ok),
+        verdict(streampipe_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
