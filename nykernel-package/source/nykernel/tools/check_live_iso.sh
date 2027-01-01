@@ -44,9 +44,10 @@
 #                 restored. A second tablet boot proves the home Recent Files
 #                 panel changes when a file is saved and returns after delete.
 #                 The default desktop boot also screenshots the settled home
-#                 before the welcome popup, the welcome card during its hold,
-#                 and the home after the popup closes: the popup rect must
-#                 change during the popup and match the home again after it.
+#                 before the welcome popup, the welcome card during its hold
+#                 (taken after the kernel's hold-frame serial line), and the
+#                 home after the popup closes: the popup rect must change
+#                 during the popup and match the home again after it.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -1353,9 +1354,13 @@ welcome_popup_check() {
         return 1
     fi
     read -r x y w h <<< "$geom"
-    # The card holds fully drawn from 0.3 s to 2.3 s into the animation; a
-    # screenshot at 0.9 s lands inside that hold on a normal host.
-    sleep 0.9
+    # The kernel prints this line after it draws the fully opaque hold frame,
+    # so the screenshot does not depend on host speed.
+    if ! qemu_wait_log "shell: welcome popup -- card at rest" 60; then
+        qemu_monitor_stop
+        bad "the popup check saw no welcome popup hold line (see $log)"
+        return 1
+    fi
     if ! monitor_screendump "$during"; then
         qemu_monitor_stop
         bad "the popup check could not take the during-popup screenshot (see $qlog)"

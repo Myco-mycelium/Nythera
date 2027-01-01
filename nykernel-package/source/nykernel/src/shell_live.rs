@@ -239,6 +239,7 @@ fn welcome_popup_animate(fb: &mut Framebuffer, posture: crate::shell::Posture) {
     let total = hold_ticks + 2 * fade_ticks;
     let rise = crate::shell::WELCOME_RISE;
     let mut shown: Option<(i32, u32)> = None;
+    let mut hold_printed = false;
     let mut next = start + 34;
     loop {
         let elapsed = crate::rtc::ticks().saturating_sub(start);
@@ -278,6 +279,12 @@ fn welcome_popup_animate(fb: &mut Framebuffer, posture: crate::shell::Posture) {
             );
             fb.convert_scanout_region(cx, cy, cw, ch);
             shown = Some(state);
+            // Name the fully drawn hold frame once, after the card is on
+            // screen, so the gate screenshots the card without a fixed sleep.
+            if state == (0, 255) && !hold_printed {
+                hold_printed = true;
+                crate::serial_println!("  shell: welcome popup -- card at rest");
+            }
         }
         while crate::rtc::ticks() < next {
             x86_64::instructions::hlt();
