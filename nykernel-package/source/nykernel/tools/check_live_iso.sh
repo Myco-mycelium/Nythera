@@ -47,7 +47,8 @@
 #                 before the welcome popup, the welcome card during its hold
 #                 (taken after the kernel's hold-frame serial line), and the
 #                 home after the popup closes: the popup rect must change
-#                 during the popup and match the home again after it.
+#                 during the popup and match the home again after it. The same
+#                 popup check runs on the tablet entry too.
 #
 # --uefi-boot adds the UEFI disc (dist/nyrqis-live-uefi.iso): its digest is
 # checked, and OVMF boots it so OUR signed stub is what loads the kernel.
@@ -1315,25 +1316,33 @@ PY
 }
 
 # The welcome popup is part of the --boot gate: the home card must show on the
-# settled desktop home screen, then leave the pixels it covered exactly as the
-# home screen drew them. The kernel names the popup's whole rect (card plus
-# slide travel) on serial; the check screenshots the settled home before the
-# popup, the card during its hold, and the home after the popup closes.
+# settled home screen, then leave the pixels it covered exactly as the home
+# screen drew them. The kernel names the popup's whole rect (card plus slide
+# travel) on serial; the check screenshots the settled home before the popup,
+# the card during its hold, and the home after the popup closes. It takes one
+# argument, the GRUB entry to boot: "desktop" (the default, first entry) or
+# "tablet" (the second entry).
 welcome_popup_check() {
-    local log="target/live-iso-popup.log"
-    local qlog="target/live-iso-popup.qemu.log"
-    local base="target/live-iso-popup-baseline.ppm"
-    local during="target/live-iso-popup-during.ppm"
-    local after="target/live-iso-popup-after.ppm"
+    local entry="${1:-desktop}"
+    local log="target/live-iso-popup-$entry.log"
+    local qlog="target/live-iso-popup-$entry.qemu.log"
+    local base="target/live-iso-popup-$entry-baseline.ppm"
+    local during="target/live-iso-popup-$entry-during.ppm"
+    local after="target/live-iso-popup-$entry-after.ppm"
     rm -f "$base" "$during" "$after"
 
     if ! qemu_monitor_start "$log" "$qlog" -vga std; then
-        bad "the popup check could not open the QEMU monitor (see $qlog)"
+        bad "the $entry popup check could not open the QEMU monitor (see $qlog)"
         return 1
     fi
-    if ! qemu_wait_log "screen: settled -- desktop with identity nyrqis" 600; then
+    if [[ "$entry" == "tablet" ]] && ! qemu_select_tablet; then
         qemu_monitor_stop
-        bad "the popup check did not reach the settled home screen (see $log)"
+        bad "the tablet popup check did not boot the tablet entry from $ISO (see $log)"
+        return 1
+    fi
+    if ! qemu_wait_log "screen: settled -- $entry with identity nyrqis" 600; then
+        qemu_monitor_stop
+        bad "the $entry popup check did not reach the settled home screen (see $log)"
         return 1
     fi
     if ! monitor_screendump "$base"; then
@@ -1381,16 +1390,19 @@ welcome_popup_check() {
 
     local verdict
     if verdict="$(welcome_popup_python "$base" "$during" "$after" "$x" "$y" "$w" "$h" 2>&1)"; then
-        ok "the welcome popup check: the card changed pixels during the popup and the home screen returned after it closed ($verdict)"
+        ok "the $entry welcome popup check: the card changed pixels during the popup and the home screen returned after it closed ($verdict)"
     else
-        bad "the welcome popup check failed: $verdict (screenshots in target/live-iso-popup-*.ppm, log $log)"
+        bad "the $entry welcome popup check failed: $verdict (screenshots in target/live-iso-popup-$entry-*.ppm, log $log)"
     fi
 }
 
 if [[ "$BOOT" == "1" ]]; then
     echo
     echo "==> welcome popup (default desktop entry, card shown then home restored)"
-    command -v qemu-system-x86_64 >/dev/null 2>&1 && welcome_popup_check
+    command -v qemu-system-x86_64 >/dev/null 2>&1 && welcome_popup_check desktop
+    echo
+    echo "==> welcome popup (tablet entry, card shown then home restored)"
+    command -v qemu-system-x86_64 >/dev/null 2>&1 && welcome_popup_check tablet
     echo
     echo "==> pointer (tablet entry with a USB mouse, no ghost arrow after clock repaints)"
     command -v qemu-system-x86_64 >/dev/null 2>&1 && pointer_ghost_check
