@@ -131,11 +131,13 @@
 # on stderr ("cannot set up guest memory"); that leg is reported as SKIP and
 # left out of the receipt, which records only the legs actually measured. A
 # machine limit must not read as a kernel that failed to boot. Such a leg is
-# still NAMED in the receipt, under "skipped", with QEMU's own stderr line: an
-# absent leg and a leg the machine could not run otherwise look identical in
-# "legs", and a two-leg receipt must not leave the reader guessing which one it
-# is holding. tools/live_iso_selfcheck.sh refuses to run against a receipt that
-# does not carry all four legs, and quotes this reason when there is one.
+# NAMED in the receipt the gate mints, under "skipped", with QEMU's own stderr
+# line. When every check of the run passes and the receipt on disk already is
+# a four-leg PASS for the same discs and kernel, the gate keeps that receipt
+# as it is instead: a host memory limit must not replace a good four-leg claim
+# with a narrower two-leg one. tools/live_iso_selfcheck.sh refuses to run
+# against a receipt that does not carry all four legs, and quotes this reason
+# when there is one.
 #
 # The OTHER half of that contract -- that a disc which cannot boot drives this
 # gate red and mints FAIL instead of inheriting the PASS already on disk -- is
@@ -259,6 +261,28 @@ if cur is None:
     sys.exit(1)
 print("true" if cur is True else "false" if cur is False else cur)
 PY
+}
+
+# True when the receipt on disk is a PASS for this kernel and these discs that
+# already covers all four legs. A run whose big legs were skipped for lack of
+# host memory keeps such a receipt instead of shrinking it to two legs.
+receipt_is_full_pass_for_discs() {
+    [[ -s "$RECEIPT" ]] || return 1
+    [[ "$(receipt_field verdict || true)" == "PASS" ]] || return 1
+    [[ -n "$KERNEL_BUILD_SHA" && "$(receipt_field kernel_sha256 || true)" == "$KERNEL_BUILD_SHA" ]] || return 1
+    local leg iso recorded now
+    for leg in bios uefi "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+        recorded="$(receipt_field "legs.$leg.iso_sha256" || true)"
+        [[ -n "$recorded" ]] || return 1
+        case "$leg" in
+            uefi*) iso="dist/nyrqis-live-uefi.iso" ;;
+            *)     iso="dist/nyrqis-live.iso" ;;
+        esac
+        [[ -s "$iso" ]] || return 1
+        now="$(sha256sum "$iso" | cut -d' ' -f1)"
+        [[ "$now" == "$recorded" ]] || return 1
+    done
+    return 0
 }
 
 # Write the receipt from this run's measurements. Kept in python because the
@@ -2507,20 +2531,31 @@ fi
 # minting then fails, the tree is left with NO claim rather than yesterday's
 # PASS standing in for a boot nobody did.
 if [[ "$BOOT" == "1" || "$UEFI_BOOT" == "1" ]]; then
-    if [[ "$HOST_SKIPS" -gt 0 ]]; then
-        echo
-        echo "  note: $HOST_SKIPS ${BIG_RAM_MIB}MiB leg(s) were NOT measured -- this host could not give QEMU ${BIG_RAM_MIB}MiB, so the"
-        echo "        receipt below covers 2GiB only. That is a host limit, not a kernel failure: run the gate"
-        echo "        on a machine with ${BIG_RAM_MIB}MiB to earn the ${BIG_RAM_MIB}MiB claim."
-    fi
     echo
     echo "==> boot receipt (a boot verdict is evidence about one kernel)"
-    # On a mint failure leave NO claim: remove the old receipt, rather than
-    # letting yesterday's PASS stand in for a boot nobody wrote down.
-    if [[ "$FAILS" -eq 0 ]]; then
-        mint_receipt PASS || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
-    else
-        mint_receipt FAIL || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
+    # A leg skipped for lack of host memory can leave a good receipt as it is:
+    # when every check of this run passed and the receipt on disk already is a
+    # four-leg PASS for these discs and this kernel, a two-leg receipt must not
+    # replace it. Any other case mints as usual, so a failed run still records
+    # its FAIL receipt and a stale or narrow receipt is never kept by mistake.
+    KEEP_RECEIPT=0
+    if [[ "$HOST_SKIPS" -gt 0 ]]; then
+        echo "  note: $HOST_SKIPS ${BIG_RAM_MIB}MiB leg(s) were NOT measured -- this host could not give QEMU ${BIG_RAM_MIB}MiB."
+        echo "        That is a host limit, not a kernel failure. Run the gate on a machine with"
+        echo "        ${BIG_RAM_MIB}MiB free to earn a new ${BIG_RAM_MIB}MiB claim."
+        if [[ "$FAILS" -eq 0 ]] && receipt_is_full_pass_for_discs; then
+            KEEP_RECEIPT=1
+            echo "  note: kept the existing four-leg receipt ($RECEIPT), not rewritten."
+        fi
+    fi
+    if [[ "$KEEP_RECEIPT" -eq 0 ]]; then
+        # On a mint failure leave NO claim: remove the old receipt, rather than
+        # letting yesterday's PASS stand in for a boot nobody wrote down.
+        if [[ "$FAILS" -eq 0 ]]; then
+            mint_receipt PASS || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
+        else
+            mint_receipt FAIL || { rm -f "$RECEIPT"; bad "could not write $RECEIPT"; }
+        fi
     fi
 fi
 
