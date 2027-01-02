@@ -19,7 +19,7 @@ import make_dex_fixture as dexfix
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "userprog" / "classes_streampipeline.dex"
 
-EXPECTED_SHA256 = "d14da302b94df9eae0a3dc54568ce85b4ecc5a12283ec014fc56a141c6380a8d"
+EXPECTED_SHA256 = "e269d191289ed819ba1d8ae768641270689f24250e841673d041d13494a1d95a"
 EXPECTED_SIZE = 7084
 
 OBJECT = b"Ljava/lang/Object;"
@@ -112,8 +112,8 @@ FLOW_METHODS = [
     b"anyNullCatch",
     b"allNullCatch",
     b"noneNullCatch",
-    b"sortedRefusedCatch",
-    b"distinctRefusedCatch",
+    b"flatMapRefusedCatch",
+    b"collectRefusedCatch",
 ]
 
 
@@ -346,8 +346,8 @@ def build_dex() -> bytes:
         (STREAM, b"allMatch", stream_match),
         (STREAM, b"noneMatch", stream_match),
         (STREAM, b"count", stream_count),
-        (STREAM, b"sorted", stream_identity),
-        (STREAM, b"distinct", stream_identity),
+        (STREAM, b"flatMap", stream_identity),
+        (STREAM, b"collect", stream_identity),
         (LIST, b"toString", list_to_string),
     ]
     method_defs += [(FLOW, name, flow_int) for name in FLOW_METHODS]
@@ -424,8 +424,8 @@ def build_dex() -> bytes:
         b"allMatch",
         b"noneMatch",
         b"count",
-        b"sorted",
-        b"distinct",
+        b"flatMap",
+        b"collect",
         b"toString",
         b"target",
         b"calls",
@@ -866,8 +866,8 @@ def build_dex() -> bytes:
     reg(FLOW, b"anyNullCatch", null_refusal(b"anyMatch"))
     reg(FLOW, b"allNullCatch", null_refusal(b"allMatch"))
     reg(FLOW, b"noneNullCatch", null_refusal(b"noneMatch"))
-    reg(FLOW, b"sortedRefusedCatch", refused(b"sorted"))
-    reg(FLOW, b"distinctRefusedCatch", refused(b"distinct"))
+    reg(FLOW, b"flatMapRefusedCatch", refused(b"flatMap"))
+    reg(FLOW, b"collectRefusedCatch", refused(b"collect"))
 
     header_size = 0x70
     string_ids_off = header_size

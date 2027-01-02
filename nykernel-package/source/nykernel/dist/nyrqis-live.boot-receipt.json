@@ -1,14 +1,14 @@
 {
   "gate": "check_live_iso.sh",
-  "generated": "2027-01-01T11:00:25Z",
-  "kernel_sha256": "570b58852ae31e70b0e14e34415b5c54564be7259582b3d61c6ebf5009f4e68c",
+  "generated": "2027-01-02T15:46:40Z",
+  "kernel_sha256": "4c1999c2ca6257b2b34c5332910eff54cd8ca070b4dd097cc8898848a6c6b66d",
   "kernel_sha256_source": "dist/nyrqis-live.kernel.sha256, the build both discs come from",
   "legs": {
     "bios": {
-      "booted_kernel_sha256": "570b58852ae31e70b0e14e34415b5c54564be7259582b3d61c6ebf5009f4e68c",
+      "booted_kernel_sha256": "4c1999c2ca6257b2b34c5332910eff54cd8ca070b4dd097cc8898848a6c6b66d",
       "booted_kernel_source": "/boot/kernel.elf inside the disc -- the file GRUB loaded",
       "iso": "dist/nyrqis-live.iso",
-      "iso_sha256": "80ed4e717b97b5257067c745d9308bc7ec3dd398506e0be5abcd5e3fc3bc3934",
+      "iso_sha256": "c0931ec045e72c0c0a81fac95e985e95e49ece8f4ae1fc3213fe87a7a8f7c319",
       "matches_build_digest": true,
       "ram_above_window_base": null,
       "ram_above_window_mib": 0,
@@ -18,34 +18,48 @@
       "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     },
+    "bios-6144": {
+      "booted_kernel_sha256": "4c1999c2ca6257b2b34c5332910eff54cd8ca070b4dd097cc8898848a6c6b66d",
+      "booted_kernel_source": "/boot/kernel.elf inside the disc -- the file GRUB loaded",
+      "iso": "dist/nyrqis-live.iso",
+      "iso_sha256": "c0931ec045e72c0c0a81fac95e985e95e49ece8f4ae1fc3213fe87a7a8f7c319",
+      "matches_build_digest": true,
+      "ram_above_window_base": "0x100000000",
+      "ram_above_window_mib": 3072,
+      "ram_above_window_source": "the kernel's 'memory map names RAM at or above the <n> MiB identity window' line (or 'names no RAM ...') in this leg's serial transcript",
+      "ram_mib": 6144,
+      "usable_mib": 3071,
+      "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
+      "verdict": "PASS"
+    },
     "uefi": {
-      "booted_kernel_sha256": "570b58852ae31e70b0e14e34415b5c54564be7259582b3d61c6ebf5009f4e68c",
+      "booted_kernel_sha256": "4c1999c2ca6257b2b34c5332910eff54cd8ca070b4dd097cc8898848a6c6b66d",
       "booted_kernel_source": "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)",
       "iso": "dist/nyrqis-live-uefi.iso",
-      "iso_sha256": "b95d32a17493702e4c10be70a8a5dfebbaf56b9f376e744a61b9a89dff2025c0",
+      "iso_sha256": "333e4ed6f42c1d7fa74db45a82a8b095e0ec7bf3df16a308acb256f25b5573fc",
       "matches_build_digest": true,
       "ram_above_window_base": null,
       "ram_above_window_mib": 0,
       "ram_above_window_source": "the kernel's 'memory map names RAM at or above the <n> MiB identity window' line (or 'names no RAM ...') in this leg's serial transcript",
       "ram_mib": 2048,
-      "usable_mib": 2014,
+      "usable_mib": 2013,
+      "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
+      "verdict": "PASS"
+    },
+    "uefi-6144": {
+      "booted_kernel_sha256": "4c1999c2ca6257b2b34c5332910eff54cd8ca070b4dd097cc8898848a6c6b66d",
+      "booted_kernel_source": "the stub's sha256 of the kernel bytes it loaded (its 'kernel image sha256 computed' line)",
+      "iso": "dist/nyrqis-live-uefi.iso",
+      "iso_sha256": "333e4ed6f42c1d7fa74db45a82a8b095e0ec7bf3df16a308acb256f25b5573fc",
+      "matches_build_digest": true,
+      "ram_above_window_base": "0x100000000",
+      "ram_above_window_mib": 1024,
+      "ram_above_window_source": "the kernel's 'memory map names RAM at or above the <n> MiB identity window' line (or 'names no RAM ...') in this leg's serial transcript",
+      "ram_mib": 6144,
+      "usable_mib": 2027,
       "usable_mib_source": "the kernel's 'usable 4KiB frames' line in this leg's serial transcript",
       "verdict": "PASS"
     }
   },
-  "skipped": [
-    {
-      "leg": "bios-6144",
-      "ram_mib": 6144,
-      "reason": "qemu-system-x86_64: cannot set up guest memory 'pc.ram': Cannot allocate memory",
-      "reason_source": "qemu's stderr, from the start-up that refused the guest RAM"
-    },
-    {
-      "leg": "uefi-6144",
-      "ram_mib": 6144,
-      "reason": "qemu-system-x86_64: cannot set up guest memory 'pc.ram': Cannot allocate memory",
-      "reason_source": "qemu's stderr, from the start-up that refused the guest RAM"
-    }
-  ],
   "verdict": "PASS"
 }

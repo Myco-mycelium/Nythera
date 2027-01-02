@@ -2995,6 +2995,94 @@ impl<'a> Vm<'a> {
         self.heap.len() as u64
     }
 
+    /// Compares two stream items by their UTF-16 text for `sorted()`.
+    /// A null element is a NullPointerException and a non-text item is not
+    /// Comparable, which Java reports as ClassCastException.
+    fn compare_stream_text(
+        &self,
+        left: u64,
+        right: u64,
+    ) -> Result<core::cmp::Ordering, DalvikError> {
+        if left == 0 || right == 0 {
+            return Err(DalvikError::NullReference);
+        }
+        let left_text = self.char_sequence_units(left).ok_or(DalvikError::ClassCast)?;
+        let right_text = self.char_sequence_units(right).ok_or(DalvikError::ClassCast)?;
+        Ok(left_text.cmp(&right_text))
+    }
+
+    /// Removes repeated stream items, keeping the first occurrence in
+    /// encounter order. Items are equal when their handles match or their
+    /// text matches, as `distinct()` and `Collectors.toSet()` require.
+    fn unique_stream_items(&self, items: &[u64]) -> Vec<u64> {
+        let mut kept: Vec<u64> = Vec::new();
+        for item in items {
+            let mut seen = false;
+            for previous in &kept {
+                if *previous == *item {
+                    seen = true;
+                    break;
+                }
+                if let (Some(left), Some(right)) =
+                    (self.string_bytes(*previous), self.string_bytes(*item))
+                {
+                    if left == right {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+            if !seen {
+                kept.push(*item);
+            }
+        }
+        kept
+    }
+
+    /// Serves the static factory methods of `java.util.stream.Collectors`
+    /// that `Stream.collect()` understands: `toList()`, `toSet()` and the
+    /// three `joining()` overloads. The collector handle stores its kind in
+    /// the cursor (0 = list, 1 = set, 2 = joining) and, for `joining`, the
+    /// delimiter, prefix and suffix handles in `items` (0 means empty).
+    #[inline(never)]
+    fn invoke_collectors(
+        &mut self,
+        method_name: &[u8],
+        params: &[u32],
+        args: &[u64],
+    ) -> Result<u64, DalvikError> {
+        let (kind, parts): (usize, Vec<u64>) = match (method_name, params.len(), args.len()) {
+            (b"toList", 0, 0) => (0, Vec::new()),
+            (b"toSet", 0, 0) => (1, Vec::new()),
+            (b"joining", 0, 0) => (2, vec![0, 0, 0]),
+            (b"joining", 1, 1) => {
+                if args[0] == 0 {
+                    return Err(DalvikError::NullReference);
+                }
+                (2, vec![args[0], 0, 0])
+            }
+            (b"joining", 3, 3) => {
+                if args[0] == 0 || args[1] == 0 || args[2] == 0 {
+                    return Err(DalvikError::NullReference);
+                }
+                (2, vec![args[0], args[1], args[2]])
+            }
+            _ => return Err(DalvikError::UnsupportedOperation),
+        };
+        if kind == 2 {
+            for part in &parts {
+                if *part != 0 && self.char_sequence_units(*part).is_none() {
+                    return Err(DalvikError::ClassCast);
+                }
+            }
+        }
+        Ok(self.allocate_synthetic_items(
+            b"Ljava/util/stream/Collector;",
+            parts,
+            kind,
+        ))
+    }
+
     fn allocate_int_stream_units(&mut self, units: &[u16], code_points: bool) -> u64 {
         let items = if code_points {
             code_point_items_from_units(units)
@@ -3073,6 +3161,42 @@ impl<'a> Vm<'a> {
         args: &[u64],
         depth: u32,
     ) -> Option<Result<u64, DalvikError>> {
+        if class_descriptor == b"Ljava/util/stream/Collectors;" && receiver.is_none() {
+            return Some(self.invoke_collectors(method_name, params, args));
+        }
+        if class_descriptor == b"Ljava/util/Optional;" && receiver.is_none() {
+            return Some(match (method_name, params.len(), args.len()) {
+                (b"of", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/Optional;",
+                            vec![args[0]],
+                            0,
+                        ))
+                    }
+                }
+                (b"ofNullable", 1, 1) => {
+                    let present = if args[0] == 0 {
+                        Vec::new()
+                    } else {
+                        vec![args[0]]
+                    };
+                    Ok(self.allocate_synthetic_items(
+                        b"Ljava/util/Optional;",
+                        present,
+                        0,
+                    ))
+                }
+                (b"empty", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/Optional;",
+                    Vec::new(),
+                    0,
+                )),
+                _ => Err(DalvikError::UnsupportedOperation),
+            });
+        }
         let kind = if class_descriptor == b"Ljava/util/stream/Stream;" {
             0u8
         } else if class_descriptor == b"Ljava/util/List;" {
@@ -3083,6 +3207,10 @@ impl<'a> Vm<'a> {
             3u8
         } else if class_descriptor == b"Ljava/util/PrimitiveIterator$OfInt;" {
             4u8
+        } else if class_descriptor == b"Ljava/util/Set;" {
+            5u8
+        } else if class_descriptor == b"Ljava/util/Optional;" {
+            6u8
         } else {
             return None;
         };
@@ -3233,6 +3361,354 @@ impl<'a> Vm<'a> {
                         ))
                     }
                 }
+                (b"sorted", 0, 0) => {
+                    match stable_sort_stream_items(items, |a, b| {
+                        self.compare_stream_text(a, b)
+                    }) {
+                        Ok(sorted) => Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/stream/Stream;",
+                            sorted,
+                            0,
+                        )),
+                        Err(error) => Err(error),
+                    }
+                }
+                (b"sorted", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let comparator = args[0];
+                        match stable_sort_stream_items(items, |a, b| {
+                            match self.call_object_named(
+                                comparator,
+                                b"compare",
+                                &[a, b],
+                                depth,
+                            ) {
+                                Ok(Some(value)) => {
+                                    let order = value as u32 as i32;
+                                    Ok(if order < 0 {
+                                        core::cmp::Ordering::Less
+                                    } else if order > 0 {
+                                        core::cmp::Ordering::Greater
+                                    } else {
+                                        core::cmp::Ordering::Equal
+                                    })
+                                }
+                                Ok(None) => Err(DalvikError::ClassCast),
+                                Err(error) => Err(error),
+                            }
+                        }) {
+                            Ok(sorted) => Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/stream/Stream;",
+                                sorted,
+                                0,
+                            )),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"distinct", 0, 0) => {
+                    let kept = self.unique_stream_items(&items);
+                    Ok(self.allocate_synthetic_items(
+                        b"Ljava/util/stream/Stream;",
+                        kept,
+                        0,
+                    ))
+                }
+                (b"flatMap", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut flattened: Vec<u64> = Vec::new();
+                        let mut outcome = Ok(0);
+                        for item in items {
+                            match self.call_object_named(args[0], b"apply", &[item], depth) {
+                                Ok(Some(mapped)) => {
+                                    // Java treats a null mapped stream as empty.
+                                    if mapped == 0 {
+                                        continue;
+                                    }
+                                    let nested = match self.object(mapped) {
+                                        Ok(object) => match (&object.external_class, &object.items) {
+                                            (Some(class), Some(nested_items))
+                                                if *class == b"Ljava/util/stream/Stream;" =>
+                                            {
+                                                Some(nested_items.clone())
+                                            }
+                                            _ => None,
+                                        },
+                                        Err(_) => None,
+                                    };
+                                    match nested {
+                                        Some(nested_items) => {
+                                            if flattened.len() + nested_items.len()
+                                                > MAX_ARRAY_LENGTH
+                                            {
+                                                outcome = Err(DalvikError::OutOfMemory);
+                                                break;
+                                            }
+                                            flattened.extend(nested_items);
+                                        }
+                                        None => {
+                                            outcome = Err(DalvikError::ClassCast);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/stream/Stream;",
+                                flattened,
+                                0,
+                            ));
+                        }
+                        outcome
+                    }
+                }
+                (b"collect", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let collector = match self.object(args[0]) {
+                            Ok(object) => match (&object.external_class, &object.items) {
+                                (Some(class), Some(parts))
+                                    if *class == b"Ljava/util/stream/Collector;" =>
+                                {
+                                    Some((object.cursor, parts.clone()))
+                                }
+                                _ => None,
+                            },
+                            Err(error) => return Some(Err(error)),
+                        };
+                        match collector {
+                            None => Err(DalvikError::ClassCast),
+                            Some((0, _)) => Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/List;",
+                                items,
+                                0,
+                            )),
+                            Some((1, _)) => {
+                                let kept = self.unique_stream_items(&items);
+                                Ok(self.allocate_synthetic_items(
+                                    b"Ljava/util/Set;",
+                                    kept,
+                                    0,
+                                ))
+                            }
+                            Some((2, parts)) if parts.len() == 3 => {
+                                let mut outcome = Ok(0);
+                                let mut units: Vec<u16> = Vec::new();
+                                let mut texts = Vec::with_capacity(3);
+                                for part in &parts {
+                                    if *part == 0 {
+                                        texts.push(Vec::new());
+                                    } else {
+                                        match self.char_sequence_units(*part) {
+                                            Some(text) => texts.push(text),
+                                            None => {
+                                                outcome = Err(DalvikError::ClassCast);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if outcome.is_ok() {
+                                    let delimiter = texts.remove(0);
+                                    units.extend_from_slice(&texts.remove(0));
+                                    let suffix = texts.remove(0);
+                                    for (index, item) in items.iter().enumerate() {
+                                        if index > 0 {
+                                            units.extend_from_slice(&delimiter);
+                                        }
+                                        match self.char_sequence_units(*item) {
+                                            Some(text) => units.extend_from_slice(&text),
+                                            None => {
+                                                for byte in b"null" {
+                                                    units.push(*byte as u16);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    units.extend_from_slice(&suffix);
+                                    outcome =
+                                        Ok(self.allocate_owned_string(mutf8_from_units(&units)));
+                                }
+                                outcome
+                            }
+                            _ => Err(DalvikError::UnsupportedOperation),
+                        }
+                    }
+                }
+                (b"peek", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut outcome = Ok(0);
+                        for item in &items {
+                            match self.call_object_named(args[0], b"accept", &[*item], depth) {
+                                Ok(Some(_)) => {}
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/stream/Stream;",
+                                items,
+                                0,
+                            ));
+                        }
+                        outcome
+                    }
+                }
+                (b"findFirst", 0, 0) | (b"findAny", 0, 0) => {
+                    let found = if items.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![items[0]]
+                    };
+                    Ok(self.allocate_synthetic_items(
+                        b"Ljava/util/Optional;",
+                        found,
+                        0,
+                    ))
+                }
+                (b"min", 1, 1) | (b"max", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else if items.is_empty() {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/Optional;",
+                            Vec::new(),
+                            0,
+                        ))
+                    } else {
+                        let comparator = args[0];
+                        let take_smaller = method_name == b"min";
+                        let mut best = items[0];
+                        let mut outcome = Ok(0);
+                        for item in items.iter().skip(1) {
+                            match self.call_object_named(
+                                comparator,
+                                b"compare",
+                                &[*item, best],
+                                depth,
+                            ) {
+                                Ok(Some(value)) => {
+                                    let order = value as u32 as i32;
+                                    if (take_smaller && order < 0)
+                                        || (!take_smaller && order > 0)
+                                    {
+                                        best = *item;
+                                    }
+                                }
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/Optional;",
+                                vec![best],
+                                0,
+                            ));
+                        }
+                        outcome
+                    }
+                }
+                (b"reduce", 2, 2) => {
+                    if args[1] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let mut accumulator = args[0];
+                        let mut outcome = Ok(0);
+                        for item in &items {
+                            match self.call_object_named(
+                                args[1],
+                                b"apply",
+                                &[accumulator, *item],
+                                depth,
+                            ) {
+                                Ok(Some(value)) => accumulator = value,
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(accumulator);
+                        }
+                        outcome
+                    }
+                }
+                (b"reduce", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else if items.is_empty() {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/Optional;",
+                            Vec::new(),
+                            0,
+                        ))
+                    } else {
+                        let mut accumulator = items[0];
+                        let mut outcome = Ok(0);
+                        for item in items.iter().skip(1) {
+                            match self.call_object_named(
+                                args[0],
+                                b"apply",
+                                &[accumulator, *item],
+                                depth,
+                            ) {
+                                Ok(Some(value)) => accumulator = value,
+                                Ok(None) => {
+                                    outcome = Err(DalvikError::ClassCast);
+                                    break;
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        if outcome.is_ok() {
+                            outcome = Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/Optional;",
+                                vec![accumulator],
+                                0,
+                            ));
+                        }
+                        outcome
+                    }
+                }
                 (b"anyMatch", 1, 1)
                 | (b"allMatch", 1, 1)
                 | (b"noneMatch", 1, 1) => {
@@ -3276,7 +3752,7 @@ impl<'a> Vm<'a> {
                 }
                 _ => Err(DalvikError::UnsupportedOperation),
             },
-            1 => match (method_name, params.len(), args.len()) {
+            1 | 5 => match (method_name, params.len(), args.len()) {
                 (b"size", 0, 0) => Ok(items.len() as u64),
                 (b"isEmpty", 0, 0) => Ok(u64::from(items.is_empty())),
                 (b"get", 1, 1) => {
@@ -3388,6 +3864,254 @@ impl<'a> Vm<'a> {
                     }
                 }
                 (b"remove", 0, 0) => Err(DalvikError::UnsupportedOperation),
+                _ => Err(DalvikError::UnsupportedOperation),
+            },
+            6 => match (method_name, params.len(), args.len()) {
+                (b"isPresent", 0, 0) => Ok(u64::from(!items.is_empty())),
+                (b"isEmpty", 0, 0) => Ok(u64::from(items.is_empty())),
+                (b"get", 0, 0) => {
+                    if items.is_empty() {
+                        Err(DalvikError::NoSuchElement)
+                    } else {
+                        Ok(items[0])
+                    }
+                }
+                (b"orElse", 1, 1) => {
+                    if items.is_empty() {
+                        Ok(args[0])
+                    } else {
+                        Ok(items[0])
+                    }
+                }
+                (b"map", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else if items.is_empty() {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/Optional;",
+                            Vec::new(),
+                            0,
+                        ))
+                    } else {
+                        match self.call_object_named(args[0], b"apply", &[items[0]], depth) {
+                            Ok(Some(0)) => Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/Optional;",
+                                Vec::new(),
+                                0,
+                            )),
+                            Ok(Some(value)) => Ok(self.allocate_synthetic_items(
+                                b"Ljava/util/Optional;",
+                                vec![value],
+                                0,
+                            )),
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"filter", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else if items.is_empty() {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/Optional;",
+                            Vec::new(),
+                            0,
+                        ))
+                    } else {
+                        match self.call_object_named(args[0], b"test", &[items[0]], depth) {
+                            Ok(Some(value)) => {
+                                if value != 0 {
+                                    Ok(handle)
+                                } else {
+                                    Ok(self.allocate_synthetic_items(
+                                        b"Ljava/util/Optional;",
+                                        Vec::new(),
+                                        0,
+                                    ))
+                                }
+                            }
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"flatMap", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else if items.is_empty() {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/Optional;",
+                            Vec::new(),
+                            0,
+                        ))
+                    } else {
+                        match self.call_object_named(args[0], b"apply", &[items[0]], depth) {
+                            Ok(Some(0)) => Err(DalvikError::NullReference),
+                            Ok(Some(value)) => match self.object(value) {
+                                Ok(object) => {
+                                    if object.external_class
+                                        == Some(b"Ljava/util/Optional;")
+                                    {
+                                        Ok(value)
+                                    } else {
+                                        Err(DalvikError::ClassCast)
+                                    }
+                                }
+                                Err(error) => Err(error),
+                            },
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"ifPresent", 1, 1) => {
+                    if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else if items.is_empty() {
+                        Ok(0)
+                    } else {
+                        match self.call_object_named(args[0], b"accept", &[items[0]], depth) {
+                            Ok(Some(_)) => Ok(0),
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"ifPresentOrElse", 2, 2) => {
+                    if items.is_empty() {
+                        if args[1] == 0 {
+                            Err(DalvikError::NullReference)
+                        } else {
+                            match self.call_object_named(args[1], b"run", &[], depth) {
+                                Ok(Some(_)) => Ok(0),
+                                Ok(None) => Err(DalvikError::ClassCast),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    } else if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        match self.call_object_named(args[0], b"accept", &[items[0]], depth) {
+                            Ok(Some(_)) => Ok(0),
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"orElseGet", 1, 1) => {
+                    if !items.is_empty() {
+                        Ok(items[0])
+                    } else if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        match self.call_object_named(args[0], b"get", &[], depth) {
+                            Ok(Some(value)) => Ok(value),
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"orElseThrow", 0, 0) => {
+                    if items.is_empty() {
+                        Err(DalvikError::NoSuchElement)
+                    } else {
+                        Ok(items[0])
+                    }
+                }
+                (b"orElseThrow", 1, 1) => {
+                    if !items.is_empty() {
+                        Ok(items[0])
+                    } else if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        match self.call_object_named(args[0], b"get", &[], depth) {
+                            Ok(Some(0)) => Err(DalvikError::NullReference),
+                            Ok(Some(value)) => Err(DalvikError::Thrown(value)),
+                            Ok(None) => Err(DalvikError::ClassCast),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"equals", 1, 1) => {
+                    if args[0] == 0 {
+                        Ok(0)
+                    } else if args[0] == handle {
+                        Ok(1)
+                    } else {
+                        let (is_optional, other_items) = match self.object(args[0]) {
+                            Ok(other) => (
+                                other.external_class == Some(b"Ljava/util/Optional;"),
+                                other.items.clone().unwrap_or_default(),
+                            ),
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if !is_optional {
+                            Ok(0)
+                        } else if items.is_empty() || other_items.is_empty() {
+                            Ok(u64::from(items.is_empty() && other_items.is_empty()))
+                        } else {
+                            let left = items[0];
+                            let right = other_items[0];
+                            if left == 0 || right == 0 {
+                                Ok(u64::from(left == right))
+                            } else if let (Some(a), Some(b)) =
+                                (self.string_bytes(left), self.string_bytes(right))
+                            {
+                                Ok(u64::from(a == b))
+                            } else {
+                                match self.call_object_named(left, b"equals", &[right], depth) {
+                                    Ok(Some(value)) => Ok(u64::from(value != 0)),
+                                    _ => Ok(0),
+                                }
+                            }
+                        }
+                    }
+                }
+                (b"hashCode", 0, 0) => {
+                    if items.is_empty() {
+                        Ok(0)
+                    } else {
+                        let item = items[0];
+                        if item == 0 {
+                            Ok(0)
+                        } else if let Some(bytes) = self.string_bytes(item) {
+                            let mut hash: i32 = 0;
+                            for unit in mutf8_utf16_units(bytes) {
+                                hash = hash.wrapping_mul(31).wrapping_add(unit as i32);
+                            }
+                            Ok(hash as u32 as u64)
+                        } else {
+                            match self.call_object_named(item, b"hashCode", &[], depth) {
+                                Ok(Some(value)) => Ok(value),
+                                Ok(None) => Err(DalvikError::UnsupportedOperation),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    }
+                }
+                (b"toString", 0, 0) => {
+                    let mut units: Vec<u16> = Vec::new();
+                    if items.is_empty() {
+                        for byte in b"Optional.empty" {
+                            units.push(*byte as u16);
+                        }
+                    } else {
+                        for byte in b"Optional[" {
+                            units.push(*byte as u16);
+                        }
+                        match self.char_sequence_units(items[0]) {
+                            Some(text) => units.extend_from_slice(&text),
+                            None => {
+                                for byte in b"null" {
+                                    units.push(*byte as u16);
+                                }
+                            }
+                        }
+                        units.push(b']' as u16);
+                    }
+                    Ok(self.allocate_owned_string(mutf8_from_units(&units)))
+                }
                 _ => Err(DalvikError::UnsupportedOperation),
             },
             _ => match (method_name, params.len(), args.len()) {
@@ -9977,6 +10701,50 @@ fn offset_by_code_points_units(units: &[u16], index: usize, offset: i32) -> Opti
         remaining += 1;
     }
     Some(at as i32)
+}
+
+/// Stable bottom-up merge sort with a fallible comparator, used by
+/// `Stream.sorted()` so a comparator exception stops the sort and surfaces
+/// as the same catchable error.
+fn stable_sort_stream_items(
+    mut items: Vec<u64>,
+    mut compare: impl FnMut(u64, u64) -> Result<core::cmp::Ordering, DalvikError>,
+) -> Result<Vec<u64>, DalvikError> {
+    let len = items.len();
+    if len < 2 {
+        return Ok(items);
+    }
+    let mut scratch: Vec<u64> = Vec::with_capacity(len);
+    let mut width = 1usize;
+    while width < len {
+        scratch.clear();
+        let mut start = 0usize;
+        while start < len {
+            let mid = core::cmp::min(start + width, len);
+            let end = core::cmp::min(start + width.saturating_mul(2), len);
+            let mut left = start;
+            let mut right = mid;
+            while left < mid && right < end {
+                if compare(items[left], items[right])? == core::cmp::Ordering::Greater {
+                    scratch.push(items[right]);
+                    right += 1;
+                } else {
+                    scratch.push(items[left]);
+                    left += 1;
+                }
+            }
+            if left < mid {
+                scratch.extend_from_slice(&items[left..mid]);
+            }
+            if right < end {
+                scratch.extend_from_slice(&items[right..end]);
+            }
+            start = end;
+        }
+        core::mem::swap(&mut items, &mut scratch);
+        width = width.saturating_mul(2);
+    }
+    Ok(items)
 }
 
 /// Turns UTF-16 code units into the integer items of a code-point stream.

@@ -11139,7 +11139,9 @@ Java's trailing-empty-line rule and returns a synthetic
 `iterator()` and `toString()`; the iterator supports `hasNext()` and `next()`
 (catchable `NoSuchElementException`). Other Stream/List/Iterator methods throw
 a catchable `UnsupportedOperationException`; no stream pipeline operations are
-faked. `String.join(CharSequence, Iterable)` calls `iterator()`, `hasNext()`
+faked. Stream also supports `sorted()`, `sorted(Comparator)`, `distinct()`,
+`flatMap(Function)` and `collect(Collector)` with `Collectors.toList()`,
+`Collectors.toSet()` and the three `Collectors.joining(...)` overloads. `String.join(CharSequence, Iterable)` calls `iterator()`, `hasNext()`
 and `next()` on a real DEX object that implements the interface (and a null
 element appends the text `null`). The array form of `String.join` was also
 corrected to append `null` for a null element instead of throwing, and
@@ -11261,13 +11263,127 @@ The synthetic `java.util.stream.Stream` from `String.lines()` now supports
 known. A null predicate or function throws a catchable
 `NullPointerException`; a negative count for `limit` or `skip` throws a
 catchable `IllegalArgumentException`. Methods that are not implemented yet,
-such as `sorted()` and `distinct()`, still throw a catchable
+such as `iterator()` and `parallel()`, still throw a catchable
 `UnsupportedOperationException`; they do not return fake data.
 
 `userprog/classes_streampipeline.dex` (built by
 `tools/make_streampipeline_fixture.py`) proves 49 cases on every boot: filter
 and map results through `toList().toString()`, chained pipelines, `toArray()`
 length and elements, empty streams, the three match methods with true/false
-results and callback call counts for short-circuit proofs, `limit`/`skip`
-boundaries and combinations, and catchable refusals for null arguments,
-negative counts and unimplemented methods.
+results and callback call counts for short-circuit proofs, `limit`/`skip` boundaries and combinations, and catchable refusals for null
+arguments, negative counts and unimplemented methods.
+
+### Stream sorted and distinct (2027-01-01)
+
+The synthetic `java.util.stream.Stream` now supports `sorted()` (natural
+UTF-16 order of String elements, stable), `sorted(Comparator)` (calls the
+real DEX `compare(Object, Object)` method) and `distinct()` (keeps the first
+occurrence in encounter order, comparing String content and handles). A null
+element in `sorted()` or a null comparator throws a catchable
+`NullPointerException`; a non-text element in `sorted()` throws a catchable
+`ClassCastException`. Both methods return a new synthetic Stream, so they
+chain with `filter`, `map`, `limit`, `skip` and the match methods.
+
+`userprog/classes_streamsort.dex` (built by
+`tools/make_streamsort_fixture.py`) proves 34 cases on every boot: natural
+sorting (duplicates, empty, single, case, prefix and accent order), count
+and filter/map/limit/skip composition, encounter-order distinct with
+duplicates and null items, `distinct` after filter/map, reverse
+`sorted(Comparator)` with a real DEX `RevCmp` class calling
+`String.compareTo`, comparator composition with map and limit, and
+catchable refusals for a null comparator and a null element.
+
+### Stream flatMap and collect (2027-01-01)
+
+The synthetic `java.util.stream.Stream` now supports `flatMap(Function)`: it
+calls the real DEX `apply(Object)` method on each element, expects a Stream
+result and joins the items in encounter order. A null mapped Stream counts
+as an empty Stream, as Java defines. A null function throws a catchable
+`NullPointerException`; a non-Stream result throws a catchable
+`ClassCastException`.
+
+`collect(Collector)` accepts the collector handles made by
+`Collectors.toList()`, `Collectors.toSet()` and `Collectors.joining()`,
+`joining(CharSequence)` and `joining(CharSequence, CharSequence, CharSequence)`.
+`toList()` returns a synthetic `java.util.List`; `toSet()` returns a synthetic
+`java.util.Set` that keeps the first occurrence of each element in encounter
+order and supports `size()`, `isEmpty()`, `contains()`, `iterator()` and
+`toString()`. `joining` returns one String, inserts the delimiter between
+elements, adds the prefix and suffix, and writes a null element as `null`.
+A null collector or null joining part throws a catchable
+`NullPointerException`. A handle that is not a collector throws a catchable
+`ClassCastException`; other `Collectors` factories throw a catchable
+`UnsupportedOperationException`.
+
+`userprog/classes_streamcollect.dex` (built by
+`tools/make_streamcollect_fixture.py`) proves 41 cases on every boot:
+`flatMap` with a real DEX `SplitFn` function (split, empty, single, count,
+filter/map/sorted/distinct/limit/skip composition, chained `flatMap`, map
+then `flatMap`, null mapped Stream), all three `collect` targets with empty,
+filter, sorted, map, distinct and `flatMap` inputs, set deduplication and
+size, the three `joining` overloads with empty and null elements, and
+catchable refusals for a null function, a non-Stream result, a null
+collector, a non-collector, a null joining delimiter or affix and an unknown
+`Collectors` factory.
+
+### Stream terminal operations and Optional (2027-01-02)
+
+The synthetic `java.util.stream.Stream` now supports `peek(Consumer)`,
+`findFirst()`, `findAny()`, `min(Comparator)`, `max(Comparator)` and both
+`reduce()` overloads. `peek` calls the real DEX `accept(Object)` method on
+each element and returns a new Stream with the same items. `findFirst` and
+`findAny` return a synthetic `java.util.Optional` with the first item, or an
+empty Optional when the Stream is empty. `min` and `max` call the real DEX
+`compare(Object, Object)` method and return an Optional with the smallest or
+largest item, or an empty Optional when the Stream is empty. `reduce(identity,
+op)` calls `apply(Object, Object)` from left to right, starting with the
+identity, and returns the final value. `reduce(op)` returns an Optional with
+the first item for a one-item Stream, an empty Optional for an empty Stream,
+and the left-fold result otherwise. A null consumer, comparator or operator
+throws a catchable `NullPointerException`; a non-interface callback throws a
+catchable `ClassCastException`.
+
+The synthetic `java.util.Optional` handle supports `isPresent()`, `isEmpty()`,
+`get()` (empty throws a catchable `NoSuchElementException`), `orElse(Object)`
+and `toString()` (`Optional[x]` or `Optional.empty`). Other Optional methods
+throw a catchable `UnsupportedOperationException`.
+
+`userprog/classes_streamterminal.dex` (built by
+`tools/make_streamterminal_fixture.py`) proves 44 cases on every boot:
+`findFirst` and `findAny` with present, empty, after filter, after map and
+after sort input; `min` and `max` with a real DEX `AscCmp` comparator
+(task order, single item, duplicates, empty); both `reduce` overloads with a
+real DEX `ConcatOp` operator (identity, empty, single, order, two items,
+after filter, after map); `peek` call counts, match counts, empty stream,
+with `toList` and with `filter`; and catchable refusals for a null comparator,
+a null operator, a null consumer, a null reduced item and calling `get` on an
+empty Optional.
+
+### Optional factories and transforms (2027-01-02)
+
+The synthetic `java.util.Optional` handle now has the static factories
+`Optional.of(Object)`, `Optional.ofNullable(Object)` and `Optional.empty()`,
+and the instance methods `map(Function)`, `filter(Predicate)`,
+`flatMap(Function)`, `ifPresent(Consumer)`, `ifPresentOrElse(Consumer,
+Runnable)`, `orElseGet(Supplier)`, both `orElseThrow()` overloads,
+`equals(Object)` and `hashCode()`. `map`, `filter` and `flatMap` call the real
+DEX `apply(Object)` and `test(Object)` methods. `Optional.of(null)` throws a
+catchable `NullPointerException`; `ofNullable(null)` and `empty()` return an
+empty Optional. A null function, predicate, consumer, supplier or action
+throws a catchable `NullPointerException` on the branch that uses it. A
+non-interface callback or a `flatMap` result that is not an Optional throws a
+catchable `ClassCastException`; a `flatMap` function that returns null throws
+a catchable `NullPointerException`. `orElseThrow()` on an empty Optional
+throws a catchable `NoSuchElementException`; `orElseThrow(Supplier)` throws
+the exception object the supplier returns. `equals` compares presence and
+String content (or calls `equals` on a DEX object); `hashCode` returns 0 for
+an empty Optional and the UTF-16 String hash for a present text value.
+
+`userprog/classes_optional.dex` (built by `tools/make_optional_fixture.py`)
+proves 57 cases on every boot: the three factories, present/empty flags and
+`toString()`, `map`, `filter` and `flatMap` with real DEX callbacks (empty,
+single, chained, map-to-null and flatMap-to-non-Optional refusals), `ifPresent`
+and `ifPresentOrElse` call counts with a Consumer and a Runnable, `orElseGet`
+with a real DEX Supplier, both `orElseThrow` overloads including a Supplier
+that returns a real DEX exception object, `equals` and `hashCode`, and
+catchable refusals for null arguments.

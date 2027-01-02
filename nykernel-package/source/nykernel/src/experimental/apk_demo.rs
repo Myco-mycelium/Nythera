@@ -86,6 +86,10 @@ static CHARACTER7_DEX: &[u8] = include_bytes!("../../userprog/classes_character7
 static CHARACTER8_DEX: &[u8] = include_bytes!("../../userprog/classes_character8.dex");
 static INTSTREAM_DEX: &[u8] = include_bytes!("../../userprog/classes_intstream.dex");
 static STREAMPIPE_DEX: &[u8] = include_bytes!("../../userprog/classes_streampipeline.dex");
+static STREAMSORT_DEX: &[u8] = include_bytes!("../../userprog/classes_streamsort.dex");
+static STREAMCOLLECT_DEX: &[u8] = include_bytes!("../../userprog/classes_streamcollect.dex");
+static STREAMTERMINAL_DEX: &[u8] = include_bytes!("../../userprog/classes_streamterminal.dex");
+static OPTIONAL_DEX: &[u8] = include_bytes!("../../userprog/classes_optional.dex");
 static STRCHARSET_DEX: &[u8] = include_bytes!("../../userprog/classes_strcharset.dex");
 static STRCASE_DEX: &[u8] = include_bytes!("../../userprog/classes_strcase.dex");
 static STRJOIN_DEX: &[u8] = include_bytes!("../../userprog/classes_strjoin.dex");
@@ -2704,8 +2708,8 @@ fn run_streampipeline() -> bool {
         (b"anyNullCatch", 1),
         (b"allNullCatch", 1),
         (b"noneNullCatch", 1),
-        (b"sortedRefusedCatch", 1),
-        (b"distinctRefusedCatch", 1),
+        (b"flatMapRefusedCatch", 1),
+        (b"collectRefusedCatch", 1),
     ];
     let mut passed = 0usize;
     for (name, expected) in cases {
@@ -2724,6 +2728,334 @@ fn run_streampipeline() -> bool {
     let ok = passed == cases.len();
     serial_println!(
         "  experimental apk-demo: Dalvik Stream pipeline -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_streamsort() -> bool {
+    let mut vm = match Vm::new(STREAMSORT_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_streamsort.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StreamSortFlow;";
+    let cases: [(&[u8], u64); 34] = [
+        (b"sortedLinesString", 1),
+        (b"sortedEmptyString", 1),
+        (b"sortedSingleString", 1),
+        (b"sortedDuplicatesString", 1),
+        (b"sortedCaseString", 1),
+        (b"sortedPrefixString", 1),
+        (b"sortedAccentString", 1),
+        (b"sortedCount", 1),
+        (b"sortedThenFilterCount", 1),
+        (b"sortedThenMapString", 1),
+        (b"mapThenSortedString", 1),
+        (b"sortedLimitTwoString", 1),
+        (b"sortedSkipOneString", 1),
+        (b"distinctString", 1),
+        (b"distinctOrderString", 1),
+        (b"distinctEmptyString", 1),
+        (b"distinctSingleString", 1),
+        (b"distinctAllSameString", 1),
+        (b"distinctCount", 1),
+        (b"distinctThenSortedString", 1),
+        (b"sortedThenDistinctString", 1),
+        (b"distinctAfterFilterString", 1),
+        (b"distinctAfterMapString", 1),
+        (b"distinctMappedNullsString", 1),
+        (b"distinctLimitCombo", 1),
+        (b"distinctSkipString", 1),
+        (b"sortedCmpReverseString", 1),
+        (b"sortedCmpEmptyString", 1),
+        (b"sortedCmpCount", 1),
+        (b"sortedCmpDuplicatesString", 1),
+        (b"sortedCmpThenMapString", 1),
+        (b"sortedCmpNullCatch", 1),
+        (b"sortedMappedNullCatch", 1),
+        (b"sortedCmpLimitString", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: Stream sort case {} FAILED: {:?} (expect {})",
+                text,
+                result,
+                expected
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik Stream sort/distinct -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_streamcollect() -> bool {
+    let mut vm = match Vm::new(STREAMCOLLECT_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_streamcollect.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StreamCollectFlow;";
+    let cases: [(&[u8], u64); 41] = [
+        (b"flatMapSplitString", 1),
+        (b"flatMapEmptyString", 1),
+        (b"flatMapCount", 1),
+        (b"flatMapSingleString", 1),
+        (b"flatMapThenFilterCount", 1),
+        (b"flatMapThenMapString", 1),
+        (b"mapThenFlatMapString", 1),
+        (b"flatMapThenSortedString", 1),
+        (b"flatMapThenDistinctString", 1),
+        (b"flatMapThenLimitString", 1),
+        (b"flatMapThenSkipString", 1),
+        (b"flatMapChainedString", 1),
+        (b"flatMapNullResultString", 1),
+        (b"flatMapNullFnCatch", 1),
+        (b"flatMapNonStreamCatch", 1),
+        (b"collectToListString", 1),
+        (b"collectToListEmptyString", 1),
+        (b"collectToListSize", 1),
+        (b"collectToListAfterFilterString", 1),
+        (b"collectToListAfterSortedString", 1),
+        (b"collectToListAfterMapString", 1),
+        (b"collectToSetString", 1),
+        (b"collectToSetEmptyString", 1),
+        (b"collectToSetSize", 1),
+        (b"collectToSetAfterFilterString", 1),
+        (b"collectJoiningPlainString", 1),
+        (b"collectJoiningEmptyString", 1),
+        (b"collectJoiningDelimiterString", 1),
+        (b"collectJoiningSingleString", 1),
+        (b"collectJoiningDelimiterEmptyString", 1),
+        (b"collectJoiningAffixString", 1),
+        (b"collectJoiningAffixEmptyString", 1),
+        (b"collectJoiningNullItemString", 1),
+        (b"collectJoiningAfterSortedString", 1),
+        (b"collectJoiningAfterFlatMapString", 1),
+        (b"collectJoiningAfterDistinctString", 1),
+        (b"collectNullCatch", 1),
+        (b"collectNonCollectorCatch", 1),
+        (b"joiningNullDelimiterCatch", 1),
+        (b"joiningNullAffixCatch", 1),
+        (b"collectorsCountingCatch", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: Stream collect case {} FAILED: {:?} (expect {})",
+                text,
+                result,
+                expected
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik Stream flatMap/collect -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_streamterminal() -> bool {
+    let mut vm = match Vm::new(STREAMTERMINAL_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_streamterminal.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/StreamTerminalFlow;";
+    let cases: [(&[u8], u64); 44] = [
+        (b"findFirstPresentString", 1),
+        (b"findFirstEmptyString", 1),
+        (b"findFirstPresentFlag", 1),
+        (b"findFirstEmptyFlag", 0),
+        (b"findFirstGetString", 1),
+        (b"findFirstOrElseString", 1),
+        (b"findFirstOrElsePresentString", 1),
+        (b"findFirstEmptyGetCatch", 1),
+        (b"findFirstAfterFilterString", 1),
+        (b"findFirstAfterMapString", 1),
+        (b"findFirstAfterSortedString", 1),
+        (b"findAnyPresentString", 1),
+        (b"findAnyEmptyString", 1),
+        (b"findAnyGetString", 1),
+        (b"findAnySingleString", 1),
+        (b"minString", 1),
+        (b"maxString", 1),
+        (b"minSingleString", 1),
+        (b"maxSingleString", 1),
+        (b"minEmptyString", 1),
+        (b"maxEmptyString", 1),
+        (b"minDuplicatesString", 1),
+        (b"minNullCmpCatch", 1),
+        (b"maxNullCmpCatch", 1),
+        (b"reduceIdentityString", 1),
+        (b"reduceIdentityEmptyString", 1),
+        (b"reduceIdentitySingleString", 1),
+        (b"reduceIdentityOrderString", 1),
+        (b"reduceNoIdentityString", 1),
+        (b"reduceNoIdentitySingleString", 1),
+        (b"reduceNoIdentityEmptyString", 1),
+        (b"reduceNoIdentityTwoString", 1),
+        (b"reduceNullOpCatch", 1),
+        (b"reduceNoIdentityNullOpCatch", 1),
+        (b"reduceAfterFilterString", 1),
+        (b"reduceAfterMapString", 1),
+        (b"reduceNullItemCatch", 1),
+        (b"peekCount", 1),
+        (b"peekCalls", 3),
+        (b"peekMatches", 1),
+        (b"peekEmptyCalls", 0),
+        (b"peekThenToListString", 1),
+        (b"peekThenFilterCount", 1),
+        (b"peekNullCatch", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: Stream terminal case {} FAILED: {:?} (expect {})",
+                text,
+                result,
+                expected
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik Stream terminal/Optional -- {}/{} cases passed -- {}",
+        passed,
+        cases.len(),
+        verdict(ok)
+    );
+    ok
+}
+
+fn run_optional() -> bool {
+    let mut vm = match Vm::new(OPTIONAL_DEX) {
+        Ok(value) => value,
+        Err(error) => {
+            serial_println!(
+                "  experimental apk-demo: FAILED to load classes_optional.dex: {:?}",
+                error
+            );
+            return false;
+        }
+    };
+    let flow = b"Lnyrqis/apk/OptionalFlow;";
+    let cases: [(&[u8], u64); 57] = [
+        (b"ofPresentString", 1),
+        (b"ofPresentFlag", 1),
+        (b"ofPresentGetString", 1),
+        (b"ofNullCatch", 1),
+        (b"ofNullableNullEmptyFlag", 1),
+        (b"ofNullableNullString", 1),
+        (b"ofNullablePresentString", 1),
+        (b"emptyFlag", 1),
+        (b"emptyString", 1),
+        (b"emptyGetCatch", 1),
+        (b"mapPresentString", 1),
+        (b"mapEmptyString", 1),
+        (b"mapNullResultEmptyFlag", 1),
+        (b"mapNullFnCatch", 1),
+        (b"mapEmptyNullFnCatch", 1),
+        (b"mapChainString", 1),
+        (b"filterTrueString", 1),
+        (b"filterFalseString", 1),
+        (b"filterEmptyString", 1),
+        (b"filterNullCatch", 1),
+        (b"filterEmptyNullCatch", 1),
+        (b"flatMapPresentString", 1),
+        (b"flatMapEmptyString", 1),
+        (b"flatMapNullResultCatch", 1),
+        (b"flatMapNullFnCatch", 1),
+        (b"flatMapNonOptionalCatch", 1),
+        (b"flatMapChainString", 1),
+        (b"ifPresentCalls", 1),
+        (b"ifPresentMatches", 1),
+        (b"ifPresentEmptyCalls", 0),
+        (b"ifPresentNullCatch", 1),
+        (b"ifPresentOrElsePresentCalls", 1),
+        (b"ifPresentOrElsePresentRuns", 0),
+        (b"ifPresentOrElseEmptyCalls", 0),
+        (b"ifPresentOrElseEmptyRuns", 1),
+        (b"ifPresentOrElseNullConsumerCatch", 1),
+        (b"ifPresentOrElseNullActionCatch", 1),
+        (b"orElseGetPresentString", 1),
+        (b"orElseGetEmptyString", 1),
+        (b"orElseGetNullSupplierPresentString", 1),
+        (b"orElseGetEmptyNullCatch", 1),
+        (b"orElseThrowPresentString", 1),
+        (b"orElseThrowEmptyCatch", 1),
+        (b"orElseThrowSupplierPresentString", 1),
+        (b"orElseThrowSupplierEmptyCatch", 1),
+        (b"orElseThrowSupplierNullCatch", 1),
+        (b"equalsSameString", 1),
+        (b"equalsDifferentString", 0),
+        (b"equalsEmptyBoth", 1),
+        (b"equalsEmptyPresent", 0),
+        (b"equalsPresentEmpty", 0),
+        (b"equalsNonOptional", 0),
+        (b"equalsNull", 0),
+        (b"hashCodeEmpty", 1),
+        (b"hashCodeString", 1),
+        (b"orElsePresentString", 1),
+        (b"orElseEmptyString", 1),
+    ];
+    let mut passed = 0usize;
+    for (name, expected) in cases {
+        let result = vm.invoke_static(flow, name, &[]);
+        if result == Ok(expected) {
+            passed += 1;
+        } else if let Ok(text) = core::str::from_utf8(name) {
+            serial_println!(
+                "  experimental apk-demo: Optional case {} FAILED: {:?} (expect {})",
+                text,
+                result,
+                expected
+            );
+        }
+    }
+    let ok = passed == cases.len();
+    serial_println!(
+        "  experimental apk-demo: Dalvik Optional -- {}/{} cases passed -- {}",
         passed,
         cases.len(),
         verdict(ok)
@@ -4878,6 +5210,10 @@ pub fn run() -> bool {
     let character8_ok = run_character8();
     let intstream_ok = run_intstream();
     let streampipe_ok = run_streampipeline();
+    let streamsort_ok = run_streamsort();
+    let streamcollect_ok = run_streamcollect();
+    let streamterminal_ok = run_streamterminal();
+    let optional_ok = run_optional();
     let builder10_ok = run_builder10();
     let stringcodepoints_ok = run_stringcodepoints();
     let mathedge_ok = run_mathedge();
@@ -5001,12 +5337,16 @@ pub fn run() -> bool {
         && character8_ok
         && intstream_ok
         && streampipe_ok
+        && streamsort_ok
+        && streamcollect_ok
+        && streamterminal_ok
+        && optional_ok
         && launch_ok
         && third_party_ok
         && refusals_ok
         && manifest_refusals_ok;
     serial_println!(
-        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String lines {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String regex lookaround {}, Dalvik String regex flags {}, Dalvik String regex unicode case {}, Dalvik String regex unicode class {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik Character code points {}, Dalvik Character names {}, Dalvik Character char arrays {}, Dalvik String/Builder IntStream {}, Dalvik Stream pipeline {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
+        "  experimental apk-demo self-test: archive entries+CRC {}, DEFLATE vectors {}, DEX from APK executed {}, Dalvik arrays {}, Dalvik flow {}, Dalvik throw {}, Dalvik invoke-super {}, Dalvik interfaces {}, Dalvik type checks {}, Dalvik array covariance {}, Dalvik move-exception {}, Dalvik monitors {}, Dalvik String bridge {}, Dalvik StringBuilder {}, Dalvik StringBuilder methods {}, Dalvik StringBuilder mutators {}, Dalvik StringBuilder text overloads {}, Dalvik StringBuilder constructors {}, Dalvik StringBuilder insert overloads {}, Dalvik StringBuilder search {}, Dalvik StringBuilder range {}, Dalvik StringBuilder append range {}, Dalvik String charset {}, Dalvik Charset objects {}, Dalvik String case {}, Dalvik String locale case {}, Dalvik String join {}, Dalvik String lines {}, Dalvik String strip {}, Dalvik String valueOf {}, Dalvik Integer {}, Dalvik Long {}, Dalvik Integer radix {}, Dalvik Long radix {}, Dalvik boxed wrappers {}, Dalvik String bytes {}, Dalvik Boolean {}, Dalvik Log {}, Dalvik Math {}, Dalvik Math ops {}, Dalvik Integer/Long bits {}, Dalvik Integer/Long rotations {}, Dalvik Integer/Long text {}, Dalvik Math float/double {}, Dalvik Math floor/ceil/round {}, Dalvik Math sqrt {}, Dalvik Float/Double bits {}, Dalvik Math exact {}, Dalvik Math transcendentals {}, Dalvik Math edge {}, Dalvik String indent {}, Dalvik String stripIndent {}, Dalvik StringBuilder capacity {}, Dalvik String code points {}, Dalvik String region {}, Dalvik String char arrays {}, Dalvik String byte ranges {}, Dalvik boxed Float/Double {}, Dalvik Float/Double constants {}, Dalvik arraycopy {}, Dalvik String search {}, Dalvik String conversion {}, Dalvik String find {}, Dalvik String format {}, Dalvik Character {}, Dalvik Character extras {}, Dalvik Character alphabetic {}, Dalvik String regex {}, Dalvik String regex lookaround {}, Dalvik String regex flags {}, Dalvik String regex unicode case {}, Dalvik String regex unicode class {}, Dalvik String format locale {}, Dalvik Character direction {}, Dalvik Character identifiers {}, Dalvik Character code points {}, Dalvik Character names {}, Dalvik Character char arrays {}, Dalvik String/Builder IntStream {}, Dalvik Stream pipeline {}, Dalvik Stream sort/distinct {}, Dalvik Stream flatMap/collect {}, Dalvik Stream terminal/Optional {}, Dalvik Optional {}, Dalvik launch {}, third-party d8 DEX executed {}, container refusals {}, manifest refusals {} -- {}",
         verdict(container_ok),
         verdict(inflate_ok),
         verdict(dalvik_ok),
@@ -5087,6 +5427,10 @@ pub fn run() -> bool {
         verdict(character8_ok),
         verdict(intstream_ok),
         verdict(streampipe_ok),
+        verdict(streamsort_ok),
+        verdict(streamcollect_ok),
+        verdict(streamterminal_ok),
+        verdict(optional_ok),
         verdict(launch_ok),
         verdict(third_party_ok),
         verdict(refusals_ok),
