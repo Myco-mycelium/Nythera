@@ -85,7 +85,10 @@
 # target/live-selfcheck/ (gitignored), never into dist/.
 #
 # Exit: 0 the mutant was caught for the right reason and the restored discs
-# re-earned a PASS with the tree clean; 1 otherwise.
+# re-earned a PASS with the tree clean, OR (capacity-limited) the host could not
+# back the big guest, every big-leg check is recorded as unknown for lack of RAM,
+# the 2GiB legs passed, and the recorded four-leg receipt is kept unchanged with
+# the tree clean; 1 otherwise.
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -645,9 +648,20 @@ if [[ "$MUTANT_ARMED" -eq 1 ]]; then
     LOG3="$WORK/check-live-mutant-ram.log"
     "$GATE" --boot --uefi-boot > "$LOG3" 2>&1
     S3=$?
+    # A host that cannot back the big guest skipped both big legs and minted a
+    # two-leg PASS; the gate then exits 1 because that narrow receipt cannot be
+    # the four-leg claim. That exit is about host RAM, not the armed fault, so
+    # the size-gated checks below are recorded as unknown for lack of RAM.
+    RUN2_SKIP_BIOS="$(receipt skipped "$RECEIPT" "$BIG_LEG_BIOS" || true)"
+    RUN2_SKIP_UEFI="$(receipt skipped "$RECEIPT" "$BIG_LEG_UEFI" || true)"
+    RUN2_CAPACITY=0
+    [[ -n "$RUN2_SKIP_BIOS" && -n "$RUN2_SKIP_UEFI" ]] && RUN2_CAPACITY=1
     if [[ "$S3" -eq 0 ]]; then
         bad "the gate PASSED a kernel that dies in every ${BIG_RAM_MIB}MiB guest -- its ${BIG_RAM_MIB}MiB legs do not depend on the boot verdict"
         tail -12 "$LOG3" | sed 's/^/        /'
+    elif [[ "$RUN2_CAPACITY" -eq 1 ]]; then
+        CAPACITY_SKIPPED=1
+        ok "the gate exited $S3 on a kernel that dies in a ${BIG_RAM_MIB}MiB guest -- capacity-limited: both ${BIG_RAM_MIB}MiB legs were skipped for host RAM, so the exit comes from the gate's four-leg receipt rule: $RUN2_SKIP_BIOS"
     else
         ok "the gate exited $S3 on a kernel that dies in a ${BIG_RAM_MIB}MiB guest"
     fi
@@ -664,25 +678,31 @@ if [[ "$MUTANT_ARMED" -eq 1 ]]; then
     else
         bad "the mutant kernel did not boot the UEFI disc at 2GiB either"
     fi
-    if grep -qF "did not reach the kernel's device-mode/autoload verdict at -m $BIG_RAM_MIB" "$LOG3"; then
-        ok "the ${BIG_RAM_MIB}MiB BIOS leg went RED"
+    if [[ "$RUN2_CAPACITY" -eq 1 ]]; then
+        CAPACITY_SKIPPED=1
+        ok "the ${BIG_RAM_MIB}MiB BIOS leg was skipped for host RAM (QEMU refused the guest) -- unknown, not passed: $RUN2_SKIP_BIOS"
+        ok "and the ${BIG_RAM_MIB}MiB UEFI leg was skipped too -- the size-gated fault could not be tested here: $RUN2_SKIP_UEFI"
     else
-        bad "the ${BIG_RAM_MIB}MiB BIOS leg did not go red on a kernel that cannot survive that guest"
-    fi
-    if grep -qF "the UEFI disc did not reach the stub+display verdict at -m $BIG_RAM_MIB" "$LOG3"; then
-        ok "and the ${BIG_RAM_MIB}MiB UEFI leg went RED"
-    else
-        bad "the ${BIG_RAM_MIB}MiB UEFI leg did not go red"
-    fi
-    # Name WHY they went red. A leg that failed for a toolchain reason would also
-    # exit non-zero and would say nothing about the size gate.
-    for leg_log in "target/live-iso-check-$BIG_RAM_MIB.log" "target/live-uefi-check-$BIG_RAM_MIB.log"; do
-        if grep -qF "MUTANT: memory map names RAM at or above the identity window" "$leg_log"; then
-            ok "$(basename "$leg_log") carries the kernel's own mutant line -- that fault is why the leg died"
+        if grep -qF "did not reach the kernel's device-mode/autoload verdict at -m $BIG_RAM_MIB" "$LOG3"; then
+            ok "the ${BIG_RAM_MIB}MiB BIOS leg went RED"
         else
-            bad "$leg_log does not carry the armed fault's line, so the ${BIG_RAM_MIB}MiB leg failed for some other reason"
+            bad "the ${BIG_RAM_MIB}MiB BIOS leg did not go red on a kernel that cannot survive that guest"
         fi
-    done
+        if grep -qF "the UEFI disc did not reach the stub+display verdict at -m $BIG_RAM_MIB" "$LOG3"; then
+            ok "and the ${BIG_RAM_MIB}MiB UEFI leg went RED"
+        else
+            bad "the ${BIG_RAM_MIB}MiB UEFI leg did not go red"
+        fi
+        # Name WHY they went red. A leg that failed for a toolchain reason would also
+        # exit non-zero and would say nothing about the size gate.
+        for leg_log in "target/live-iso-check-$BIG_RAM_MIB.log" "target/live-uefi-check-$BIG_RAM_MIB.log"; do
+            if grep -qF "MUTANT: memory map names RAM at or above the identity window" "$leg_log"; then
+                ok "$(basename "$leg_log") carries the kernel's own mutant line -- that fault is why the leg died"
+            else
+                bad "$leg_log does not carry the armed fault's line, so the ${BIG_RAM_MIB}MiB leg failed for some other reason"
+            fi
+        done
+    fi
     if grep -qF "MUTANT:" target/live-iso-check-2048.log target/live-uefi-check-2048.log; then
         bad "a 2GiB transcript carries the mutant line, so the fault is not gated on the guest's size"
     else
@@ -690,7 +710,14 @@ if [[ "$MUTANT_ARMED" -eq 1 ]]; then
     fi
 
     echo "==> the receipt minted by the size-gated failure"
-    if [[ "$(receipt field "$RECEIPT" verdict || true)" == "FAIL" ]]; then
+    if [[ "$RUN2_CAPACITY" -eq 1 ]]; then
+        if [[ "$(receipt field "$RECEIPT" verdict || true)" == "PASS" ]] \
+                && grep -qF "covers only 2 of the four legs" "$LOG3"; then
+            ok "the skipped run minted a two-leg PASS and the gate refused it as a narrow claim, not as a four-leg verdict"
+        else
+            bad "a run with both ${BIG_RAM_MIB}MiB legs skipped minted '$(receipt field "$RECEIPT" verdict || true)' and did not say the receipt covers only 2 of the four legs"
+        fi
+    elif [[ "$(receipt field "$RECEIPT" verdict || true)" == "FAIL" ]]; then
         ok "the receipt reads verdict FAIL"
     else
         bad "the receipt reads verdict '$(receipt field "$RECEIPT" verdict || true)' after the ${BIG_RAM_MIB}MiB legs failed"
@@ -703,6 +730,19 @@ if [[ "$MUTANT_ARMED" -eq 1 ]]; then
         fi
     done
     for leg in "$BIG_LEG_BIOS" "$BIG_LEG_UEFI"; do
+        if [[ "$RUN2_CAPACITY" -eq 1 ]]; then
+            if [[ -z "$(receipt field "$RECEIPT" "legs.$leg.iso_sha256" || true)" ]]; then
+                ok "leg $leg was not measured and is absent from the receipt's legs (unknown for lack of RAM, not passed)"
+            else
+                bad "the skipped ${BIG_RAM_MIB}MiB leg $leg was recorded as a measured leg"
+            fi
+            if [[ -n "$(receipt skipped "$RECEIPT" "$leg" || true)" ]]; then
+                ok "and the receipt records QEMU's refusal for $leg under 'skipped'"
+            else
+                bad "the receipt has no skip reason for $leg, so a missing leg could not be told from a gate that dropped it"
+            fi
+            continue
+        fi
         if [[ "$(receipt field "$RECEIPT" "legs.$leg.verdict" || true)" == "FAIL" ]]; then
             ok "leg $leg is recorded FAIL"
         else
@@ -762,17 +802,26 @@ echo "==> run 3: the restored discs must earn a fresh PASS"
 LOG2="$WORK/check-live-reearned.log"
 "$GATE" --boot --uefi-boot > "$LOG2" 2>&1
 S2=$?
-if [[ "$S2" -eq 0 ]]; then
-    ok "the gate passed the restored discs (exit 0)"
-else
-    bad "the restored discs still fail (exit $S2) -- the tree is left as it was found, but with no PASS"
-    tail -12 "$LOG2" | sed 's/^/        /'
-fi
 RE_VERDICT="$(receipt field "$RECEIPT" verdict || true)"
 RE_BIOS="$(receipt field "$RECEIPT" legs.bios.booted_kernel_sha256 || true)"
 RE_UEFI="$(receipt field "$RECEIPT" legs.uefi.booted_kernel_sha256 || true)"
 RE_BIOS8="$(receipt field "$RECEIPT" legs.$BIG_LEG_BIOS.booted_kernel_sha256 || true)"
 RE_UEFI8="$(receipt field "$RECEIPT" legs.$BIG_LEG_UEFI.booted_kernel_sha256 || true)"
+RE_SKIP_BIOS="$(receipt skipped "$RECEIPT" "$BIG_LEG_BIOS" || true)"
+RE_SKIP_UEFI="$(receipt skipped "$RECEIPT" "$BIG_LEG_UEFI" || true)"
+RE_CAPACITY=0
+[[ -n "$RE_SKIP_BIOS" && -n "$RE_SKIP_UEFI" ]] && RE_CAPACITY=1
+if [[ "$S2" -eq 0 ]]; then
+    ok "the gate passed the restored discs (exit 0)"
+elif [[ "$RE_CAPACITY" -eq 1 ]] \
+        && [[ "$RE_VERDICT" == "PASS" && "$RE_BIOS" == "$BUILD_SHA" && "$RE_UEFI" == "$BUILD_SHA" ]] \
+        && grep -qF "covers only 2 of the four legs" "$LOG2"; then
+    CAPACITY_SKIPPED=1
+    ok "the gate exited $S2 only because this host skipped both ${BIG_RAM_MIB}MiB legs and the two-leg receipt cannot be the four-leg claim; the measured 2GiB legs passed"
+else
+    bad "the restored discs still fail (exit $S2) -- the tree is left as it was found, but with no PASS"
+    tail -12 "$LOG2" | sed 's/^/        /'
+fi
 if [[ "$RE_VERDICT" == "PASS" && "$RE_BIOS" == "$BUILD_SHA" && "$RE_UEFI" == "$BUILD_SHA" ]]; then
     ok "the minted receipt is a PASS and both legs name kernel $BUILD_SHA"
 else
@@ -826,6 +875,8 @@ else
 fi
 if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"
+elif [[ "$RE_CAPACITY" -eq 1 ]] && grep -qF "covers only 2 of the four legs" "$LOG2"; then
+    ok "and the gate refused the narrow two-leg claim here for lack of ${BIG_RAM_MIB}MiB host RAM -- unknown, not passed"
 else
     bad "the gate did not confirm the new claim covers this build"
 fi
@@ -915,6 +966,15 @@ echo "==> the tree this run leaves behind"
 if receipt same "$TMP/receipt.json" "$RECEIPT"; then
     cp "$TMP/receipt.json" "$RECEIPT"
     ok "the re-earned receipt is the same claim as the recorded one (only 'generated' differed) -- recorded bytes restored"
+elif [[ "$RE_CAPACITY" -eq 1 ]] \
+        && [[ "$RE_VERDICT" == "PASS" && "$RE_BIOS" == "$BUILD_SHA" && "$RE_UEFI" == "$BUILD_SHA" ]]; then
+    # This host could only measure the two 2GiB legs, so the two-leg receipt
+    # run 3 minted is a lack-of-RAM artifact, not a new claim about the discs.
+    # The recorded four-leg PASS still describes the same discs and kernel, so
+    # restore its bytes and leave the tree as it was found.
+    CAPACITY_SKIPPED=1
+    cp "$TMP/receipt.json" "$RECEIPT"
+    ok "the ${BIG_RAM_MIB}MiB legs were skipped for host RAM, so the two-leg receipt is not a new claim -- the recorded four-leg receipt is restored unchanged"
 else
     KEEP_RECEIPT=1
     bad "$RECEIPT is a DIFFERENT claim from the recorded one -- it is kept, but it has to be committed before this check can pass"
@@ -933,7 +993,7 @@ if [[ "$FAILS" -ne 0 ]]; then
     exit 1
 fi
 if [[ "$CAPACITY_SKIPPED" -eq 1 ]]; then
-    echo "PASS (capacity-limited): a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs re-earned PASS and dist/ is clean. At least one ${BIG_RAM_MIB}MiB leg was SKIPPED because this host could not back the guest (QEMU's own words are quoted above), so this run does NOT claim four legs."
+    echo "PASS (capacity-limited): a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs passed their 2GiB legs, the recorded four-leg receipt is unchanged and dist/ is clean. At least one ${BIG_RAM_MIB}MiB leg was SKIPPED because this host could not back the guest (QEMU's own words are quoted above), so the size-gated big-leg checks are unknown here and this run does NOT claim four legs."
     exit 0
 fi
 echo "PASS: a disc whose stub cannot load drove the gate red and minted FAIL with no booted kernel; the restored discs re-earned PASS and dist/ is clean"
