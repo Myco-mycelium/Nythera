@@ -3164,6 +3164,101 @@ impl<'a> Vm<'a> {
         if class_descriptor == b"Ljava/util/stream/Collectors;" && receiver.is_none() {
             return Some(self.invoke_collectors(method_name, params, args));
         }
+        if class_descriptor == b"Ljava/util/stream/Stream;" && receiver.is_none() {
+            return Some(match (method_name, params.len(), args.len()) {
+                (b"empty", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/stream/Stream;",
+                    Vec::new(),
+                    0,
+                )),
+                (b"of", 1, 1) => {
+                    let is_array = match dex::type_descriptor(self.data, params[0]) {
+                        Ok(desc) => desc.starts_with(b"["),
+                        Err(_) => return Some(Err(DalvikError::BadDex)),
+                    };
+                    if !is_array {
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/stream/Stream;",
+                            vec![args[0]],
+                            0,
+                        ))
+                    } else if args[0] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        match self.object(args[0]) {
+                            Ok(object) => match &object.array {
+                                Some(array) => {
+                                    let elements = array.clone();
+                                    Ok(self.allocate_synthetic_items(
+                                        b"Ljava/util/stream/Stream;",
+                                        elements,
+                                        0,
+                                    ))
+                                }
+                                None => Err(DalvikError::ClassCast),
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+                (b"ofNullable", 1, 1) => {
+                    let present = if args[0] == 0 {
+                        Vec::new()
+                    } else {
+                        vec![args[0]]
+                    };
+                    Ok(self.allocate_synthetic_items(
+                        b"Ljava/util/stream/Stream;",
+                        present,
+                        0,
+                    ))
+                }
+                (b"concat", 2, 2) => {
+                    if args[0] == 0 || args[1] == 0 {
+                        Err(DalvikError::NullReference)
+                    } else {
+                        let left = match self.object(args[0]) {
+                            Ok(object) => {
+                                if object.external_class
+                                    == Some(b"Ljava/util/stream/Stream;")
+                                {
+                                    match &object.items {
+                                        Some(items) => items.clone(),
+                                        None => Vec::new(),
+                                    }
+                                } else {
+                                    return Some(Err(DalvikError::ClassCast));
+                                }
+                            }
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let right = match self.object(args[1]) {
+                            Ok(object) => {
+                                if object.external_class
+                                    == Some(b"Ljava/util/stream/Stream;")
+                                {
+                                    match &object.items {
+                                        Some(items) => items.clone(),
+                                        None => Vec::new(),
+                                    }
+                                } else {
+                                    return Some(Err(DalvikError::ClassCast));
+                                }
+                            }
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let mut joined = left;
+                        joined.extend_from_slice(&right);
+                        Ok(self.allocate_synthetic_items(
+                            b"Ljava/util/stream/Stream;",
+                            joined,
+                            0,
+                        ))
+                    }
+                }
+                _ => Err(DalvikError::UnsupportedOperation),
+            });
+        }
         if class_descriptor == b"Ljava/util/Optional;" && receiver.is_none() {
             return Some(match (method_name, params.len(), args.len()) {
                 (b"of", 1, 1) => {
@@ -4090,6 +4185,11 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
+                (b"stream", 0, 0) => Ok(self.allocate_synthetic_items(
+                    b"Ljava/util/stream/Stream;",
+                    items,
+                    0,
+                )),
                 (b"toString", 0, 0) => {
                     let mut units: Vec<u16> = Vec::new();
                     if items.is_empty() {

@@ -1101,3 +1101,24 @@ with a real DEX Supplier, both `orElseThrow` overloads including a Supplier
 that returns a real DEX exception object, `equals` and `hashCode`, and
 catchable refusals for null arguments.
 
+### Stream factories and Optional.stream (2027-01-02)
+
+The synthetic `java.util.stream.Stream` now has the static factories
+`Stream.empty()`, `Stream.of(Object)`, `Stream.of(Object[])`,
+`Stream.ofNullable(Object)` and `Stream.concat(Stream, Stream)`. The varargs
+form takes the elements from the real DEX `Object[]` array in order. A null
+array or null Stream argument throws a catchable `NullPointerException`; a
+non-Stream argument to `concat` throws a catchable `ClassCastException`. A
+null element in `Stream.of` is allowed, as Java defines. The synthetic
+`java.util.Optional` now also has `stream()`, which returns a Stream with the
+present item or an empty Stream, so the Stream factories and pipeline
+operations compose with Optional.
+
+`userprog/classes_streamfactory.dex` (built by
+`tools/make_streamfactory_fixture.py`) proves 35 cases on every boot: empty,
+single, varargs and nullable factory counts and `toList().toString()`, a null
+single element, factory pipelines through filter, map, flatMap, sorted,
+distinct and findFirst, `concat` with left, right and both empty, null and
+non-Stream refusals, and `Optional.stream()` with empty and present input
+through count, `toList`, findFirst, map, filter and concat.
+
