@@ -60,6 +60,11 @@
 #      claim genuinely CHANGED, the new receipt is kept and this check FAILS,
 #      saying it has to be committed: the one outcome it must never produce is
 #      "PASS" over a modified dist/.
+#   8. proves the gate's skip-and-keep path without a big guest: with a four-leg
+#      PASS receipt on disk for a big-leg size no host here can back (1 TiB), a
+#      gate run whose big leg QEMU refuses must KEEP that receipt byte-for-byte
+#      rather than shrink it to the legs it measured. The size is forced so the
+#      case exercises the keep path on a host that can run the default big legs.
 #
 # Cost: three real gate runs of four legs each (BIOS and UEFI at 2GiB and
 # the big-leg size), plus one full kernel build for the size-gated mutant. The BIOS legs
@@ -821,6 +826,85 @@ if grep -qF "the receipt covers this build" "$LOG2"; then
     ok "and the gate says the claim covers this build rather than being stale"
 else
     bad "the gate did not confirm the new claim covers this build"
+fi
+
+# ---- kept receipt: a skipped big leg must not shrink a four-leg PASS ------
+# The gate keeps an existing four-leg PASS receipt when a run measured fewer
+# legs only because this host could not give QEMU the big-leg guest RAM. That
+# path needs a skip, which a machine with enough RAM for the default size would
+# never produce -- so this case asks the gate for a big-leg size no host here can
+# back (1 TiB). QEMU refuses the guest RAM, the gate records the skip, and the
+# receipt on disk is a four-leg PASS for the real discs and kernel at that size
+# (the verified receipt with its big legs renamed). The gate must keep that
+# receipt byte-for-byte instead of replacing it with the legs it measured. Only
+# --uefi-boot is run: the receipt block runs for that flag too, so the case stays
+# short and does not repeat the ten-minute BIOS console checks.
+echo
+echo "==> kept receipt: a full four-leg PASS must survive a host-memory skip"
+FORCED_BIG_RAM=1048576
+FORCED_LEG_BIOS="bios-$FORCED_BIG_RAM"
+FORCED_LEG_UEFI="uefi-$FORCED_BIG_RAM"
+cp "$RECEIPT" "$WORK/receipt-before-kept.json" 2>/dev/null || true
+if python3 - "$TMP/receipt.json" "$RECEIPT" "$FORCED_BIG_RAM" "$BIG_LEG_BIOS" "$BIG_LEG_UEFI" <<'PY'
+import json, sys
+src, dst, forced, old_b, old_u = sys.argv[1:6]
+doc = json.load(open(src, encoding="utf-8"))
+legs = doc.get("legs") or {}
+b, u = legs.pop(old_b, None), legs.pop(old_u, None)
+if b is None or u is None:
+    sys.exit(1)
+b["ram_mib"] = int(forced)
+u["ram_mib"] = int(forced)
+legs[f"bios-{forced}"] = b
+legs[f"uefi-{forced}"] = u
+doc["legs"] = legs
+doc.pop("skipped", None)
+with open(dst, "w", encoding="utf-8") as out:
+    json.dump(doc, out, indent=2, sort_keys=True)
+    out.write("\n")
+PY
+then
+    KEPT_BEFORE_SHA="$(disc_sha "$RECEIPT")"
+    if [[ "$(receipt field "$RECEIPT" verdict || true)" == "PASS" \
+          && -n "$(receipt field "$RECEIPT" "legs.$FORCED_LEG_BIOS.iso_sha256" || true)" \
+          && -n "$(receipt field "$RECEIPT" "legs.$FORCED_LEG_UEFI.iso_sha256" || true)" ]]; then
+        ok "put a four-leg PASS receipt for the real discs and kernel at ${FORCED_BIG_RAM}MiB on disk ($KEPT_BEFORE_SHA)"
+    else
+        bad "could not write a four-leg PASS receipt at ${FORCED_BIG_RAM}MiB for the keep test"
+    fi
+    LOG4="$WORK/check-live-kept.log"
+    NYKERNEL_LIVE_ISO_BIG_RAM_MIB="$FORCED_BIG_RAM" \
+        "$GATE" --uefi-boot > "$LOG4" 2>&1
+    S4=$?
+    if [[ "$S4" -eq 0 ]]; then
+        ok "the gate passed with only the 2GiB UEFI leg measured (exit 0)"
+    else
+        bad "the gate exited $S4 when a big leg was skipped and the receipt was a full four-leg PASS"
+        tail -12 "$LOG4" | sed 's/^/        /'
+    fi
+    if grep -qF "SKIP: -m $FORCED_BIG_RAM needs ${FORCED_BIG_RAM}MiB of guest RAM this host cannot give QEMU" "$LOG4"; then
+        ok "the ${FORCED_BIG_RAM}MiB leg was skipped by the host, not booted"
+    else
+        bad "the gate did not record the ${FORCED_BIG_RAM}MiB leg as skipped for host RAM (this host may have backed the guest, so the case proved nothing)"
+    fi
+    if grep -qF "kept the existing four-leg receipt ($RECEIPT), not rewritten." "$LOG4"; then
+        ok "the gate said it kept the existing four-leg receipt"
+    else
+        bad "the gate did not say it kept the existing four-leg receipt"
+    fi
+    KEPT_AFTER_SHA="$(disc_sha "$RECEIPT")"
+    if [[ "$KEPT_AFTER_SHA" == "$KEPT_BEFORE_SHA" ]]; then
+        ok "the receipt is byte-for-byte unchanged ($KEPT_AFTER_SHA) -- kept, not rewritten"
+    else
+        bad "the receipt changed during the skipped run ($KEPT_BEFORE_SHA -> $KEPT_AFTER_SHA): the gate did not keep it"
+    fi
+else
+    bad "could not derive a ${FORCED_BIG_RAM}MiB four-leg receipt from $TMP/receipt.json for the keep test"
+fi
+# Put back the receipt run 3 left, so the tree-clean check below judges that run
+# and not this case's synthetic claim.
+if [[ -e "$WORK/receipt-before-kept.json" ]]; then
+    cp "$WORK/receipt-before-kept.json" "$RECEIPT"
 fi
 
 # ---- leave the tree clean ------------------------------------------------
