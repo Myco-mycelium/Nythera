@@ -67,7 +67,9 @@
 #      case exercises the keep path on a host that can run the default big legs.
 #
 # Cost: three real gate runs of four legs each (BIOS and UEFI at 2GiB and
-# the big-leg size), plus one full kernel build for the size-gated mutant. The BIOS legs
+# the big-leg size), plus one short UEFI-only gate run for the keep-receipt case
+# (its 2GiB leg boots, its forced big leg is skipped for host memory, and the
+# BIOS console checks do not run), plus one full kernel build for the size-gated mutant. The BIOS legs
 # answer in under a minute; the mutant UEFI leg in run 1 is the expensive part,
 # because the firmware sits in its shell and the runner waits out the
 # transcript bound (1200 s) before calling it failed -- the price of not
